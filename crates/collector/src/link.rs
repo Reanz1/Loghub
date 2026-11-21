@@ -11,11 +11,14 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use loghub_proto::{CollectorConfig, CollectorMsg, HubMsg, PROTOCOL_VERSION};
 use loghub_tls::{Fingerprint, pinned_client_config};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{Connector, MaybeTlsStream, connect_async_tls_with_config};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 use url::Url;
 
 use crate::outbox::Outbox;
@@ -79,19 +82,10 @@ fn send_text(msg: &CollectorMsg) -> Result<Message, LinkError> {
         .map_err(transport)
 }
 
-/// Runs one connection: connect, hello, welcome, then flush the outbox every
-/// 250 ms or when notified, applying `Config` pushes. Only `wss://` URLs are
-/// accepted; anything else is `Rejected` before any connection is made.
-///
-/// Returns `Ok(())` only when the hub closes the socket cleanly after
-/// `Welcome`; a close before `Welcome` is `Err(Transport)`. Callers should
-/// reset their backoff only for connections that stayed up for a while.
-pub async fn run(
-    cfg: &LinkConfig,
-    outbox: Arc<Mutex<Outbox>>,
-    notify: Arc<Notify>,
-    config_tx: watch::Sender<CollectorConfig>,
-) -> Result<(), LinkError> {
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Connects (pinned TLS, bearer token) and sends `Hello`.
+async fn open(cfg: &LinkConfig) -> Result<Ws, LinkError> {
     if cfg.hub_url.scheme() != "wss" {
         return Err(LinkError::Rejected(format!(
             "hub URL scheme must be wss, got {}",
@@ -131,6 +125,57 @@ pub async fn run(
         cipher,
     };
     ws.send(send_text(&hello)?).await.map_err(transport)?;
+    Ok(ws)
+}
+
+/// Connects, sends `Hello`, waits for `Welcome`, closes. Returns the host id.
+/// Never touches the outbox. Used by `check`.
+pub async fn probe(cfg: &LinkConfig) -> Result<String, LinkError> {
+    let mut ws = open(cfg).await?;
+    let welcome = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
+                    Ok(HubMsg::Welcome { host_id }) => return Ok(host_id),
+                    Ok(HubMsg::Error { code, message }) => {
+                        return Err(if code == "protocol_unsupported" {
+                            LinkError::Rejected(format!("{code}: {message}"))
+                        } else {
+                            LinkError::Transport(format!("hub error {code}: {message}"))
+                        });
+                    }
+                    Ok(HubMsg::Config { .. }) => {}
+                    Err(e) => return Err(transport(format!("bad hub message: {e}"))),
+                },
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(LinkError::Transport("closed before welcome".into()));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(transport(e)),
+            }
+        }
+    };
+    let host_id = tokio::time::timeout(WELCOME_TIMEOUT, welcome)
+        .await
+        .map_err(|_| LinkError::Transport("no welcome within 10 s".into()))??;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+    Ok(host_id)
+}
+
+/// Runs one connection: connect, hello, welcome, then flush the outbox every
+/// 250 ms or when notified, applying `Config` pushes. Only `wss://` URLs are
+/// accepted; anything else is `Rejected` before any connection is made.
+///
+/// Returns `Ok(())` only when the hub closes the socket cleanly after
+/// `Welcome`; a close before `Welcome` is `Err(Transport)`. Callers should
+/// reset their backoff only for connections that stayed up for a while.
+pub async fn run(
+    cfg: &LinkConfig,
+    outbox: Arc<Mutex<Outbox>>,
+    notify: Arc<Notify>,
+    config_tx: watch::Sender<CollectorConfig>,
+) -> Result<(), LinkError> {
+    let mut ws = open(cfg).await?;
 
     // Wait for Welcome.
     let welcome = async {

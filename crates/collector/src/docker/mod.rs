@@ -78,6 +78,11 @@ impl DockerSource {
         Ok(Self { docker })
     }
 
+    /// The underlying client (used by `check`).
+    pub fn client(&self) -> &Docker {
+        &self.docker
+    }
+
     /// Stream source events into `tx` until its receiver is dropped.
     /// Lines are filtered through `positions`; the caller saves them.
     pub async fn run(

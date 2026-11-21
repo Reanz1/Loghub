@@ -1,0 +1,178 @@
+//! `check`: config, Docker and hub diagnostics.
+
+use std::time::Duration;
+
+use bollard::query_parameters::{ListContainersOptionsBuilder, LogsOptionsBuilder};
+use futures_util::StreamExt;
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::docker::DockerSource;
+use crate::host::hostname;
+use crate::link::{self, LinkConfig, LinkError};
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const LOG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Ok,
+    /// Worth knowing, does not fail the check (for example a container whose
+    /// log driver cannot be read).
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Item {
+    pub name: String,
+    pub status: Status,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub ok: bool,
+    pub checks: Vec<Item>,
+}
+
+impl Report {
+    fn new(checks: Vec<Item>) -> Self {
+        let ok = checks.iter().all(|c| c.status != Status::Fail);
+        Report { ok, checks }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for c in &self.checks {
+            let tag = match c.status {
+                Status::Ok => "ok  ",
+                Status::Warn => "warn",
+                Status::Fail => "FAIL",
+            };
+            out.push_str(&format!("{tag} {}: {}\n", c.name, c.detail));
+        }
+        out
+    }
+}
+
+fn item(name: impl Into<String>, status: Status, detail: impl Into<String>) -> Item {
+    Item {
+        name: name.into(),
+        status,
+        detail: detail.into(),
+    }
+}
+
+/// Runs all checks against a valid config. Never panics on unreachable
+/// services; those become `Fail` items.
+pub async fn run(cfg: &Config) -> Report {
+    let mut checks = vec![item("config", Status::Ok, "valid")];
+    docker_checks(cfg, &mut checks).await;
+    checks.push(hub_check(cfg).await);
+    Report::new(checks)
+}
+
+async fn docker_checks(cfg: &Config, out: &mut Vec<Item>) {
+    let source = match DockerSource::connect(cfg.docker_host.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            out.push(item("docker", Status::Fail, format!("cannot connect: {e}")));
+            return;
+        }
+    };
+    let docker =
+        match tokio::time::timeout(STEP_TIMEOUT, source.client().clone().negotiate_version()).await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                out.push(item("docker", Status::Fail, format!("unreachable: {e}")));
+                return;
+            }
+            Err(_) => {
+                out.push(item("docker", Status::Fail, "unreachable: timed out"));
+                return;
+            }
+        };
+    let version = match tokio::time::timeout(STEP_TIMEOUT, docker.version()).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            out.push(item("docker", Status::Fail, format!("version failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            out.push(item("docker", Status::Fail, "version timed out"));
+            return;
+        }
+    };
+    let opts = ListContainersOptionsBuilder::default().all(true).build();
+    let list = match tokio::time::timeout(STEP_TIMEOUT, docker.list_containers(Some(opts))).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => {
+            out.push(item("docker", Status::Fail, format!("list failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            out.push(item("docker", Status::Fail, "list timed out"));
+            return;
+        }
+    };
+    out.push(item(
+        "docker",
+        Status::Ok,
+        format!(
+            "reachable, {} {}, API {}, {} containers",
+            version.platform.map(|p| p.name).unwrap_or_default(),
+            version.version.unwrap_or_default(),
+            version.api_version.unwrap_or_default(),
+            list.len()
+        ),
+    ));
+    for c in list {
+        let Some(id) = c.id else { continue };
+        let name = c
+            .names
+            .and_then(|n| n.into_iter().next())
+            .map(|n| n.trim_start_matches('/').to_string())
+            .unwrap_or_else(|| id.chars().take(12).collect());
+        let opts = LogsOptionsBuilder::default()
+            .stdout(true)
+            .stderr(true)
+            .tail("1")
+            .build();
+        let mut stream = docker.logs(&id, Some(opts));
+        let probe = tokio::time::timeout(LOG_PROBE_TIMEOUT, stream.next()).await;
+        let (status, detail) = match probe {
+            Ok(Some(Err(e))) => (Status::Warn, format!("logs not readable: {e}")),
+            Err(_) => (Status::Warn, "logs not readable: timed out".to_string()),
+            Ok(_) => (Status::Ok, "logs readable".to_string()),
+        };
+        out.push(item(format!("container {name}"), status, detail));
+    }
+}
+
+async fn hub_check(cfg: &Config) -> Item {
+    let lc = LinkConfig {
+        hub_url: cfg.hub_url.clone(),
+        token: cfg.token.clone(),
+        pin: cfg.fingerprint,
+        hostname: hostname(),
+    };
+    let target = format!(
+        "{}:{}",
+        cfg.hub_url.host_str().unwrap_or("?"),
+        cfg.hub_url.port_or_known_default().unwrap_or(443)
+    );
+    match link::probe(&lc).await {
+        Ok(host_id) => item(
+            "hub",
+            Status::Ok,
+            format!("{target} reachable, fingerprint matches, token accepted (host {host_id})"),
+        ),
+        Err(LinkError::Rejected(m)) => item("hub", Status::Fail, format!("{target} rejected: {m}")),
+        Err(LinkError::Transport(m)) => {
+            item("hub", Status::Fail, format!("{target} unreachable: {m}"))
+        }
+    }
+}

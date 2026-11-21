@@ -1,1 +1,51 @@
-fn main() {}
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use loghub_collector::cli::{Cli, Cmd};
+use loghub_collector::config::{Config, DEFAULT_CONFIG_PATH};
+use loghub_collector::{check, run};
+use tracing_subscriber::EnvFilter;
+
+fn load_config(path: Option<PathBuf>) -> Result<Config, ExitCode> {
+    let explicit = path.is_some();
+    let path = path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
+    Config::load(&path, explicit, |k| std::env::var(k).ok()).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(2)
+    })
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse(); // usage errors exit 2
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    match cli.cmd {
+        Cmd::Run { config } => match load_config(config) {
+            Ok(cfg) => ExitCode::from(run::run(cfg).await),
+            Err(code) => code,
+        },
+        Cmd::Check { config, json } => match load_config(config) {
+            Ok(cfg) => {
+                let report = check::run(&cfg).await;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("report serializes")
+                    );
+                } else {
+                    print!("{}", report.text());
+                }
+                ExitCode::from(if report.ok { 0 } else { 1 })
+            }
+            Err(code) => code,
+        },
+    }
+}

@@ -60,6 +60,17 @@ fn clamp_pct(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 100.0) }
 }
 
+/// This machine's name for `Hello`: `/etc/hostname` (trimmed), else the
+/// kernel host name, else `unknown`.
+pub fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| System::host_name().ok())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
