@@ -22,6 +22,7 @@ use crate::outbox::Outbox;
 
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const BATCH_LINES: usize = 500;
 
@@ -79,14 +80,24 @@ fn send_text(msg: &CollectorMsg) -> Result<Message, LinkError> {
 }
 
 /// Runs one connection: connect, hello, welcome, then flush the outbox every
-/// 250 ms or when notified, applying `Config` pushes. Returns `Ok(())` when the
-/// hub closes the socket cleanly.
+/// 250 ms or when notified, applying `Config` pushes. Only `wss://` URLs are
+/// accepted; anything else is `Rejected` before any connection is made.
+///
+/// Returns `Ok(())` only when the hub closes the socket cleanly after
+/// `Welcome`; a close before `Welcome` is `Err(Transport)`. Callers should
+/// reset their backoff only for connections that stayed up for a while.
 pub async fn run(
     cfg: &LinkConfig,
     outbox: Arc<Mutex<Outbox>>,
     notify: Arc<Notify>,
     config_tx: watch::Sender<CollectorConfig>,
 ) -> Result<(), LinkError> {
+    if cfg.hub_url.scheme() != "wss" {
+        return Err(LinkError::Rejected(format!(
+            "hub URL scheme must be wss, got {}",
+            cfg.hub_url.scheme()
+        )));
+    }
     let url = format!("{}/ingest/v1", cfg.hub_url.as_str().trim_end_matches('/'));
     let mut req = url.into_client_request().map_err(transport)?;
     let auth = HeaderValue::from_str(&format!("Bearer {}", cfg.token))
@@ -194,8 +205,29 @@ where
         let msgs = o.drain(BATCH_LINES);
         (msgs, !o.is_empty())
     };
-    for m in &msgs {
-        ws.send(send_text(m)?).await.map_err(transport)?;
+    for (i, m) in msgs.iter().enumerate() {
+        let sent = match tokio::time::timeout(SEND_TIMEOUT, ws.send(send_text(m)?)).await {
+            Ok(r) => r.map_err(transport),
+            Err(_) => Err(LinkError::Transport("send timeout".into())),
+        };
+        if let Err(e) = sent {
+            // The batch is lost, but re-report any drop count it carried (and
+            // any not yet attempted) so the hub still learns about it.
+            let lost: u64 = msgs[i..]
+                .iter()
+                .map(|m| match m {
+                    CollectorMsg::Dropped { count } => *count,
+                    _ => 0,
+                })
+                .sum();
+            if lost > 0 {
+                outbox
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .restore_dropped(lost);
+            }
+            return Err(e);
+        }
     }
     if more {
         // Come back soon without starving the read side.
@@ -403,5 +435,33 @@ mod tests {
             }
             r => panic!("expected Rejected, got {r:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn link_plain_ws_scheme_is_rejected_without_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let lcfg = cfg(&url, Fingerprint::of_der(b"x"));
+        assert!(matches!(run_once(&lcfg).await, Err(LinkError::Rejected(_))));
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "collector must not connect over ws://");
+    }
+
+    #[tokio::test]
+    async fn link_close_before_welcome_is_transport_error() {
+        let srv = test_server().await;
+        let lcfg = cfg(&srv.url, srv.pin);
+        tokio::spawn(async move {
+            let (tcp, _) = srv.listener.accept().await.unwrap();
+            let tls = srv.acceptor.accept(tcp).await.unwrap();
+            let mut ws = accept_hdr_async(tls, |_: &Request, r: Response| Ok(r))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+        });
+        assert!(matches!(
+            run_once(&lcfg).await,
+            Err(LinkError::Transport(_))
+        ));
     }
 }

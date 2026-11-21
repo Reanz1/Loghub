@@ -83,6 +83,11 @@ impl Outbox {
         out
     }
 
+    /// Re-queue a `Dropped` count whose batch failed to send.
+    pub fn restore_dropped(&mut self, count: u64) {
+        self.unreported += count;
+    }
+
     /// True when `drain` would return something.
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
@@ -155,6 +160,20 @@ mod tests {
             m => panic!("unexpected {m:?}"),
         }
         assert_eq!(msgs.len(), 3);
+    }
+
+    #[test]
+    fn outbox_restore_dropped_is_re_reported() {
+        let mut o = Outbox::new(5);
+        o.push_line(line("aaaaa"));
+        o.push_line(line("bbbbb"));
+        assert_eq!(o.drain(100)[0], CollectorMsg::Dropped { count: 1 });
+        assert!(o.drain(100).is_empty());
+        o.restore_dropped(1);
+        assert!(!o.is_empty());
+        assert_eq!(o.drain(100), vec![CollectorMsg::Dropped { count: 1 }]);
+        // The cumulative total is unchanged by a restore.
+        assert_eq!(o.dropped(), 1);
     }
 
     #[test]
