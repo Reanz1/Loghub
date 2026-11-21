@@ -24,17 +24,25 @@ const KEYS: &str = "password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|
 
 /// Built-in rules as `(id, pattern)`. A group whose name starts with
 /// `secret` marks the text to replace; without one, the whole match goes.
+/// Custom rules may only use a group named exactly `secret`.
 fn builtin_rules() -> Vec<(String, String)> {
     // A key is an optional identifier prefix, the keyword, then a separator,
     // so `accessToken=x` and `DB_PASSWORD=x` match but `tokens=5` does not.
+    // Values: closed quotes (plain or JSON-escaped `\"`), then an unclosed
+    // quote masked to end of line, then a bare run up to whitespace or `&`.
     const VALUE: &str = concat!(
-        r#"(?:"(?P<secret_dq>(?:[^"\\]|\\.)*)""#,
+        r#"(?:\\"(?P<secret_edq>(?:[^"\\]|\\[^"])*)\\""#,
+        r#"|"(?P<secret_dq>(?:[^"\\]|\\.)*)""#,
         r#"|'(?P<secret_sq>(?:[^'\\]|\\.)*)'"#,
-        r#"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>[^\s&,;"']+))"#,
+        r#"|\\"(?P<secret_uedq>.*)"#,
+        r#"|"(?P<secret_udq>.*)"#,
+        r#"|'(?P<secret_usq>.*)"#,
+        r#"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>[^\s&]+))"#,
     );
-    let kv = format!(r#"(?i)(?:{KEYS})["']?\s*[:=]\s*{VALUE}"#);
-    // `pass` is common in prose, so only `pass=x` and `"pass":"x"` count.
-    let pass = format!(r#"(?i)(?:pass\s*=|["']pass["']\s*[:=])\s*{VALUE}"#);
+    let kv = format!(r#"(?i)(?:{KEYS})(?:\\?["'])?\s*[:=]\s*{VALUE}"#);
+    // `pass` is common in prose: only `pass=x` and `"pass":"x"`, and only at
+    // identifier start or after a separator (`db_pass`, `db.pass`), not `bypass`.
+    let pass = format!(r#"(?i)(?:^|[^A-Za-z0-9])(?:pass\s*=|pass\\?["']\s*[:=])\s*{VALUE}"#);
     [
         ("builtin:key-value", kv.as_str()),
         ("builtin:pass", pass.as_str()),
@@ -44,7 +52,7 @@ fn builtin_rules() -> Vec<(String, String)> {
         ),
         (
             "builtin:url-userinfo",
-            r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:(?P<secret>[^\s/]+)@",
+            r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#@:]*:(?P<secret>[^\s/?#]*)@",
         ),
         (
             "builtin:jwt",
@@ -58,10 +66,12 @@ fn builtin_rules() -> Vec<(String, String)> {
     .collect()
 }
 
-static PEM_BEGIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("static regex"));
-static PEM_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("static regex"));
+static PEM_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").expect("static regex")
+});
+static PEM_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").expect("static regex")
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaskError {
@@ -89,7 +99,7 @@ pub struct BlockState {
 
 struct Rule {
     re: Regex,
-    /// Capture indices of groups named `secret*`; empty means whole match.
+    /// Capture indices of secret groups; empty means whole match.
     secret_groups: Vec<usize>,
 }
 
@@ -100,23 +110,26 @@ pub struct Masker {
 
 impl Masker {
     pub fn builtin() -> Masker {
-        Self::build(builtin_rules()).expect("built-in mask rules compile")
+        Self::build(builtin_rules(), usize::MAX).expect("built-in mask rules compile")
     }
 
     /// Built-in rules plus the given custom rules.
     pub fn with_custom(rules: &[MaskRuleSpec]) -> Result<Masker, MaskError> {
         let mut all = builtin_rules();
+        let builtin_count = all.len();
         all.extend(rules.iter().map(|r| (r.id.clone(), r.pattern.clone())));
-        Self::build(all)
+        Self::build(all, builtin_count)
     }
 
-    fn build(specs: Vec<(String, String)>) -> Result<Masker, MaskError> {
+    /// The first `builtin_count` specs are built-ins.
+    fn build(specs: Vec<(String, String)>, builtin_count: usize) -> Result<Masker, MaskError> {
         let err = |id: &str, e: regex::Error| MaskError::InvalidPattern {
             id: id.to_string(),
             reason: e.to_string(),
         };
         let mut rules = Vec::with_capacity(specs.len());
-        for (id, pattern) in &specs {
+        for (i, (id, pattern)) in specs.iter().enumerate() {
+            let builtin = i < builtin_count;
             let re = RegexBuilder::new(pattern)
                 .size_limit(SIZE_LIMIT)
                 .build()
@@ -124,7 +137,9 @@ impl Masker {
             let secret_groups = re
                 .capture_names()
                 .enumerate()
-                .filter(|(_, n)| n.is_some_and(|n| n.starts_with("secret")))
+                .filter(|(_, n)| {
+                    n.is_some_and(|n| n == "secret" || (builtin && n.starts_with("secret")))
+                })
                 .map(|(i, _)| i)
                 .collect();
             rules.push(Rule { re, secret_groups });

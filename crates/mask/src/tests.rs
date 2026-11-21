@@ -57,6 +57,27 @@ const CASES: &[(&str, &str)] = &[
         "https://bob:p@ss@example.com/x",
         "https://bob:••••••@example.com/x",
     ),
+    (
+        r#"{"msg":"{\"password\":\"hunter2\"}"}"#,
+        r#"{"msg":"{\"password\":\"••••••\"}"}"#,
+    ),
+    (r#"password="hunter2"#, r#"password="••••••"#),
+    (
+        r#"{"password":"hunter2 truncated"#,
+        r#"{"password":"••••••"#,
+    ),
+    ("password='hunter2 x", "password='••••••"),
+    (
+        "redis://:hunter2@localhost:6379/0",
+        "redis://:••••••@localhost:6379/0",
+    ),
+    ("password=abc;def x", "password=•••••• x"),
+    ("password=ab'cd\"e x", "password=•••••• x"),
+    ("http://host:8443?to=a@b.com", "http://host:8443?to=a@b.com"),
+    ("DB_PASS=x", "DB_PASS=••••••"),
+    (r#"{"db_pass":"x"}"#, r#"{"db_pass":"••••••"}"#),
+    ("db.pass=x", "db.pass=••••••"),
+    ("bypass=1 compass=north", "bypass=1 compass=north"),
     ("", ""),
     ("héllo wörld ✓", "héllo wörld ✓"),
 ];
@@ -155,10 +176,12 @@ fn untouched_line_is_borrowed() {
 
 #[test]
 fn clamp_len_cuts_on_char_boundary() {
-    let long = "é".repeat(20_000);
+    let long = format!("a{}", "é".repeat(20_000));
     let out = clamp_len(&long);
-    assert!(out.len() <= MAX_LINE_BYTES + " …[truncated]".len());
-    assert!(out.ends_with(" …[truncated]"));
+    let suffix = " …[truncated]";
+    assert!(out.ends_with(suffix));
+    assert_eq!(out.len() - suffix.len(), MAX_LINE_BYTES - 1);
+    assert_eq!(&out[..MAX_LINE_BYTES - 1], &long[..MAX_LINE_BYTES - 1]);
     assert!(matches!(clamp_len("short"), Cow::Borrowed("short")));
 }
 
@@ -184,4 +207,27 @@ fn unterminated_private_key_closes_after_100_lines() {
             assert_eq!(out, "body", "line {i}");
         }
     }
+}
+
+#[test]
+fn custom_rule_only_exact_secret_group() {
+    let m = Masker::with_custom(&[MaskRuleSpec {
+        id: "r3".into(),
+        pattern: "key (?P<secret_x>[a-z]+) (?P<secret>[0-9]+)".into(),
+    }])
+    .unwrap();
+    let mut s = BlockState::default();
+    assert_eq!(m.mask(&mut s, "key abc 123"), "key abc ••••••");
+}
+
+#[test]
+fn pgp_private_key_block() {
+    let m = Masker::builtin();
+    let mut s = BlockState::default();
+    let b = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+    let e = "-----END PGP PRIVATE KEY BLOCK-----";
+    assert_eq!(m.mask(&mut s, b), b);
+    assert_eq!(m.mask(&mut s, "lQOYBF"), MARKER);
+    assert_eq!(m.mask(&mut s, e), e);
+    assert_eq!(m.mask(&mut s, "after"), "after");
 }
