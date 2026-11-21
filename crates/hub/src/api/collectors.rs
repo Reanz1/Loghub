@@ -1,0 +1,299 @@
+//! Collector enrolment, listing and revocation.
+//!
+//! The token is returned once, by `POST /api/v1/collectors`; only its SHA-256
+//! is stored. Never log tokens here.
+
+// Handlers return `Result<_, Response>` so `?` yields the JSON error body.
+#![allow(clippy::result_large_err)]
+
+use std::collections::HashMap;
+use std::fmt::Display;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get};
+use axum::{Json, Router, middleware};
+use serde::Deserialize;
+use serde_json::json;
+use url::{Host, Url};
+
+use crate::auth::{JsonBody, error};
+use crate::crypto::tokens;
+use crate::state::AppState;
+use crate::store::{self, CollectorId, HostId, StoreError};
+
+/// Longest standalone host name, in chars, after trimming.
+pub const MAX_HOST_NAME_CHARS: usize = 64;
+/// Setting overriding the hub URL given to collectors (a JSON string).
+pub const PUBLIC_URL_SETTING: &str = "public_url";
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/collectors", get(list).post(enrol))
+        .route("/api/v1/collectors/{id}", delete(revoke))
+        .layer(middleware::map_response(super::no_store))
+}
+
+fn internal(e: impl Display) -> Response {
+    tracing::error!(error = %e, "collectors api: internal error");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+}
+
+#[derive(Deserialize)]
+struct EnrolBody {
+    host_id: Option<String>,
+    new_host_name: Option<String>,
+}
+
+enum Target {
+    Existing(HostId),
+    New(String),
+}
+
+fn target(body: EnrolBody) -> Result<Target, Response> {
+    let bad = || error(StatusCode::UNPROCESSABLE_ENTITY, "bad_request");
+    match (body.host_id, body.new_host_name) {
+        (Some(id), None) => Ok(Target::Existing(HostId(id))),
+        (None, Some(name)) => {
+            let name = name.trim();
+            let n = name.chars().count();
+            if n == 0 || n > MAX_HOST_NAME_CHARS {
+                return Err(bad());
+            }
+            Ok(Target::New(name.to_string()))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Only plain DNS names (after IDNA) and IP literals: the result is pasted
+/// into shell commands and YAML.
+fn safe_host(host: Host<&str>) -> Option<String> {
+    match host {
+        Host::Domain(d)
+            if !d.is_empty()
+                && d.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') =>
+        {
+            Some(d.to_string())
+        }
+        Host::Domain(_) => None,
+        Host::Ipv4(a) => Some(a.to_string()),
+        Host::Ipv6(a) => Some(format!("[{a}]")),
+    }
+}
+
+/// `wss://host:port` from an `https://` or `wss://` URL; path ignored.
+pub fn hub_url_from(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "https" | "wss")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(format!("wss://{}:{port}", safe_host(url.host()?)?))
+}
+
+/// `wss://host:port` from a request `Host` value (`host[:port]`).
+fn hub_url_from_host(authority: &str) -> Option<String> {
+    let ok = !authority.is_empty()
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b));
+    if !ok {
+        return None;
+    }
+    hub_url_from(&format!("wss://{authority}"))
+}
+
+/// Setting `public_url`, else `--public-url`, else `wss://<request Host>`.
+async fn hub_url(st: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<String, Response> {
+    let setting = store::blocking(st.store.clone(), |s| s.get_setting(PUBLIC_URL_SETTING))
+        .await
+        .map_err(internal)?;
+    if let Some(v) = setting {
+        return v
+            .as_str()
+            .and_then(hub_url_from)
+            .ok_or_else(|| internal("setting public_url is not an https:// or wss:// URL"));
+    }
+    if let Some(u) = &st.public_url {
+        return hub_url_from(u.as_str())
+            .ok_or_else(|| internal("--public-url is not an https:// or wss:// URL"));
+    }
+    let authority = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    authority
+        .and_then(hub_url_from_host)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "bad_host"))
+}
+
+fn compose_snippet(hub_url: &str, token: &str, fingerprint: &str) -> String {
+    format!(
+        "services:
+  loghub-collector:
+    image: loghub-collector:dev
+    restart: unless-stopped
+    environment:
+      LOGHUB_HUB_URL: \"{hub_url}\"
+      LOGHUB_TOKEN: \"{token}\"
+      LOGHUB_FINGERPRINT: \"{fingerprint}\"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+"
+    )
+}
+
+async fn enrol(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    JsonBody(body): JsonBody<EnrolBody>,
+) -> Result<Response, Response> {
+    let target = target(body)?;
+    // Resolve the URL first so a bad Host creates nothing.
+    let hub_url = hub_url(&st, &headers, &uri).await?;
+    let (token, hash) = tokens::new_collector_token();
+    let created = store::blocking(st.store.clone(), move |s| {
+        let host = match target {
+            Target::Existing(id) => {
+                if !s.list_hosts()?.iter().any(|h| h.id == id) {
+                    return Ok(None);
+                }
+                id
+            }
+            Target::New(name) => s.create_standalone_host(&name)?,
+        };
+        let collector = s.create_collector(&host, &hash)?;
+        Ok::<_, StoreError>(Some((collector, host)))
+    })
+    .await
+    .map_err(internal)?;
+    let Some((collector, host)) = created else {
+        return Err(error(StatusCode::NOT_FOUND, "not_found"));
+    };
+    tracing::info!(collector = %collector.0, host = %host.0, "collector enrolled");
+    let fingerprint = st.tls_fingerprint.to_string();
+    let systemd = format!(
+        "sudo ./install.sh --hub-url {hub_url} --token {token} --fingerprint {fingerprint}"
+    );
+    let docker_compose = compose_snippet(&hub_url, &token, &fingerprint);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "collector_id": collector.0,
+            "host_id": host.0,
+            "token": token,
+            "fingerprint": fingerprint,
+            "hub_url": hub_url,
+            "commands": { "systemd": systemd, "docker_compose": docker_compose },
+        })),
+    )
+        .into_response())
+}
+
+async fn list(State(st): State<AppState>) -> Result<Response, Response> {
+    let (rows, hosts) = store::blocking(st.store.clone(), |s| {
+        Ok::<_, StoreError>((s.list_collectors()?, s.list_hosts()?))
+    })
+    .await
+    .map_err(internal)?;
+    let names: HashMap<HostId, String> = hosts.into_iter().map(|h| (h.id, h.name)).collect();
+    let collectors: Vec<_> = rows
+        .into_iter()
+        .map(|r| {
+            let live = st.registry.info(&r.id);
+            let (version, cipher) = match &live {
+                Some(i) => (Some(i.version.clone()), Some(i.cipher.clone())),
+                None => (r.version.clone(), r.cipher.clone()),
+            };
+            json!({
+                "id": r.id.0,
+                "host_id": r.host_id.0,
+                "host_name": names.get(&r.host_id),
+                "created_ms": r.created_ms,
+                "last_seen_ms": r.last_seen_ms,
+                "online": live.is_some(),
+                "version": version,
+                "cipher": cipher,
+                "connected_ms": live.as_ref().map(|i| i.connected_ms),
+                "dropped": live.as_ref().map(|i| i.dropped),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "collectors": collectors })).into_response())
+}
+
+async fn revoke(State(st): State<AppState>, Path(id): Path<String>) -> Result<Response, Response> {
+    let id = CollectorId(id);
+    let del = id.clone();
+    match store::blocking(st.store.clone(), move |s| s.delete_collector(&del)).await {
+        Ok(()) => {}
+        Err(StoreError::NotFound) => return Err(error(StatusCode::NOT_FOUND, "not_found")),
+        Err(e) => return Err(internal(e)),
+    }
+    st.registry.kick(&id);
+    tracing::info!(collector = %id.0, "collector revoked");
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_url_rules() {
+        assert_eq!(
+            hub_url_from("https://logs.example.org").as_deref(),
+            Some("wss://logs.example.org:443")
+        );
+        assert_eq!(
+            hub_url_from("wss://192.0.2.20:8443/x?y").as_deref(),
+            Some("wss://192.0.2.20:8443")
+        );
+        assert_eq!(
+            hub_url_from("https://[2001:db8::1]:9443").as_deref(),
+            Some("wss://[2001:db8::1]:9443")
+        );
+        assert_eq!(hub_url_from("http://logs.example.org"), None);
+        assert_eq!(hub_url_from("https://u:p@logs.example.org"), None);
+        assert_eq!(hub_url_from("not a url"), None);
+
+        assert_eq!(
+            hub_url_from_host("192.0.2.10:8443").as_deref(),
+            Some("wss://192.0.2.10:8443")
+        );
+        assert_eq!(
+            hub_url_from_host("Logs.Example.org").as_deref(),
+            Some("wss://logs.example.org:443")
+        );
+        for bad in [
+            "", "a;b", "a b", "a/b", "a$(id)", "a`x`", "a\"b", "x@y", "a'b",
+        ] {
+            assert_eq!(hub_url_from_host(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn enrol_body_rules() {
+        let b = |h: Option<&str>, n: Option<&str>| EnrolBody {
+            host_id: h.map(str::to_string),
+            new_host_name: n.map(str::to_string),
+        };
+        assert!(matches!(
+            target(b(Some("h"), None)),
+            Ok(Target::Existing(_))
+        ));
+        assert!(matches!(target(b(None, Some(" n "))), Ok(Target::New(n)) if n == "n"));
+        assert!(target(b(None, None)).is_err());
+        assert!(target(b(Some("h"), Some("n"))).is_err());
+        assert!(target(b(None, Some(" \t "))).is_err());
+        assert!(target(b(None, Some(&"a".repeat(65)))).is_err());
+        assert!(target(b(None, Some(&"é".repeat(64)))).is_ok());
+    }
+}

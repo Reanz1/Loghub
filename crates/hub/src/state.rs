@@ -3,11 +3,13 @@
 use std::sync::{Arc, Mutex};
 
 use loghub_tls::Fingerprint;
+use tokio::sync::broadcast;
 use url::Url;
 
 use crate::auth::ratelimit::LoginLimiter;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
+use crate::ingest::{LiveEvent, Registry};
 use crate::store::{self, Store};
 
 #[derive(Clone)]
@@ -19,7 +21,15 @@ pub struct AppState {
     pub limiter: Arc<LoginLimiter>,
     pub tls_fingerprint: Fingerprint,
     pub public_url: Option<Url>,
+    /// Stored lines, metrics and inventory changes. Publishers never block;
+    /// lagging subscribers see `RecvError::Lagged`.
+    pub live: broadcast::Sender<LiveEvent>,
+    /// Live collector connections.
+    pub registry: Arc<Registry>,
 }
+
+/// Capacity of [`AppState::live`].
+pub const LIVE_CAPACITY: usize = 4096;
 
 impl AppState {
     /// Builds the state. While no admin exists a fresh setup code is
@@ -41,6 +51,8 @@ impl AppState {
             limiter: Arc::new(LoginLimiter::new()),
             tls_fingerprint,
             public_url,
+            live: broadcast::channel(LIVE_CAPACITY).0,
+            registry: Arc::new(Registry::new()),
         })
     }
 

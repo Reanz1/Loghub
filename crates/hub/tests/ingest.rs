@@ -1,0 +1,1105 @@
+//! Integration tests for collector ingest, enrolment and config push. The hub
+//! is served over real TLS on `127.0.0.1:0`; the collector side is the real
+//! `loghub_collector::link` client, or a hand-written WebSocket client.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode, header};
+use futures_util::{SinkExt, StreamExt};
+use loghub_collector::link::{self, LinkConfig, LinkError};
+use loghub_collector::outbox::Outbox;
+use loghub_hub::crypto::{tls, tokens};
+use loghub_hub::ingest::LiveEvent;
+use loghub_hub::state::AppState;
+use loghub_hub::store::{
+    self, CollectorId, HostId, SessionRow, SourceId, SqliteStore, Store, StoredLine,
+};
+use loghub_proto::{
+    CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, Level, LogLine,
+    PROTOCOL_VERSION, SourceInfo, SourceKind, SourceState, Stream,
+};
+use loghub_tls::{Fingerprint, Strength, pinned_client_config};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+use tower::ServiceExt;
+use url::Url;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------
+// Harness
+
+struct Hub {
+    state: AppState,
+    app: Router,
+    url: Url,
+    pin: Fingerprint,
+    dir: PathBuf,
+    cookie: String,
+    csrf: String,
+    _server: JoinHandle<()>,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self._server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn temp_dir() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "loghub-ingest-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn start_hub() -> Hub {
+    let dir = temp_dir();
+    let store = Arc::new(SqliteStore::open(dir.join("loghub.db")).unwrap());
+    let cert = tls::load_or_create(&dir).unwrap();
+    let mut state = AppState::for_tests(store);
+    state.tls_fingerprint = cert.fingerprint;
+
+    // A logged-in admin session for the API calls.
+    let (sid, id_hash) = tokens::new_session_id();
+    let csrf = tokens::new_session_id().0;
+    let now = now_ms();
+    state
+        .store
+        .create_session(&SessionRow {
+            id_hash,
+            csrf: csrf.clone(),
+            created_ms: now,
+            expires_ms: now + 3_600_000,
+            last_seen_ms: now,
+        })
+        .unwrap();
+
+    let app = loghub_hub::api::router(state.clone());
+    let rustls = loghub_tls::server_config(cert.cert_der, cert.key_der, Strength::Auto).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = axum_server::from_tcp_rustls(
+        listener,
+        axum_server::tls_rustls::RustlsConfig::from_config(rustls),
+    )
+    .unwrap();
+    let svc = app
+        .clone()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let task = tokio::spawn(async move {
+        server.serve(svc).await.unwrap();
+    });
+    Hub {
+        state,
+        app,
+        url: Url::parse(&format!("wss://{addr}")).unwrap(),
+        pin: cert.fingerprint,
+        dir,
+        cookie: format!("lh_session={sid}"),
+        csrf,
+        _server: task,
+    }
+}
+
+struct Resp {
+    status: StatusCode,
+    json: Value,
+    text: String,
+    no_store: bool,
+}
+
+impl Hub {
+    /// API call through the router (no TLS), with the admin session.
+    async fn api(&self, method: Method, uri: &str, body: Option<Value>) -> Resp {
+        self.api_with(method, uri, body, true, Some("192.0.2.10:8443"))
+            .await
+    }
+
+    async fn api_with(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        authed: bool,
+        host: Option<&str>,
+    ) -> Resp {
+        let mut b = Request::builder().method(method).uri(uri);
+        if authed {
+            b = b
+                .header(header::COOKIE, &self.cookie)
+                .header("x-csrf-token", &self.csrf);
+        }
+        if let Some(h) = host {
+            b = b.header(header::HOST, h);
+        }
+        let mut req = match body {
+            Some(v) => b
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        };
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let no_store = res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|v| v == "no-store");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Resp {
+            status,
+            json,
+            text,
+            no_store,
+        }
+    }
+
+    /// Enrols a collector for a new standalone host `docker-main`.
+    async fn enrol(&self) -> Enrolled {
+        let r = self
+            .api(
+                Method::POST,
+                "/api/v1/collectors",
+                Some(json!({"new_host_name": "docker-main"})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        Enrolled {
+            token: r.json["token"].as_str().unwrap().to_string(),
+            host: HostId(r.json["host_id"].as_str().unwrap().to_string()),
+            collector: CollectorId(r.json["collector_id"].as_str().unwrap().to_string()),
+        }
+    }
+
+    fn link_cfg(&self, token: &str) -> LinkConfig {
+        LinkConfig {
+            hub_url: self.url.clone(),
+            token: token.to_string(),
+            pin: self.pin,
+            hostname: "docker-main".into(),
+        }
+    }
+
+    fn store(&self) -> Arc<dyn Store> {
+        self.state.store.clone()
+    }
+}
+
+struct Enrolled {
+    token: String,
+    host: HostId,
+    collector: CollectorId,
+}
+
+/// A `link::run` running in the background.
+struct Running {
+    outbox: Arc<Mutex<Outbox>>,
+    notify: Arc<Notify>,
+    config_rx: watch::Receiver<CollectorConfig>,
+    task: JoinHandle<Result<(), LinkError>>,
+}
+
+impl Running {
+    fn push_line(&self, source: &str, text: &str) {
+        self.outbox.lock().unwrap().push_line(line(source, text));
+        self.notify.notify_one();
+    }
+
+    fn set_sources(&self, sources: Vec<SourceInfo>) {
+        self.outbox.lock().unwrap().set_sources(sources);
+        self.notify.notify_one();
+    }
+
+    async fn finished(self) -> Result<(), LinkError> {
+        tokio::time::timeout(WAIT, self.task)
+            .await
+            .expect("link::run returned in time")
+            .unwrap()
+    }
+}
+
+fn spawn_run(cfg: LinkConfig) -> Running {
+    let outbox = Arc::new(Mutex::new(Outbox::new(1 << 20)));
+    let notify = Arc::new(Notify::new());
+    let (config_tx, config_rx) = watch::channel(CollectorConfig {
+        sample_interval_s: 0,
+        custom_mask_rules: Vec::new(),
+    });
+    let task = tokio::spawn({
+        let (o, n) = (outbox.clone(), notify.clone());
+        async move { link::run(&cfg, o, n, config_tx).await }
+    });
+    Running {
+        outbox,
+        notify,
+        config_rx,
+        task,
+    }
+}
+
+async fn run_once(cfg: LinkConfig) -> Result<(), LinkError> {
+    spawn_run(cfg).finished().await
+}
+
+fn source(key: &str) -> SourceInfo {
+    SourceInfo {
+        key: key.to_string(),
+        name: key.trim_start_matches("docker:").to_string(),
+        kind: SourceKind::Container,
+        stack: None,
+        logs_available: true,
+        unavailable_reason: None,
+        state: SourceState::Running,
+    }
+}
+
+fn line(source: &str, text: &str) -> LogLine {
+    LogLine {
+        source: source.to_string(),
+        ts_ms: 1_700_000_000_000,
+        level: Level::Error,
+        stream: Stream::Stdout,
+        text: text.to_string(),
+    }
+}
+
+async fn wait_until<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let start = Instant::now();
+    while start.elapsed() < WAIT {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+async fn source_id(st: &Arc<dyn Store>, host: &HostId, key: &str) -> Option<SourceId> {
+    let (host, key) = (host.clone(), key.to_string());
+    store::blocking(st.clone(), move |s| s.list_sources(&host))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.info.key == key)
+        .map(|r| r.id)
+}
+
+/// Waits until `n` lines are stored for (`host`, `key`); returns them.
+async fn wait_lines(hub: &Hub, host: &HostId, key: &str, n: usize) -> Vec<StoredLine> {
+    let st = hub.store();
+    let start = Instant::now();
+    while start.elapsed() < WAIT {
+        if let Some(sid) = source_id(&st, host, key).await {
+            let got = store::blocking(st.clone(), move |s| s.logs_before(sid, None, 1000))
+                .await
+                .unwrap();
+            if got.len() >= n {
+                return got;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {n} lines on {key}");
+}
+
+async fn wait_online(hub: &Hub, id: &CollectorId, online: bool) {
+    wait_until("registry online state", || async {
+        hub.state.registry.online(id) == online
+    })
+    .await;
+}
+
+// Hand-written client ------------------------------------------------------
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn raw_connect(hub: &Hub, token: Option<&str>) -> Result<Ws, WsError> {
+    let mut req = format!("{}/ingest/v1", hub.url.as_str().trim_end_matches('/'))
+        .into_client_request()
+        .unwrap();
+    if let Some(t) = token {
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {t}")).unwrap(),
+        );
+    }
+    let connector = Connector::Rustls(pinned_client_config(hub.pin));
+    let (ws, _) =
+        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector)).await?;
+    Ok(ws)
+}
+
+async fn send(ws: &mut Ws, m: &CollectorMsg) {
+    ws.send(Message::text(serde_json::to_string(m).unwrap()))
+        .await
+        .unwrap();
+}
+
+/// Next hub message, or `None` once the socket is closed.
+async fn recv(ws: &mut Ws) -> Option<HubMsg> {
+    loop {
+        match tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("hub answered in time")
+        {
+            Some(Ok(Message::Text(t))) => return Some(serde_json::from_str(&t).unwrap()),
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return None,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+fn hello(protocol: u32) -> CollectorMsg {
+    CollectorMsg::Hello {
+        protocol,
+        collector_version: "0.1.0-test".into(),
+        hostname: "docker-main".into(),
+        cipher: "TLS13_AES_256_GCM_SHA384".into(),
+    }
+}
+
+/// Connects, says Hello and reads Welcome + Config.
+async fn raw_session(hub: &Hub, token: &str) -> Ws {
+    let mut ws = raw_connect(hub, Some(token)).await.unwrap();
+    send(&mut ws, &hello(PROTOCOL_VERSION)).await;
+    assert!(matches!(recv(&mut ws).await, Some(HubMsg::Welcome { .. })));
+    assert!(matches!(recv(&mut ws).await, Some(HubMsg::Config { .. })));
+    ws
+}
+
+/// True if the socket is closed by the hub within `WAIT` (data ignored).
+async fn closed_by_hub(ws: &mut Ws) -> bool {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return true,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn db_contains(dir: &std::path::Path, needle: &[u8]) -> bool {
+    ["loghub.db", "loghub.db-wal", "loghub.db-shm"]
+        .iter()
+        .filter_map(|f| std::fs::read(dir.join(f)).ok())
+        .any(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+}
+
+// ---------------------------------------------------------------------------
+// Masking
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_never_stored() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let run = spawn_run(hub.link_cfg(&e.token));
+    run.set_sources(vec![source("docker:db")]);
+    run.push_line("docker:db", "db password=hunter2 ERROR x");
+
+    let lines = wait_lines(&hub, &e.host, "docker:db", 1).await;
+    assert_eq!(lines[0].text, "db password=•••••• ERROR x");
+    assert_eq!(lines[0].level, Level::Error);
+    assert!(!db_contains(&hub.dir, b"hunter2"), "secret reached the db");
+    run.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_masks_even_if_collector_did_not() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    send(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: vec![source("docker:api")],
+        },
+    )
+    .await;
+    send(
+        &mut ws,
+        &CollectorMsg::Logs {
+            lines: vec![line("docker:api", "auth token=abc123def ok")],
+        },
+    )
+    .await;
+    let lines = wait_lines(&hub, &e.host, "docker:api", 1).await;
+    assert_eq!(lines[0].text, "auth token=•••••• ok");
+    assert!(!db_contains(&hub.dir, b"abc123def"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn huge_line_is_clamped() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    send(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: vec![source("docker:big")],
+        },
+    )
+    .await;
+    let big = "x".repeat(100_000);
+    send(
+        &mut ws,
+        &CollectorMsg::Logs {
+            lines: vec![line("docker:big", &big)],
+        },
+    )
+    .await;
+    let lines = wait_lines(&hub, &e.host, "docker:big", 1).await;
+    assert!(lines[0].text.len() < 16384 + 64, "{}", lines[0].text.len());
+    assert!(lines[0].text.starts_with(&"x".repeat(16384)));
+}
+
+// ---------------------------------------------------------------------------
+// Handshake
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_token_rejected() {
+    let hub = start_hub().await;
+    let r = run_once(hub.link_cfg("lhc_unknownunknownunknownunknownunknownunknow")).await;
+    assert!(matches!(r, Err(LinkError::Rejected(_))), "{r:?}");
+    let p = link::probe(&hub.link_cfg("lhc_nope")).await;
+    assert!(matches!(p, Err(LinkError::Rejected(_))), "{p:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_bearer_is_401() {
+    let hub = start_hub().await;
+    match raw_connect(&hub, None).await {
+        Err(WsError::Http(resp)) => assert_eq!(resp.status().as_u16(), 401),
+        Err(e) => panic!("expected HTTP 401, got {e}"),
+        Ok(_) => panic!("upgrade without a token succeeded"),
+    }
+    // Plain GET without upgrade headers and without a token: also 401.
+    let r = hub
+        .api_with(Method::GET, "/ingest/v1", None, false, None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_pin_rejected() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut cfg = hub.link_cfg(&e.token);
+    cfg.pin = Fingerprint::of_der(b"not the hub certificate");
+    match run_once(cfg).await {
+        Err(LinkError::Rejected(m)) => {
+            assert!(m.contains("certificate fingerprint mismatch"), "{m}")
+        }
+        r => panic!("expected Rejected, got {r:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn protocol_2_rejected() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_connect(&hub, Some(&e.token)).await.unwrap();
+    send(&mut ws, &hello(2)).await;
+    match recv(&mut ws).await {
+        Some(HubMsg::Error { code, .. }) => assert_eq!(code, "protocol_unsupported"),
+        m => panic!("expected protocol_unsupported, got {m:?}"),
+    }
+    assert!(closed_by_hub(&mut ws).await);
+    assert!(!hub.state.registry.online(&e.collector));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_message_must_be_hello() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_connect(&hub, Some(&e.token)).await.unwrap();
+    send(&mut ws, &CollectorMsg::Dropped { count: 1 }).await;
+    assert!(matches!(recv(&mut ws).await, Some(HubMsg::Error { .. })));
+    assert!(closed_by_hub(&mut ws).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_carries_host_and_hello_touches_collector() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_connect(&hub, Some(&e.token)).await.unwrap();
+    send(&mut ws, &hello(PROTOCOL_VERSION)).await;
+    match recv(&mut ws).await {
+        Some(HubMsg::Welcome { host_id }) => assert_eq!(host_id, e.host.0),
+        m => panic!("expected Welcome, got {m:?}"),
+    }
+    match recv(&mut ws).await {
+        Some(HubMsg::Config { config }) => assert_eq!(config, CollectorConfig::default()),
+        m => panic!("expected Config, got {m:?}"),
+    }
+    let rows = hub.store().list_collectors().unwrap();
+    let row = rows.iter().find(|r| r.id == e.collector).unwrap();
+    assert_eq!(row.version.as_deref(), Some("0.1.0-test"));
+    assert_eq!(row.cipher.as_deref(), Some("TLS13_AES_256_GCM_SHA384"));
+    assert!(row.last_seen_ms.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_returns_host_id() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let host = link::probe(&hub.link_cfg(&e.token)).await.unwrap();
+    assert_eq!(host, e.host.0);
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_over_5000_lines_rejected() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    send(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: vec![source("docker:x")],
+        },
+    )
+    .await;
+    let lines = (0..5001).map(|_| line("docker:x", "y")).collect();
+    send(&mut ws, &CollectorMsg::Logs { lines }).await;
+    match recv(&mut ws).await {
+        Some(HubMsg::Error { code, .. }) => assert_eq!(code, "batch_too_large"),
+        m => panic!("expected batch_too_large, got {m:?}"),
+    }
+    assert!(closed_by_hub(&mut ws).await);
+    let sid = source_id(&hub.store(), &e.host, "docker:x").await.unwrap();
+    assert!(hub.store().logs_before(sid, None, 10).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frame_over_4_mib_closes() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    let big = "a".repeat(4 * 1024 * 1024 + 1);
+    // The hub may reset the socket before the whole frame is written.
+    let _ = ws.send(Message::text(big)).await;
+    let (mut code, mut close) = (None, None);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(HubMsg::Error { code: c, .. }) = serde_json::from_str(&t) {
+                        code = Some(c);
+                    }
+                }
+                Some(Ok(Message::Close(f))) => {
+                    close = f.map(|f| u16::from(f.code));
+                    break;
+                }
+                None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .expect("hub closed the socket");
+    // The hub stops reading mid-frame, so its error and close frame can be
+    // lost to a TCP reset while the client is still writing. When they
+    // arrive they must be these.
+    if let Some(c) = code {
+        assert_eq!(c, "message_too_large");
+    }
+    if let Some(c) = close {
+        assert_eq!(c, 1009);
+    }
+    wait_online(&hub, &e.collector, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn message_just_under_4_mib_accepted() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    send(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: vec![source("docker:big")],
+        },
+    )
+    .await;
+    let text = "z".repeat(4 * 1024 * 1024 - 512);
+    send(
+        &mut ws,
+        &CollectorMsg::Logs {
+            lines: vec![line("docker:big", &text)],
+        },
+    )
+    .await;
+    let lines = wait_lines(&hub, &e.host, "docker:big", 1).await;
+    assert!(lines[0].text.starts_with("zzz"));
+    assert!(hub.state.registry.online(&e.collector));
+}
+
+// ---------------------------------------------------------------------------
+// Live events, metrics, config push
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_metrics_and_inventory_published() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut live = hub.state.live.subscribe();
+    let run = spawn_run(hub.link_cfg(&e.token));
+    run.set_sources(vec![source("docker:web")]);
+    run.push_line("docker:web", "GET / 200");
+    run.outbox.lock().unwrap().set_metrics(
+        HostMetrics {
+            ts_ms: now_ms(),
+            cpu_pct: 12.5,
+            mem_pct: 40.0,
+            mem_used_bytes: 4,
+            mem_total_bytes: 10,
+        },
+        vec![ContainerMetrics {
+            source: "docker:web".into(),
+            ts_ms: now_ms(),
+            cpu_pct: 1.5,
+            cpu_docker_pct: 3.0,
+            mem_pct: 2.0,
+            mem_used_bytes: 1,
+            mem_limit_bytes: 50,
+        }],
+    );
+    run.notify.notify_one();
+
+    let (mut inv, mut lines, mut metrics) = (false, None, None);
+    tokio::time::timeout(WAIT, async {
+        while !(inv && lines.is_some() && metrics.is_some()) {
+            match live.recv().await.unwrap() {
+                LiveEvent::InventoryChanged => inv = true,
+                LiveEvent::Lines { source, lines: l } => lines = Some((source, l)),
+                ev @ LiveEvent::Metrics { .. } => metrics = Some(ev),
+            }
+        }
+    })
+    .await
+    .expect("all live events");
+
+    let sid = source_id(&hub.store(), &e.host, "docker:web")
+        .await
+        .unwrap();
+    let (src, l) = lines.unwrap();
+    assert_eq!(src, sid);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].text, "GET / 200");
+    assert_eq!(l[0].source_id, sid);
+    assert!(l[0].id > 0);
+    match metrics.unwrap() {
+        LiveEvent::Metrics {
+            host,
+            origin,
+            host_metrics,
+            sources,
+        } => {
+            assert_eq!(host, e.host);
+            assert_eq!(origin, store::Origin::Collector);
+            assert_eq!(host_metrics.cpu_pct, 12.5);
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].0, sid);
+        }
+        _ => unreachable!(),
+    }
+    let latest = hub.store().latest_metrics().unwrap();
+    assert!(latest.hosts[&e.host].collector.is_some());
+    assert!(latest.sources[&sid].collector.is_some());
+    run.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_counted_on_registry() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    send(&mut ws, &CollectorMsg::Dropped { count: 7 }).await;
+    send(&mut ws, &CollectorMsg::Dropped { count: 3 }).await;
+    wait_until("dropped count", || async {
+        hub.state
+            .registry
+            .info(&e.collector)
+            .is_some_and(|i| i.dropped == 10)
+    })
+    .await;
+    let info = hub.state.registry.info(&e.collector).unwrap();
+    assert_eq!(info.version, "0.1.0-test");
+    assert_eq!(info.cipher, "TLS13_AES_256_GCM_SHA384");
+    assert!(info.connected_ms > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_pushed_to_connected_collector() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut run = spawn_run(hub.link_cfg(&e.token));
+    // Config is sent right after Welcome.
+    tokio::time::timeout(WAIT, run.config_rx.wait_for(|c| c.sample_interval_s == 5))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_online(&hub, &e.collector, true).await;
+    hub.state.registry.push_config(&CollectorConfig {
+        sample_interval_s: 7,
+        custom_mask_rules: Vec::new(),
+    });
+    tokio::time::timeout(WAIT, run.config_rx.wait_for(|c| c.sample_interval_s == 7))
+        .await
+        .expect("config push arrived")
+        .unwrap();
+    hub.state.registry.kick_all();
+    assert!(run.finished().await.is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// One connection per collector
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_does_not_kick_running_collector() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let run = spawn_run(hub.link_cfg(&e.token));
+    run.set_sources(vec![source("docker:app")]);
+    run.push_line("docker:app", "first");
+    wait_lines(&hub, &e.host, "docker:app", 1).await;
+
+    let host = link::probe(&hub.link_cfg(&e.token)).await.unwrap();
+    assert_eq!(host, e.host.0);
+    // Past the 1 s promotion window of the probe connection.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !run.task.is_finished(),
+        "probe kicked the running collector"
+    );
+    assert!(hub.state.registry.online(&e.collector));
+    run.push_line("docker:app", "second");
+    let lines = wait_lines(&hub, &e.host, "docker:app", 2).await;
+    assert_eq!(lines[1].text, "second");
+    run.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_connection_replaces_first() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let first = spawn_run(hub.link_cfg(&e.token));
+    first.set_sources(vec![source("docker:app")]);
+    first.push_line("docker:app", "from first");
+    wait_lines(&hub, &e.host, "docker:app", 1).await;
+
+    let second = spawn_run(hub.link_cfg(&e.token));
+    second.push_line("docker:app", "from second");
+    // The hub closes the first one cleanly: run returns Ok.
+    assert!(first.finished().await.is_ok());
+    let lines = wait_lines(&hub, &e.host, "docker:app", 2).await;
+    assert_eq!(lines[1].text, "from second");
+    assert!(!second.task.is_finished());
+    assert!(hub.state.registry.online(&e.collector));
+    second.task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Enrolment API
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_returns_token_once() {
+    let hub = start_hub().await;
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "  docker-main  "})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert!(r.no_store);
+    let token = r.json["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("lhc_"));
+    let fp = hub.pin.to_string();
+    assert_eq!(r.json["fingerprint"], fp);
+    assert_eq!(r.json["hub_url"], "wss://192.0.2.10:8443");
+    assert_eq!(
+        r.json["commands"]["systemd"],
+        format!(
+            "sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token {token} --fingerprint {fp}"
+        )
+    );
+    let compose = r.json["commands"]["docker_compose"].as_str().unwrap();
+    for want in [
+        "loghub-collector:",
+        "image: loghub-collector:dev",
+        "restart: unless-stopped",
+        "LOGHUB_HUB_URL: \"wss://192.0.2.10:8443\"",
+        &format!("LOGHUB_TOKEN: \"{token}\""),
+        &format!("LOGHUB_FINGERPRINT: \"{fp}\""),
+        "- /var/run/docker.sock:/var/run/docker.sock:ro",
+    ] {
+        assert!(compose.contains(want), "missing {want:?} in\n{compose}");
+    }
+    let host_id = r.json["host_id"].as_str().unwrap().to_string();
+    let collector_id = r.json["collector_id"].as_str().unwrap().to_string();
+    let hosts = hub.store().list_hosts().unwrap();
+    let h = hosts.iter().find(|h| h.id.0 == host_id).unwrap();
+    assert_eq!(h.name, "docker-main");
+    assert_eq!(h.kind, "standalone");
+
+    let list = hub.api(Method::GET, "/api/v1/collectors", None).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(!list.text.contains(&token), "token leaked in list");
+    assert!(!list.text.contains(&token[4..]), "token leaked in list");
+    let c = &list.json["collectors"][0];
+    assert_eq!(c["id"], collector_id.as_str());
+    assert_eq!(c["host_id"], host_id.as_str());
+    assert_eq!(c["online"], false);
+    assert!(c["version"].is_null());
+    assert!(c["last_seen_ms"].is_null());
+
+    // Once connected the list shows it online with version and cipher.
+    let run = spawn_run(hub.link_cfg(&token));
+    wait_online(&hub, &CollectorId(collector_id.clone()), true).await;
+    let list = hub.api(Method::GET, "/api/v1/collectors", None).await;
+    let c = &list.json["collectors"][0];
+    assert_eq!(c["online"], true);
+    assert_eq!(c["version"], env!("CARGO_PKG_VERSION"));
+    assert!(c["cipher"].as_str().unwrap().starts_with("TLS13_"));
+    assert!(c["last_seen_ms"].as_i64().is_some());
+    assert!(!list.text.contains(&token));
+    run.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_existing_host_and_validation() {
+    let hub = start_hub().await;
+    let host = hub.store().create_standalone_host("nas").unwrap();
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"host_id": host.0})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(r.json["host_id"], host.0.as_str());
+
+    let bad = [
+        json!({}),
+        json!({"host_id": host.0, "new_host_name": "x"}),
+        json!({"new_host_name": "   "}),
+        json!({"new_host_name": "x".repeat(65)}),
+    ];
+    for body in bad {
+        let r = hub
+            .api(Method::POST, "/api/v1/collectors", Some(body.clone()))
+            .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(r.json, json!({"error": "bad_request"}));
+    }
+    let ok64 = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "é".repeat(64)})),
+        )
+        .await;
+    assert_eq!(ok64.status, StatusCode::CREATED);
+
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"host_id": "nope"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json, json!({"error": "not_found"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collectors_api_requires_session_and_csrf() {
+    let hub = start_hub().await;
+    let body = json!({"new_host_name": "docker-main"});
+    let r = hub
+        .api_with(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(body.clone()),
+            false,
+            Some("192.0.2.10"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = hub
+        .api_with(Method::GET, "/api/v1/collectors", None, false, None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Session cookie without the CSRF header.
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/collectors")
+        .header(header::COOKIE, &hub.cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
+    let res = hub.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(hub.store().list_collectors().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_url_precedence() {
+    let hub = start_hub().await;
+    let body = || Some(json!({"new_host_name": "docker-main"}));
+
+    // Request Host without a port: 443.
+    let r = hub
+        .api_with(
+            Method::POST,
+            "/api/v1/collectors",
+            body(),
+            true,
+            Some("logs.example.org"),
+        )
+        .await;
+    assert_eq!(r.json["hub_url"], "wss://logs.example.org:443");
+
+    // Hostile Host header is refused, nothing created.
+    let before = hub.store().list_collectors().unwrap().len();
+    let r = hub
+        .api_with(
+            Method::POST,
+            "/api/v1/collectors",
+            body(),
+            true,
+            Some("a;b$(id).example.org"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(hub.store().list_collectors().unwrap().len(), before);
+
+    // --public-url beats the Host header.
+    let mut state = hub.state.clone();
+    state.public_url = Some(Url::parse("https://192.0.2.20:9443/ui/").unwrap());
+    let app = loghub_hub::api::router(state.clone());
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/collectors")
+        .header(header::COOKIE, &hub.cookie)
+        .header("x-csrf-token", &hub.csrf)
+        .header(header::HOST, "192.0.2.10:8443")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body().unwrap().to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["hub_url"], "wss://192.0.2.20:9443");
+
+    // The `public_url` setting beats both.
+    hub.store()
+        .set_setting("public_url", &json!("wss://logs.example.org:8443"))
+        .unwrap();
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/collectors")
+        .header(header::COOKIE, &hub.cookie)
+        .header("x-csrf-token", &hub.csrf)
+        .header(header::HOST, "192.0.2.10:8443")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body().unwrap().to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
+    let res = app.oneshot(req).await.unwrap();
+    let v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["hub_url"], "wss://logs.example.org:8443");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_closes_connection() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let run = spawn_run(hub.link_cfg(&e.token));
+    wait_online(&hub, &e.collector, true).await;
+
+    let r = hub
+        .api(
+            Method::DELETE,
+            &format!("/api/v1/collectors/{}", e.collector.0),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    // Closed cleanly by the hub after Welcome.
+    assert!(run.finished().await.is_ok());
+    assert!(!hub.state.registry.online(&e.collector));
+    assert!(hub.store().list_collectors().unwrap().is_empty());
+    // The token no longer works.
+    let p = link::probe(&hub.link_cfg(&e.token)).await;
+    assert!(matches!(p, Err(LinkError::Rejected(_))), "{p:?}");
+
+    let again = hub
+        .api(
+            Method::DELETE,
+            &format!("/api/v1/collectors/{}", e.collector.0),
+            None,
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
