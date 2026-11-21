@@ -127,9 +127,11 @@
   }
 </script>
 
+<div class="page">
 <h1>Sources</h1>
+<p class="page-lede">Where the board gets its guests and logs.</p>
 
-<section aria-labelledby="pm-h">
+<section class="paper" aria-labelledby="pm-h">
   <h2 id="pm-h">Proxmox</h2>
   <form onsubmit={test}>
     <label for="pm-url">Base URL</label>
@@ -143,8 +145,8 @@
     <input id="pm-fp" type="text" bind:value={fingerprint} autocomplete="off" />
     {#if pinned}<p class="muted">Pinned: <code>{pinned}</code></p>{/if}
     <p>
-      <button type="submit" disabled={busy}>Test</button>
-      <button type="button" disabled={busy} onclick={save}>Save</button>
+      <button type="submit" class="btn" disabled={busy}>Test</button>
+      <button type="button" class="btn btn-primary" disabled={busy} onclick={save}>Save</button>
     </p>
   </form>
   {#if testResult}
@@ -156,7 +158,7 @@
       {/if}
       {#if seen && seen !== fingerprint}
         <p>The server presented this certificate: <code>{seen}</code></p>
-        <button type="button" onclick={trust}>Trust this certificate</button>
+        <button type="button" class="btn" onclick={trust}>Trust this certificate</button>
         <p class="muted">Then press Save to pin it.</p>
       {/if}
     </div>
@@ -164,7 +166,7 @@
   {#if pmMsg}<p role={pmFailed ? 'alert' : 'status'} class:error={pmFailed}>{pmMsg}</p>{/if}
 </section>
 
-<section aria-labelledby="col-h">
+<section class="paper" aria-labelledby="col-h">
   <h2 id="col-h">Collectors</h2>
   {#if collectorsError}<p role="alert" class="error">{collectorsError}</p>{/if}
   {#if collectors.length === 0}
@@ -182,14 +184,16 @@
             <td>{c.version ?? '–'}</td>
             <td>{c.cipher ?? '–'}</td>
             <td>{ago(c.last_seen_ms)}</td>
-            <td><button type="button" onclick={() => remove(c)}>Remove</button></td>
+            <td><button type="button" class="btn btn-quiet" onclick={() => remove(c)}>Remove</button></td>
           </tr>
         {/each}
       </tbody>
     </table>
   {/if}
-  <p><button type="button" onclick={() => (adding = true)}>Add collector</button></p>
+  <p><button type="button" class="btn btn-primary" onclick={() => (adding = true)}>Add collector</button></p>
 </section>
+
+</div>
 
 {#if adding}
   <AddCollectorDialog onclose={closeDialog} />

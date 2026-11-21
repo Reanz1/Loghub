@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Board from './components/Board.svelte';
   import { startGuard } from './lib/guard.svelte';
   import { session } from './lib/stores/session.svelte';
   import { appearance } from './lib/stores/appearance.svelte';
@@ -14,14 +15,16 @@
   });
 </script>
 
-{#if session.status === 'loading'}
-  <p role="status" class="narrow">Loading…</p>
-{:else if session.status === 'unreachable'}
-  <p role="status" class="narrow">Cannot reach the hub. Retrying…</p>
-{:else if session.status === 'setup'}
-  <Setup />
-{:else if session.status === 'anonymous'}
-  <Login />
-{:else}
-  <Shell />
-{/if}
+<Board>
+  {#if session.status === 'loading'}
+    <p role="status" class="card card-status">Loading…</p>
+  {:else if session.status === 'unreachable'}
+    <p role="status" class="card card-status">Cannot reach the hub. Retrying…</p>
+  {:else if session.status === 'setup'}
+    <Setup />
+  {:else if session.status === 'anonymous'}
+    <Login />
+  {:else}
+    <Shell />
+  {/if}
+</Board>

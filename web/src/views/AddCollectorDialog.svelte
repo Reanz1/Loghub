@@ -63,7 +63,7 @@
   }
 </script>
 
-<dialog bind:this={dlg} aria-labelledby="ac-h" oncancel={(e) => { e.preventDefault(); close(); }}>
+<dialog bind:this={dlg} class="paper modal" aria-labelledby="ac-h" oncancel={(e) => { e.preventDefault(); close(); }}>
   <h2 id="ac-h">Add collector</h2>
   {#if !result}
     <form onsubmit={create}>
@@ -80,20 +80,20 @@
       {/if}
       {#if error}<p role="alert" class="error">{error}</p>{/if}
       <p>
-        <button type="submit" disabled={busy}>Create token</button>
-        <button type="button" onclick={close}>Cancel</button>
+        <button type="submit" class="btn btn-primary" disabled={busy}>Create token</button>
+        <button type="button" class="btn" onclick={close}>Cancel</button>
       </p>
     </form>
   {:else}
     <p><strong>This token is shown once.</strong> Run one of these on the host.</p>
     <h3>systemd</h3>
     <pre id="cmd-systemd">{result.commands.systemd}</pre>
-    <button type="button" onclick={() => copy('cmd-systemd', result!.commands.systemd)}>Copy</button>
+    <button type="button" class="btn" onclick={() => copy('cmd-systemd', result!.commands.systemd)}>Copy</button>
     <h3>Docker Compose</h3>
     <pre id="cmd-compose">{result.commands.docker_compose}</pre>
-    <button type="button" onclick={() => copy('cmd-compose', result!.commands.docker_compose)}>Copy</button>
+    <button type="button" class="btn" onclick={() => copy('cmd-compose', result!.commands.docker_compose)}>Copy</button>
     <p role="status">{copied ? 'Copied.' : ''}</p>
     {#if error}<p role="alert" class="error">{error}</p>{/if}
-    <p><button type="button" onclick={close}>Done</button></p>
+    <p><button type="button" class="btn btn-primary" onclick={close}>Done</button></p>
   {/if}
 </dialog>

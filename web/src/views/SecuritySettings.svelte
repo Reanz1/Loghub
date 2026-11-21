@@ -37,8 +37,10 @@
   }
 </script>
 
+<div class="page">
 <h1>Security</h1>
-<form onsubmit={save}>
+<p class="page-lede">How collectors encrypt their link to the hub.</p>
+<form class="paper" onsubmit={save}>
   <fieldset>
     <legend>Encryption strength</legend>
     {#each options as o (o.value)}
@@ -52,6 +54,7 @@
     {/each}
   </fieldset>
   <p class="muted">There is no 512-bit option: TLS has no 512-bit cipher. Changing this reconnects every collector.</p>
-  <p><button type="submit">Save</button></p>
+  <p><button type="submit" class="btn btn-primary">Save</button></p>
   {#if msg}<p role={failed ? 'alert' : 'status'} class:error={failed}>{msg}</p>{/if}
 </form>
+</div>

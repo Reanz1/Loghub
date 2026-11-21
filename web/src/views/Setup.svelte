@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Wordmark from '../components/Wordmark.svelte';
   import { ApiError } from '../lib/api';
   import { errorText } from '../lib/format';
   import { session } from '../lib/stores/session.svelte';
@@ -28,7 +29,9 @@
   }
 </script>
 
-<main class="narrow">
+<main class="entry">
+  <div class="card paper entry-card">
+    <Wordmark />
   <h1>Set up Loghub</h1>
   <p>Find the setup code in the hub's log: the line starting with <code>loghub: setup code:</code>.</p>
   <form onsubmit={submit}>
@@ -39,6 +42,7 @@
     <label for="password">Password (at least 12 characters)</label>
     <input id="password" type="password" bind:value={password} autocomplete="new-password" minlength="12" required />
     {#if error}<p role="alert" class="error">{error}</p>{/if}
-    <p><button type="submit" disabled={busy}>Create account</button></p>
+    <p><button type="submit" class="btn btn-primary" disabled={busy}>Create account</button></p>
   </form>
+  </div>
 </main>

@@ -105,3 +105,16 @@ describe('Dashboard store', () => {
     expect(d.error).toBe('Request failed (boom).');
   });
 });
+
+describe('skipped lines', () => {
+  it('adds up skipped counts per source and clears them', () => {
+    const d = new Dashboard();
+    d.applyLines({ type: 'lines', source: 1, lines: [row(1)], skipped: 3 });
+    d.applyLines({ type: 'lines', source: 1, lines: [], skipped: 2 });
+    d.applyLines({ type: 'lines', source: 2, lines: [row(5)], skipped: 0 });
+    expect(d.skippedBySource.get(1)).toBe(5);
+    expect(d.skippedBySource.has(2)).toBe(false);
+    d.clearSkipped(1);
+    expect(d.skippedBySource.has(1)).toBe(false);
+  });
+});

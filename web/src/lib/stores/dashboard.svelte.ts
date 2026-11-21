@@ -13,6 +13,8 @@ export class Dashboard {
   error = $state<string | null>(null);
   connected = $state(false);
   linesBySource = new SvelteMap<number, LogRow[]>();
+  /** Lines the hub stored but did not send live (rate limit), per source. */
+  skippedBySource = new SvelteMap<number, number>();
 
   private live: LiveClient | null = null;
   private historyLoaded = new Set<number>();
@@ -21,7 +23,15 @@ export class Dashboard {
 
   /** Appends new lines (ids above the newest held), keeping the newest 200. */
   applyLines(msg: LinesMsg): void {
+    if (msg.skipped > 0) {
+      this.skippedBySource.set(msg.source, (this.skippedBySource.get(msg.source) ?? 0) + msg.skipped);
+    }
     this.merge(msg.source, msg.lines);
+  }
+
+  /** Forgets the skipped count once the full log has been reloaded. */
+  clearSkipped(source: number): void {
+    this.skippedBySource.delete(source);
   }
 
   private merge(source: number, incoming: LogRow[]): void {
@@ -118,6 +128,7 @@ export class Dashboard {
     this.hosts = [];
     this.loaded = false;
     this.linesBySource.clear();
+    this.skippedBySource.clear();
     this.historyLoaded.clear();
   }
 }

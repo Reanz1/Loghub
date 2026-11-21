@@ -1,0 +1,134 @@
+/** Pure helpers behind the dashboard: labels, filtering, sorting, the summary line. */
+import { health } from './health';
+import type { Host, LogRow, Source } from './types';
+
+export type SortKey = 'name' | 'cpu' | 'ram' | 'errors';
+export interface Filters {
+  query: string;
+  errorsOnly: boolean;
+  sort: SortKey;
+}
+export type LinesOf = (sourceId: number) => LogRow[] | undefined;
+
+/** Paper stocks a box can be made of; picked from its stack so a stack shares one. */
+export const STOCKS = ['white', 'sky', 'mint', 'butter', 'rose'] as const;
+export type Stock = (typeof STOCKS)[number];
+
+export function stockFor(key: string | null | undefined): Stock {
+  if (!key) return 'white';
+  let h = 0;
+  for (const ch of key) h = (h * 33 + ch.charCodeAt(0)) >>> 0;
+  return STOCKS[1 + (h % (STOCKS.length - 1))];
+}
+
+/** "VM 101", "LXC 203" or "Host". */
+export function kindLabel(h: Pick<Host, 'kind' | 'vmid'>): string {
+  if (h.kind === 'qemu') return h.vmid != null ? `VM ${h.vmid}` : 'VM';
+  if (h.kind === 'lxc') return h.vmid != null ? `LXC ${h.vmid}` : 'LXC';
+  return 'Host';
+}
+
+/** True unless Proxmox says the guest is not running. */
+export function isRunning(h: Pick<Host, 'status'>): boolean {
+  return h.status == null || h.status === 'running';
+}
+
+export function collectorLabel(h: Pick<Host, 'collector'>): string {
+  if (!h.collector) return 'no collector';
+  return h.collector.online ? 'collector online' : 'collector offline';
+}
+
+export const errorCount = (lines: LogRow[] | undefined): number =>
+  lines ? lines.reduce((n, l) => n + (l.level === 'error' ? 1 : 0), 0) : 0;
+
+const byName = (a: { name: string }, b: { name: string }) =>
+  a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+
+function sourceKey(s: Source, sort: SortKey, linesOf: LinesOf): number {
+  if (sort === 'cpu') return s.metrics?.cpu_pct ?? -1;
+  if (sort === 'ram') return s.metrics?.mem_pct ?? -1;
+  if (sort === 'errors') return errorCount(linesOf(s.id));
+  return 0;
+}
+
+/** The sources of `host` that pass the filters, in the chosen order. */
+export function visibleSources(host: Host, f: Filters, linesOf: LinesOf): Source[] {
+  const q = f.query.trim().toLowerCase();
+  const hostHit = q !== '' && host.name.toLowerCase().includes(q);
+  let list = host.sources.filter((s) => {
+    if (q && !hostHit && !s.name.toLowerCase().includes(q) && !(s.stack ?? '').toLowerCase().includes(q)) {
+      return false;
+    }
+    return !f.errorsOnly || errorCount(linesOf(s.id)) > 0;
+  });
+  list = [...list].sort((a, b) =>
+    f.sort === 'name' ? byName(a, b) : sourceKey(b, f.sort, linesOf) - sourceKey(a, f.sort, linesOf) || byName(a, b),
+  );
+  return list;
+}
+
+/** Hosts to show as trays, with their visible sources. Filters hide trays with nothing left. */
+export function visibleHosts(hosts: Host[], f: Filters, linesOf: LinesOf): { host: Host; sources: Source[] }[] {
+  const q = f.query.trim().toLowerCase();
+  const filtering = q !== '' || f.errorsOnly;
+  const rows = hosts
+    .map((host) => ({ host, sources: visibleSources(host, f, linesOf) }))
+    .filter(({ host, sources }) => !filtering || sources.length > 0 || (q !== '' && !f.errorsOnly && host.name.toLowerCase().includes(q)));
+  const key = (h: Host, sources: Source[]) => {
+    if (f.sort === 'cpu') return h.metrics?.cpu_pct ?? -1;
+    if (f.sort === 'ram') return h.metrics?.mem_pct ?? -1;
+    if (f.sort === 'errors') return sources.reduce((n, s) => n + errorCount(linesOf(s.id)), 0);
+    return 0;
+  };
+  // Guests with log boxes first, then the rest; within each, the chosen order.
+  return rows.sort(
+    (a, b) =>
+      Number(b.host.sources.length > 0) - Number(a.host.sources.length > 0) ||
+      (f.sort === 'name' ? 0 : key(b.host, b.sources) - key(a.host, a.sources)) ||
+      byName(a.host, b.host),
+  );
+}
+
+const RECENT_MS = 15 * 60_000;
+
+/**
+ * One sentence that states what most needs attention, worst first:
+ * critical or high usage, stopped guests, offline collectors, recent errors.
+ */
+export function summary(hosts: Host[], linesOf: LinesOf, now = Date.now()): string {
+  if (hosts.length === 0) return 'No guests yet.';
+  const found: { rank: number; text: string }[] = [];
+  // CPU and RAM of one guest or container share one finding: "x is at 95% CPU and 81% RAM".
+  const usage = (name: string, cpu: number | undefined, ram: number | undefined) => {
+    const parts: string[] = [];
+    let rank = 2;
+    for (const [what, v] of [['CPU', cpu], ['RAM', ram]] as const) {
+      const h = health(v);
+      if (h === 'critical' || h === 'high') {
+        parts.push(`${Math.round(v!)}% ${what}`);
+        rank = Math.min(rank, h === 'critical' ? 0 : 1);
+      }
+    }
+    if (parts.length) found.push({ rank, text: `${name} is at ${parts.join(' and ')}` });
+  };
+  for (const h of hosts) {
+    if (!isRunning(h)) {
+      found.push({ rank: 2, text: `${h.name} is ${h.status}` });
+      continue;
+    }
+    usage(h.name, h.metrics?.cpu_pct, h.metrics?.mem_pct);
+    if (h.collector && !h.collector.online) found.push({ rank: 3, text: `${h.name} has lost its collector` });
+    for (const s of h.sources) {
+      usage(s.name, s.metrics?.cpu_pct, s.metrics?.mem_pct);
+      const errs = (linesOf(s.id) ?? []).filter((l) => l.level === 'error' && now - l.ts_ms <= RECENT_MS).length;
+      if (errs > 0) found.push({ rank: 4, text: `${s.name} logged ${errs} ${errs === 1 ? 'error' : 'errors'} in 15 minutes` });
+    }
+  }
+  const guests = `${hosts.length} ${hosts.length === 1 ? 'guest' : 'guests'}`;
+  if (found.length === 0) return `${guests}, all running, no recent errors.`;
+  found.sort((a, b) => a.rank - b.rank);
+  const shown = found.slice(0, 2).map((f) => f.text);
+  const rest = found.length - shown.length;
+  // Every finding starts with a guest or container name, kept as written.
+  return `${shown.join(', and ')}.${rest > 0 ? ` ${rest} more ${rest === 1 ? 'thing needs' : 'things need'} a look.` : ''}`;
+}

@@ -1,0 +1,116 @@
+/*
+ * Shared tokens for both styles. papercraft.css and minimal.css only change
+ * values and surfaces; layout, type scale and spacing live here.
+ *
+ * Fonts (SIL Open Font License 1.1, files and licences in src/assets/fonts):
+ *   Recursive (Arrow Type), latin subset with the weight and Casual axes,
+ *     from @fontsource-variable/recursive 5.3.0: labels, headings, figures.
+ *   IBM Plex Mono 400/500 (IBM), latin subset, from @fontsource/ibm-plex-mono
+ *     5.3.0: log lines only.
+ */
+@font-face {
+  font-family: 'Loghub Recursive';
+  src: url('../assets/fonts/recursive-casl-latin.woff2') format('woff2-variations');
+  font-weight: 300 1000;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Loghub Plex Mono';
+  src: url('../assets/fonts/ibm-plex-mono-latin-400.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Loghub Plex Mono';
+  src: url('../assets/fonts/ibm-plex-mono-latin-500.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-label: 'Loghub Recursive', system-ui, sans-serif;
+  --font-log: 'Loghub Plex Mono', ui-monospace, monospace;
+  /* Recursive's Casual axis: 1 hand-lettered, 0 linear. */
+  --casl: 0;
+
+  --fs-small: 12px;
+  --fs-body: 14px;
+  --fs-section: 16px;
+  --fs-title: 24px;
+  --fs-log: 12.5px;
+  --lh-log: 20px;
+
+  --sidebar: 228px;
+  --control-h: 34px;
+
+  color-scheme: light;
+}
+
+html {
+  font-family: var(--font-label);
+  font-variation-settings: 'CASL' var(--casl);
+  font-size: var(--fs-body);
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--ground);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--ground);
+}
+html.sheet-open {
+  overflow: hidden;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  font-variation-settings: inherit;
+  color: inherit;
+}
+code,
+pre,
+kbd {
+  font-family: var(--font-log);
+  font-variation-settings: normal;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+::selection {
+  background: var(--selection);
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}
+:root[data-motion='reduce'] *,
+:root[data-motion='reduce'] *::before,
+:root[data-motion='reduce'] *::after {
+  transition-duration: 0.01ms !important;
+}
