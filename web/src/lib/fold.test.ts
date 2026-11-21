@@ -52,13 +52,22 @@ describe('fold plan', () => {
 });
 
 describe('unfold and fold', () => {
+  const el = (tag: string, attrs: Record<string, string> = {}, ...kids: Element[]) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  };
+
   function build() {
-    const box = document.createElement('button');
-    box.innerHTML = '<span data-front></span><span data-lift-shadow></span>';
-    const root = document.createElement('dialog');
-    root.innerHTML = `<div data-scrim></div><div data-sheet>
-      ${['mid', ...PANEL_ORDER].map((p) => `<div data-panel="${p}"><i data-shade></i></div>`).join('')}
-      <div data-content></div></div>`;
+    const box = el('button', {}, el('span', { 'data-front': '' }), el('span', { 'data-lift-shadow': '' }));
+    const panels = ['mid', ...PANEL_ORDER].map((p) => el('div', { 'data-panel': p }, el('i', { 'data-shade': '' })));
+    const root = el(
+      'dialog',
+      {},
+      el('div', { 'data-scrim': '' }),
+      el('div', { 'data-sheet': '' }, ...panels, el('div', { 'data-print': '' }), el('div', { 'data-content': '' })),
+    );
     const calls: { el: Element; opts: KeyframeAnimationOptions }[] = [];
     const animate = vi.fn(function (this: Element, _f: Keyframe[], opts: KeyframeAnimationOptions) {
       calls.push({ el: this, opts });

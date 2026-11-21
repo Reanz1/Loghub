@@ -37,7 +37,9 @@ export type Part =
   | `open:${Panel}`
   | `close:${Panel}`
   | 'contentIn'
-  | 'contentOut';
+  | 'contentOut'
+  | 'printIn'
+  | 'printOut';
 
 export interface Step {
   part: Part;
@@ -95,11 +97,13 @@ export function plan(mode: FoldMode, dir: Direction): Step[] {
       step('moveIn', 120, 280, EASE_MOVE),
       step('boxOut', 240, 1, 'linear'),
       ...PANEL_ORDER.map((p, i) => step(`open:${p}`, 400 + i * 75, 190, EASE_PANEL)),
-      step('contentIn', 760, 140),
+      step('printOut', 700, 90),
+      step('contentIn', 780, 120),
     ];
   }
   return [
     step('contentOut', 0, 100),
+    step('printIn', 60, 100),
     ...[...PANEL_ORDER].reverse().map((p, i) => step(`close:${p}`, 60 + i * 70, 170, EASE_PANEL)),
     step('moveOut', 440, 280, EASE_MOVE),
     step('scrimOut', 440, 280),
@@ -119,24 +123,37 @@ export function modeFor(root: HTMLElement | undefined = globalThis.document?.doc
   return root?.dataset.style === 'minimal' ? 'simple' : 'paper';
 }
 
-// Folded angle and hinge axis of each panel. A folded panel lies face down on
-// the middle one; backface-visibility hides it until it swings past 90°.
+// Folded angle of each panel about its crease. Folded, the sheet is the box:
+// the top panel stands back as the lid and the right one as the side face
+// (both turned 90° away from the camera, so the perspective shows them the way
+// the folded box does), while bottom and left lie folded flat behind the
+// front, hidden by backface-visibility until they swing round.
 const FOLDED: Record<Panel, string> = {
-  top: 'rotateX(-180deg)',
-  bottom: 'rotateX(180deg)',
-  left: 'rotateY(180deg)',
-  right: 'rotateY(-180deg)',
+  top: 'rotateX(90deg)',
+  right: 'rotateY(90deg)',
+  bottom: 'rotateX(-180deg)',
+  left: 'rotateY(-180deg)',
 };
 const SETTLE: Record<Panel, string> = {
-  top: 'rotateX(5deg)',
-  bottom: 'rotateX(-5deg)',
-  left: 'rotateY(-5deg)',
-  right: 'rotateY(5deg)',
+  top: 'rotateX(-5deg)',
+  right: 'rotateY(-5deg)',
+  bottom: 'rotateX(5deg)',
+  left: 'rotateY(5deg)',
 };
+// Shade on each panel as it opens (folded, half way, flat), from the top-left
+// key light: the lid faces the light, the side and the hidden flaps face away,
+// and each darkens as it turns edge-on before it lies flat in the light.
+const SHADE: Record<Panel, [number, number, number]> = {
+  top: [0.04, 0.32, 0],
+  right: [0.42, 0.58, 0],
+  bottom: [0.6, 0.42, 0],
+  left: [0.6, 0.34, 0],
+};
+const CAST_LIFTED = 'translate3d(40px,60px,0) scale(1.04)';
+const CAST_DOWN = 'translate3d(6px,10px,0) scale(1)';
 const FLAT = 'rotateX(0deg) rotateY(0deg)';
 const LIFTED = 'translate3d(0,-6px,0) scale(1.025)';
 const REST = 'translate3d(0,0,0) scale(1)';
-const SHADE_FOLDED = 0.55;
 
 interface Geometry {
   /** Sheet transform that lays its middle panel exactly over the box front. */
@@ -144,11 +161,22 @@ interface Geometry {
   origin: string;
 }
 
-/** In paper mode the middle panel lands on the box front; otherwise the whole sheet does. */
+/**
+ * In paper mode the middle panel lands on the box front, and the box's print
+ * is laid on it at the box's own size, scaled up to fill it; otherwise the
+ * whole sheet lands on the box.
+ */
 function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometry {
   const target = (box.querySelector<HTMLElement>('[data-front]') ?? box).getBoundingClientRect();
   const midEl = mode === 'paper' ? paper.querySelector<HTMLElement>('[data-panel="mid"]') : null;
   const mid = (midEl ?? paper).getBoundingClientRect();
+  const print = paper.querySelector<HTMLElement>('[data-print]');
+  if (print && mode === 'paper' && target.width > 0) {
+    const k = mid.width / target.width;
+    print.style.width = `${target.width}px`;
+    print.style.height = `${mid.height / k}px`;
+    print.style.transform = `scale(${k.toFixed(4)})`;
+  }
   const sheet = paper.getBoundingClientRect();
   const mcx = mid.left + mid.width / 2;
   const mcy = mid.top + mid.height / 2;
@@ -200,9 +228,17 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
       break;
     case 'moveIn':
       if (geo) add(paper, [{ transform: geo.flip }, { transform: 'none' }]);
+      add(q('[data-cast]'), [{ transform: CAST_LIFTED }, { transform: CAST_DOWN }]);
       break;
     case 'moveOut':
       if (geo) add(paper, [{ transform: 'none' }, { transform: geo.flip }]);
+      add(q('[data-cast]'), [{ transform: CAST_DOWN }, { transform: CAST_LIFTED }]);
+      break;
+    case 'printIn':
+      add(q('[data-print]'), [{ opacity: 0 }, { opacity: 1 }]);
+      break;
+    case 'printOut':
+      add(q('[data-print]'), [{ opacity: 1 }, { opacity: 0 }]);
       break;
     case 'contentIn':
       add(q('[data-content]'), [
@@ -224,8 +260,9 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
       const closing = [{ transform: FLAT }, { transform: FOLDED[p] }];
       add(panel, verb === 'open' ? opening : closing);
       const shade = panel?.querySelector('[data-shade]') ?? null;
-      const s = [{ opacity: SHADE_FOLDED }, { opacity: 0 }];
-      add(shade, verb === 'open' ? s : s.reverse());
+      const [folded, half, flat] = SHADE[p];
+      const s = [{ opacity: folded }, { opacity: half, offset: 0.5 }, { opacity: flat }];
+      add(shade, verb === 'open' ? s : [...s].reverse().map((f, i) => (i === 1 ? f : { opacity: f.opacity })));
     }
   }
   return out;
@@ -259,6 +296,29 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   void done(anims).then(() => {
     for (const el of layers) el.style.willChange = '';
   });
+  if (dir === 'unfold') {
+    // Every part of the sheet ends in its own resting style, so hand each
+    // element back as soon as its last move ends: it stops being a layer and
+    // its text is drawn sharp at full size while the other panels still open.
+    const byEl = new Map<Element, Animation[]>();
+    anims.forEach((a) => {
+      const el = (a.effect as KeyframeEffect | null)?.target;
+      if (el && el !== box && !box.contains(el)) byEl.set(el, [...(byEl.get(el) ?? []), a]);
+    });
+    for (const [el, list] of byEl) {
+      // Not the box print: it ends hidden, which is not its resting style.
+      const endsHidden = list.some((a) => {
+        const kf = (a.effect as KeyframeEffect).getKeyframes();
+        return Number(kf[kf.length - 1]?.opacity ?? 1) === 0;
+      });
+      if (endsHidden) continue;
+      void done(list).then(() => {
+        if (list.some((a) => a.playState !== 'finished')) return;
+        for (const a of list) a.cancel();
+        if (el instanceof HTMLElement) el.style.willChange = '';
+      });
+    }
+  }
   return anims;
 }
 

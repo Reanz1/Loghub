@@ -15,9 +15,14 @@ Commands:
   down              Stop what `up` started and remove the loghub-demo-*
                     containers. Safe to run more than once.
   status            Show which parts are running.
+  state-path        Print the path of state.json (used by the Playwright tests).
 
 Environment:
-  LOGHUB_DEV_STATE        State dir (default: ${TMPDIR:-/tmp}/loghub-dev-stack)
+  LOGHUB_DEV_STATE        State dir (default: $XDG_RUNTIME_DIR/loghub-dev-stack, or
+                          a private mktemp dir recorded in
+                          ~/.cache/loghub-dev-stack.path when there is no
+                          runtime dir). Only a dir holding the marker file
+                          .loghub-dev-stack, which `up` creates, is ever deleted.
   LOGHUB_DEV_DOCKER_HOST  Docker API for the collector
                           (default: unix://$XDG_RUNTIME_DIR/podman/podman.sock)
   LOGHUB_DEV_PVE_PORT     Port of the Proxmox stand-in (default: 8006)
@@ -28,7 +33,10 @@ EOF
 }
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-STATE=${LOGHUB_DEV_STATE:-${TMPDIR:-/tmp}/loghub-dev-stack}
+MARKER=.loghub-dev-stack
+STATE=''
+FAILED_LOGS=''
+POINTER=${XDG_CACHE_HOME:-$HOME/.cache}/loghub-dev-stack.path
 HUB_ADDR=127.0.0.1:8443
 HUB_URL="https://$HUB_ADDR"
 PVE_PORT=${LOGHUB_DEV_PVE_PORT:-8006}
@@ -42,6 +50,41 @@ USERNAME=admin
 
 log() { printf 'dev-stack: %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
+
+# The state dir: explicit, else under the per-user runtime dir, else a private
+# mktemp dir whose path is kept in a pointer file. `create` makes it if needed.
+resolve_state() {
+  if [[ -n ${LOGHUB_DEV_STATE:-} ]]; then
+    STATE=$LOGHUB_DEV_STATE
+  elif [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && -O $XDG_RUNTIME_DIR ]]; then
+    STATE=$XDG_RUNTIME_DIR/loghub-dev-stack
+  elif [[ -f $POINTER ]]; then
+    STATE=$(<"$POINTER")
+  elif [[ ${1:-} == create ]]; then
+    mkdir -p "$(dirname "$POINTER")"
+    STATE=$(mktemp -d "${TMPDIR:-/tmp}/loghub-dev-stack.XXXXXXXX")
+    : >"$STATE/$MARKER"
+    printf '%s\n' "$STATE" >"$POINTER"
+  else
+    STATE=''
+  fi
+  FAILED_LOGS=${STATE:+$STATE.failed-logs}
+}
+
+# True when $STATE is a dir this script created (it holds the marker).
+ours() {
+  [[ -n $STATE && $STATE != / && -d $STATE && -f $STATE/$MARKER && ! -L $STATE ]]
+}
+
+# On a failed `up`, keeps the logs next to the state dir before teardown.
+keep_logs() {
+  ours || return 0
+  [[ -f $FAILED_LOGS/$MARKER ]] && rm -rf -- "$FAILED_LOGS"
+  mkdir -p -m 700 "$FAILED_LOGS"
+  : >"$FAILED_LOGS/$MARKER"
+  cp -- "$STATE"/*.log "$STATE"/*.out "$FAILED_LOGS"/ 2>/dev/null || true
+  log "logs kept in $FAILED_LOGS"
+}
 
 need() {
   local c
@@ -74,8 +117,9 @@ CSRF=''
 # secrets never show up in the process list.
 api() {
   local method=$1 path=$2 body=${3:-}
-  local args=(-sS -k --fail-with-body --max-time 15 --retry 3 --retry-delay 1
-    --retry-connrefused -b "$STATE/cookies" -c "$STATE/cookies" -X "$method")
+  local args=(-sS -k --fail-with-body --max-time 15 -b "$STATE/cookies" -c "$STATE/cookies" -X "$method")
+  # Requests that must not be sent twice (setup) run with API_RETRY=0.
+  ((${API_RETRY:-1})) && args+=(--retry 3 --retry-delay 1 --retry-connrefused)
   [[ -n $CSRF ]] && args+=(-H "X-CSRF-Token: $CSRF")
   if [[ -n $body ]]; then
     printf '%s' "$body" | curl "${args[@]}" -H 'Content-Type: application/json' \
@@ -95,7 +139,7 @@ start_demo() {
   [[ -n $stack ]] && args+=(--label "com.docker.compose.project=$stack")
   [[ $tty == tty ]] && args+=(-t)
   podman "${args[@]}" "$DEMO_IMAGE" sh -c "$script" >/dev/null 2>>"$STATE/podman.log" \
-    || die "could not start $DEMO_PREFIX$name (see $STATE/podman.log)"
+    || die "could not start $DEMO_PREFIX$name (see $FAILED_LOGS/podman.log)"
 }
 
 start_demos() {
@@ -109,6 +153,11 @@ while :; do
     1|2) echo "DEBUG cache hit key=item:$((i % 97))" ;;
     *) echo "INFO GET /api/items/$((i % 500)) 200 ${ms}ms" ;;
   esac
+  # Now and then a burst above the hub live rate (20 lines/s), so the
+  # dashboard shows "+N more".
+  if [ $((i % 45)) -eq 0 ]; then
+    b=0; while [ $b -lt 60 ]; do b=$((b+1)); echo "DEBUG cache warm item:$b"; done
+  fi
   sleep 0.$((RANDOM % 5 + 2))
 done'
   # Quiet backup job: one line every 20 seconds.
@@ -158,13 +207,18 @@ cmd_up() {
     shift
   done
   need curl jq openssl python3 podman cargo npm
+  resolve_state create
 
   if [[ -f $STATE/state.json ]] && owned "$(jq -r .hub_pid "$STATE/state.json")" loghub-hub; then
     log "already up"
     print_creds
     return 0
   fi
-  [[ -e $STATE ]] && { log "stale state found, cleaning up"; cmd_down; }
+  if [[ -e $STATE ]]; then
+    ours || die "$STATE exists but was not made by this script; remove it or set LOGHUB_DEV_STATE"
+    log "stale state found, cleaning up"
+    cmd_down
+  fi
 
   if ((build)); then
     log "building web"
@@ -176,9 +230,11 @@ cmd_up() {
   [[ -x $hub_bin && -x $col_bin ]] || die "binaries missing; run without --no-build"
 
   umask 077
+  mkdir -p "$STATE"
+  : >"$STATE/$MARKER"
   mkdir -p "$STATE/pve" "$STATE/hub-data" "$STATE/collector-state"
   : >"$STATE/pids"
-  trap 'rc=$?; if ((rc)); then log "up failed; stopping what was started"; cmd_down; fi' EXIT
+  trap 'rc=$?; if ((rc)); then log "up failed; stopping what was started"; keep_logs; cmd_down; fi' EXIT
 
   log "starting Proxmox stand-in on 127.0.0.1:$PVE_PORT"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
@@ -191,14 +247,14 @@ cmd_up() {
   remember "$pve_pid" pve_cluster_resources.py
   wait_for 10 curl -sfk --max-time 2 -H "Authorization: PVEAPIToken=$PVE_TOKEN_ID=$PVE_TOKEN_SECRET" \
     "https://127.0.0.1:$PVE_PORT/api2/json/cluster/resources?type=vm" \
-    || die "stand-in did not start (see $STATE/pve.log)"
+    || die "stand-in did not start (see $FAILED_LOGS/pve.log)"
 
   log "starting hub on $HUB_URL"
   "$hub_bin" --listen "$HUB_ADDR" --data-dir "$STATE/hub-data" >"$STATE/hub.out" 2>"$STATE/hub.log" &
   local hub_pid=$!
   remember "$hub_pid" loghub-hub
   wait_for 30 grep -q 'loghub: setup code: ' "$STATE/hub.log" \
-    || die "no setup code from the hub (see $STATE/hub.log)"
+    || die "no setup code from the hub (see $FAILED_LOGS/hub.log)"
   local code
   code=$(sed -n 's/.*loghub: setup code: \([A-Za-z0-9-]*\).*/\1/p' "$STATE/hub.log" | head -n1)
   wait_for 15 curl -sfk --max-time 2 "$HUB_URL/api/v1/auth/state" || die "hub not answering"
@@ -206,7 +262,7 @@ cmd_up() {
   log "completing setup"
   local password
   password=$(openssl rand -base64 18 | tr -d '\n/+=' | cut -c1-20)
-  CSRF=$(api POST /api/v1/setup "$(jq -n --arg c "$code" --arg u "$USERNAME" --arg p "$password" \
+  CSRF=$(API_RETRY=0 api POST /api/v1/setup "$(jq -n --arg c "$code" --arg u "$USERNAME" --arg p "$password" \
     '{code: $c, username: $u, password: $p}')" | jq -r .csrf)
   [[ -n $CSRF && $CSRF != null ]] || die "setup failed"
 
@@ -225,7 +281,7 @@ cmd_up() {
     [[ -n $host_id ]] && break
     sleep 1
   done
-  [[ -n $host_id ]] || die "VM 101 did not appear (see $STATE/hub.log)"
+  [[ -n $host_id ]] || die "VM 101 did not appear (see $FAILED_LOGS/hub.log)"
 
   log "starting demo containers"
   local n
@@ -261,7 +317,8 @@ stop_pid() {
 
 cmd_down() {
   local pid pattern n
-  if [[ -f $STATE/pids ]]; then
+  [[ -n ${STATE:-} ]] || resolve_state
+  if ours && [[ -f $STATE/pids ]]; then
     # Collector first so it does not log reconnect noise, then hub, stand-in.
     while read -r pid pattern; do stop_pid "$pid" "$pattern"; done < <(tac "$STATE/pids")
   fi
@@ -271,12 +328,18 @@ cmd_down() {
       podman rm -f "$n" >/dev/null 2>&1 || log "could not remove $n"
     done
   fi
-  [[ -d $STATE ]] && rm -rf -- "$STATE"
+  if ours; then
+    rm -rf -- "$STATE"
+    [[ -f $POINTER && $(<"$POINTER") == "$STATE" ]] && rm -f -- "$POINTER"
+  elif [[ -n ${STATE:-} && -e $STATE ]]; then
+    log "not deleting $STATE: it has no $MARKER marker"
+  fi
   log "down"
 }
 
 cmd_status() {
-  if [[ ! -f $STATE/pids ]]; then
+  resolve_state
+  if ! ours || [[ ! -f $STATE/pids ]]; then
     echo "down"
   else
     local pid pattern
@@ -291,6 +354,11 @@ case ${1:-} in
   up) shift; cmd_up "$@" ;;
   down) shift; (($#)) && { usage >&2; exit 2; }; cmd_down ;;
   status) cmd_status ;;
+  state-path)
+    resolve_state
+    ours && [[ -f $STATE/state.json ]] || die "not up"
+    printf '%s\n' "$STATE/state.json"
+    ;;
   -h | --help | help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

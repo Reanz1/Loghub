@@ -51,12 +51,18 @@
     if (follow) void tick().then(() => el && (el.scrollTop = el.scrollHeight));
   });
 
+  // Only the reader's own scrolling changes "follow": scrolling up stops it,
+  // scrolling down to the end resumes it. A scroll event alone (content
+  // growing, the sheet opening) never turns back on what the toggle turned off.
   // Reads the event's own element: a scroll event can still arrive after unmount.
+  let lastTop = 0;
   function onscroll(e: Event) {
     const t = e.currentTarget as HTMLDivElement;
     scrollTop = t.scrollTop;
     const atEnd = t.scrollHeight - t.clientHeight - t.scrollTop < ROW;
-    if (follow !== atEnd) follow = atEnd;
+    if (t.scrollTop < lastTop - 1 && !atEnd) follow = false;
+    else if (t.scrollTop > lastTop + 1 && atEnd) follow = true;
+    lastTop = t.scrollTop;
   }
 </script>
 
@@ -77,7 +83,7 @@
   {/if}
   <ol class="ll-rows" style:padding-top="{win.padTop}px" style:padding-bottom="{win.padBottom}px">
     {#each shown as l (l.id)}
-      <li class="line lvl-{l.level}" data-line>
+      <li class="line lvl-{l.level}" data-line={l.id}>
         <time class="num">{time(l.ts_ms)}</time><span class="lvl">{l.level === 'unknown' ? '' : l.level}</span><span
           class="txt">{l.text}</span>
       </li>

@@ -6,9 +6,24 @@ interface AppearanceDto {
   reduce_motion: boolean;
 }
 
+const STORE_KEY = 'loghub.appearance';
+
+/** Last applied choice, kept in this browser so a reload shows the right style at once. */
+function stored(): Partial<AppearanceDto> {
+  try {
+    const v = JSON.parse(globalThis.localStorage?.getItem(STORE_KEY) ?? 'null');
+    return {
+      style: v?.style === 'minimal' || v?.style === 'papercraft' ? v.style : undefined,
+      reduce_motion: typeof v?.reduce_motion === 'boolean' ? v.reduce_motion : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
 export class Appearance {
-  style = $state<Style>('papercraft');
-  reduceMotion = $state(false);
+  style = $state<Style>(stored().style ?? 'papercraft');
+  reduceMotion = $state(stored().reduce_motion ?? false);
   private mq: MediaQueryList | null = null;
 
   /** True when motion is off: the setting or the OS preference. */
@@ -28,6 +43,14 @@ export class Appearance {
     this.watchOs();
     el.dataset.style = this.style;
     el.dataset.motion = this.motionReduced ? 'reduce' : 'full';
+    try {
+      globalThis.localStorage?.setItem(
+        STORE_KEY,
+        JSON.stringify({ style: this.style, reduce_motion: this.reduceMotion }),
+      );
+    } catch {
+      /* storage blocked: the hub's copy still applies after login */
+    }
   }
 
   async load(): Promise<void> {

@@ -136,6 +136,130 @@ function stitch(c: Ctx, vertical: boolean) {
   c.restore();
 }
 
+/**
+ * Things left on the table beside the board (thread spool, pencil, tape roll,
+ * paper offcuts), placed where the sidebar leaves the table bare. They are
+ * blurred with the table, so the shallow depth of field reads at a glance.
+ */
+function tableClutter(c: Ctx, r: () => number) {
+  const shadow = (blur: number) => {
+    c.shadowColor = 'rgba(10,5,0,0.55)';
+    c.shadowBlur = blur;
+    c.shadowOffsetX = 7;
+    c.shadowOffsetY = 10;
+  };
+  const noShadow = () => {
+    c.shadowColor = 'transparent';
+    c.shadowBlur = 0;
+    c.shadowOffsetX = 0;
+    c.shadowOffsetY = 0;
+  };
+  // thread spool, seen from above
+  c.save();
+  c.translate(104, 392);
+  shadow(14);
+  c.fillStyle = '#c99d68';
+  c.beginPath();
+  c.arc(0, 0, 40, 0, Math.PI * 2);
+  c.fill();
+  noShadow();
+  c.fillStyle = '#2e5f8a';
+  c.beginPath();
+  c.arc(0, 0, 31, 0, Math.PI * 2);
+  c.fill();
+  c.strokeStyle = 'rgba(255,255,255,0.18)';
+  for (let rad = 14; rad < 31; rad += 2.2) {
+    c.lineWidth = 0.8;
+    c.beginPath();
+    c.arc(0, 0, rad, 0, Math.PI * 2);
+    c.stroke();
+  }
+  c.fillStyle = '#d8b07c';
+  c.beginPath();
+  c.arc(0, 0, 13, 0, Math.PI * 2);
+  c.fill();
+  c.fillStyle = '#2a1a0e';
+  c.beginPath();
+  c.arc(0, 0, 5, 0, Math.PI * 2);
+  c.fill();
+  c.restore();
+  // a loose end of thread
+  c.strokeStyle = '#3a6f9c';
+  c.lineWidth = 1.6;
+  c.beginPath();
+  c.moveTo(134, 410);
+  c.bezierCurveTo(170, 440, 120, 480, 168, 520);
+  c.stroke();
+  // pencil, lying at an angle
+  c.save();
+  c.translate(48, 760);
+  c.rotate(-1.05);
+  shadow(10);
+  c.fillStyle = '#e8b430';
+  c.fillRect(0, -9, 250, 18);
+  noShadow();
+  c.fillStyle = '#c99520';
+  c.fillRect(0, 2, 250, 7);
+  c.fillStyle = '#f6d35a';
+  c.fillRect(0, -9, 250, 4);
+  c.fillStyle = '#b9b9b4';
+  c.fillRect(-22, -9, 22, 18);
+  c.fillStyle = '#d98a8a';
+  c.fillRect(-40, -9, 18, 18);
+  c.fillStyle = '#e8c9a0';
+  c.beginPath();
+  c.moveTo(250, -9);
+  c.lineTo(290, 0);
+  c.lineTo(250, 9);
+  c.fill();
+  c.fillStyle = '#333';
+  c.beginPath();
+  c.moveTo(280, -2.4);
+  c.lineTo(290, 0);
+  c.lineTo(280, 2.4);
+  c.fill();
+  c.restore();
+  // masking tape roll
+  c.save();
+  c.translate(150, 640);
+  shadow(12);
+  c.fillStyle = '#e4d6ad';
+  c.beginPath();
+  c.arc(0, 0, 44, 0, Math.PI * 2);
+  c.arc(0, 0, 26, 0, Math.PI * 2, true);
+  c.fill('evenodd');
+  noShadow();
+  c.strokeStyle = 'rgba(150,130,90,0.35)';
+  for (let rad = 28; rad < 44; rad += 3) {
+    c.lineWidth = 0.7;
+    c.beginPath();
+    c.arc(0, 0, rad, 0, Math.PI * 2);
+    c.stroke();
+  }
+  c.fillStyle = '#b08b62';
+  c.beginPath();
+  c.arc(0, 0, 26, 0, Math.PI * 2);
+  c.arc(0, 0, 22, 0, Math.PI * 2, true);
+  c.fill('evenodd');
+  c.restore();
+  // paper offcuts
+  const scrap = (x: number, y: number, col: string, pts: number[]) => {
+    shadow(6);
+    c.fillStyle = col;
+    c.beginPath();
+    c.moveTo(x + pts[0], y + pts[1]);
+    for (let i = 2; i < pts.length; i += 2) c.lineTo(x + pts[i], y + pts[i + 1]);
+    c.closePath();
+    c.fill();
+    noShadow();
+  };
+  scrap(40, 520, '#f2e7c4', [0, 0, 46, -8, 38, 26, 4, 30]);
+  scrap(70, 560, '#d9e6ef', [0, 0, 30, 6, 12, 34]);
+  scrap(1230, 90, '#f4f3ee', [0, 0, 40, 10, 22, 40]);
+  scrap(1210, 700, '#dcebd9', [0, 0, 50, -6, 44, 22, 6, 18]);
+  void r;
+}
+
 const rgba = (rr: number, g: number, b: number, a: number) => `rgba(${rr},${g},${b},${a.toFixed(3)})`;
 
 export const SPECS: Record<string, Spec> = {
@@ -171,7 +295,7 @@ export const SPECS: Record<string, Spec> = {
     w: 1280,
     h: 800,
     type: 'image/webp',
-    blur: 7,
+    blur: 9,
     draw(c, r, w, h) {
       c.fillStyle = '#4a3324';
       c.fillRect(0, 0, w, h);
@@ -198,6 +322,7 @@ export const SPECS: Record<string, Spec> = {
         c.fillStyle = 'rgba(20,10,5,0.55)';
         c.fillRect(0, y0, w, 2);
       }
+      tableClutter(c, r);
     },
   },
   // Film grain over the whole frame.

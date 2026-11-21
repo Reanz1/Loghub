@@ -251,6 +251,13 @@
 [data-style='minimal'] .sheet {
   --flap-x: 0px;
 }
+[data-style='minimal'] .box-print,
+[data-style='minimal'] .sheet-cast {
+  display: none;
+}
+[data-style='minimal'] .face-flap {
+  padding-bottom: 0;
+}
 [data-style='minimal'] .sheet-panels {
   border-radius: 12px;
   background: var(--surface);

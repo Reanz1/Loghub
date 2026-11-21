@@ -4,9 +4,9 @@
    * stack, CPU and RAM, and the last four lines; error lines get a highlighter
    * stroke. It is a button: click, Enter or Space unfolds it into the sheet.
    */
-  import Gauge from './Gauge.svelte';
+  import BoxFace from './BoxFace.svelte';
   import { errorCount, stockFor } from '../lib/board';
-  import { pct, time } from '../lib/format';
+  import { pct } from '../lib/format';
   import { health, healthLabel, worst } from '../lib/health';
   import type { LogRow, Source } from '../lib/types';
 
@@ -22,9 +22,7 @@
     onopen: (el: HTMLElement) => void;
   } = $props();
 
-  const SHOWN = 4;
   let el: HTMLButtonElement;
-  const last = $derived(lines.slice(-SHOWN));
   const stock = $derived(stockFor(source.stack));
   const band = $derived(worst(health(source.metrics?.cpu_pct), health(source.metrics?.mem_pct)));
   const running = $derived(source.state === 'running');
@@ -64,26 +62,6 @@
   <span class="fbox-lid" aria-hidden="true"><span class="fbox-notch"></span></span>
   <span class="fbox-side" aria-hidden="true"></span>
   <span class="fbox-front" data-front>
-    <span class="fbox-head">
-      <span class="fbox-name">{source.name}</span>
-      {#if !running}<span class="stamp">{source.state}</span>
-      {:else if source.stack}<span class="tag">{source.stack}</span>{/if}
-    </span>
-    <span class="fbox-meters">
-      <Gauge label="CPU" value={source.metrics?.cpu_pct} />
-      <Gauge label="RAM" value={source.metrics?.mem_pct} />
-    </span>
-    {#if !source.logs_available}
-      <span class="fbox-note">logs unavailable: {source.unavailable_reason ?? 'unknown reason'}</span>
-    {:else if last.length === 0}
-      <span class="fbox-note">No lines yet.</span>
-    {:else}
-      <span class="fbox-log">
-        {#each last as l (l.id)}
-          <span class="line lvl-{l.level}" data-line><time class="num">{time(l.ts_ms)}</time> <span class="txt">{l.text}</span></span>
-        {/each}
-      </span>
-    {/if}
-    {#if skipped > 0}<span class="fbox-more">+{skipped} more</span>{/if}
+    <BoxFace {source} {lines} {skipped} />
   </span>
 </button>

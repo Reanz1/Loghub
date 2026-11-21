@@ -1,7 +1,7 @@
 // Screenshots and checks of the dashboard in both styles, against the dev
 // stack started by `scripts/dev-stack.sh up` (credentials from its state file).
+import { execFileSync } from 'node:child_process';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
@@ -9,8 +9,11 @@ import { expect, test, type Page } from '@playwright/test';
 const SHOTS = join(import.meta.dirname, '__screenshots__');
 mkdirSync(SHOTS, { recursive: true });
 
-const stateDir = process.env.LOGHUB_DEV_STATE ?? join(process.env.TMPDIR ?? tmpdir(), 'loghub-dev-stack');
-const creds = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8')) as {
+// The dev stack knows where its state lives.
+const statePath = execFileSync(join(import.meta.dirname, '../../scripts/dev-stack.sh'), ['state-path'], {
+  encoding: 'utf8',
+}).trim();
+const creds = JSON.parse(readFileSync(statePath, 'utf8')) as {
   username: string;
   password: string;
 };
@@ -157,15 +160,18 @@ test('papercraft: folded, unfolding, unfolded, keyboard and focus', async ({ pag
   await contrast(page);
   await texturedContrast(page, '.felt');
 
-  // Mid-animation frame: freeze every running animation at 480 ms.
+  // Frames of the unfold: freeze every animation and scrub through the move.
   await box.click();
-  await page.evaluate(() => {
-    for (const a of document.getAnimations()) {
-      a.pause();
-      a.currentTime = 480;
-    }
-  });
-  await page.screenshot({ path: join(SHOTS, 'papercraft-unfolding.png') });
+  for (const t of [120, 250, 400, 480, 600, 700, 800]) {
+    await page.evaluate((t) => {
+      for (const a of document.getAnimations()) {
+        a.pause();
+        a.currentTime = t;
+      }
+    }, t);
+    const name = t === 480 ? 'papercraft-unfolding.png' : `papercraft-unfold-${t}.png`;
+    await page.screenshot({ path: join(SHOTS, name) });
+  }
   await page.evaluate(() => document.getAnimations().forEach((a) => a.play()));
 
   const dialog = page.getByRole('dialog');
@@ -280,6 +286,99 @@ test('phone 390px', async ({ page }) => {
   await demoBox(page);
   await settle(page);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
-  await page.screenshot({ path: join(SHOTS, 'phone-390px.png'), fullPage: true });
   await contrast(page);
+  await page.screenshot({ path: join(SHOTS, 'phone-390px-screen.png') });
+  // The whole page in one picture. A fullPage capture draws fixed layers
+  // (vignette, grain) only over the first screen, which leaves a false seam,
+  // so make the viewport as tall as the page instead.
+  const height = await page.evaluate(() => document.documentElement.scrollHeight);
+  await page.setViewportSize({ width: 390, height });
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'phone-390px.png') });
+});
+
+test('sheet: close during unfold, live lines, load older, skipped lines', async ({ page }) => {
+  test.setTimeout(150_000);
+  await login(page);
+  const box = await demoBox(page, 'loghub-demo-web');
+  const dialog = page.getByRole('dialog');
+
+  // Esc about 100 ms into the unfold: it finishes, folds back, and the box is
+  // back in its slot with focus.
+  await box.click();
+  await page.waitForTimeout(100);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(box).toBeVisible();
+  await expect(box).not.toHaveAttribute('data-out');
+  await expect(box).toBeFocused();
+
+  await box.click();
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  const list = dialog.locator('.ll');
+  const follow = dialog.getByRole('button', { name: 'Follow' });
+  const count = async () => Number((await dialog.locator('.sheet-foot .num').textContent())?.match(/\d+/)?.[0]);
+  /** Id of the row 100 px below the top of the list. */
+  const rowAt = () =>
+    list.evaluate((el) => {
+      const y = el.getBoundingClientRect().top + 100;
+      const row = [...el.querySelectorAll('[data-line]')].find((li) => {
+        const b = li.getBoundingClientRect();
+        return b.top <= y && b.bottom > y;
+      });
+      return row?.getAttribute('data-line') ?? null;
+    });
+  const noDuplicates = async () => {
+    const ids = await list.evaluate((el) => [...el.querySelectorAll('[data-line]')].map((li) => li.getAttribute('data-line')));
+    expect(new Set(ids).size, 'duplicate line ids').toBe(ids.length);
+  };
+
+  // The Follow toggle is not undone by the next scroll event at the bottom.
+  await expect(follow).toHaveAttribute('aria-pressed', 'true');
+  await follow.click();
+  await expect(follow).toHaveAttribute('aria-pressed', 'false');
+  await list.evaluate((el) => el.dispatchEvent(new Event('scroll')));
+  await page.waitForTimeout(1500);
+  await expect(follow).toHaveAttribute('aria-pressed', 'false');
+
+  // Scrolled up, new lines arrive below without moving what is being read.
+  await follow.click();
+  await expect(follow).toHaveAttribute('aria-pressed', 'true');
+  await page.waitForTimeout(300);
+  await list.evaluate((el) => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 200;
+  });
+  await expect(follow).toHaveAttribute('aria-pressed', 'false');
+  let before = await rowAt();
+  const n0 = await count();
+  await expect.poll(count, { timeout: 15_000 }).toBeGreaterThan(n0);
+  expect(await rowAt()).toBe(before);
+  await noDuplicates();
+
+  // "Load older" prepends lines and keeps the reading position.
+  await list.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await page.waitForTimeout(200);
+  before = await rowAt();
+  const n1 = await count();
+  await dialog.getByRole('button', { name: 'Load older lines' }).click();
+  await expect.poll(count, { timeout: 10_000 }).toBeGreaterThan(n1);
+  await page.waitForTimeout(200);
+  expect(await rowAt()).toBe(before);
+  await noDuplicates();
+
+  // A burst above the live rate shows "+N more"; "Show them" fetches them.
+  const more = dialog.locator('.sheet-more');
+  await expect(more).toBeVisible({ timeout: 45_000 });
+  await expect(box).toContainText(/\+\d+ more/);
+  const n2 = await count();
+  await more.getByRole('button', { name: 'Show them' }).click();
+  await expect(more).toBeHidden();
+  expect(await count()).toBeGreaterThan(n2);
+  await noDuplicates();
+
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(box).toBeFocused();
 });

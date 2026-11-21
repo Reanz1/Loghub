@@ -441,7 +441,7 @@ th {
 
 /* folded box */
 .fbox {
-  --lid: 16px;
+  --lid: 19px;
   position: relative;
   display: block;
   width: 100%;
@@ -478,16 +478,29 @@ th {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  min-height: 184px;
-  padding: 13px 14px 12px;
+  min-height: 190px;
   box-sizing: border-box;
 }
-.fbox-head {
+/* the tuck flap folded down over the top of the front, carrying the name */
+.face-flap {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  padding: 10px 14px 10px;
+}
+.flap-notch {
+  display: none;
+}
+.face-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 9px;
+  padding: 10px 14px 12px;
   min-width: 0;
 }
 .fbox-name {
@@ -505,6 +518,28 @@ th {
   font-weight: 650;
   padding: 1px 8px;
   white-space: nowrap;
+}
+/* the box's print, laid on the sheet while it travels and unfolds */
+.box-print {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  min-height: 0;
+  pointer-events: none;
+}
+.sheet-dialog[data-phase='open'] .box-print,
+.sheet-dialog[data-phase='closed'] .box-print,
+:root[data-motion='reduce'] .box-print {
+  display: none;
+}
+.sheet-cast {
+  position: absolute;
+  left: var(--flap-x);
+  right: var(--flap-x);
+  top: var(--flap-top);
+  bottom: var(--flap-bottom);
+  pointer-events: none;
 }
 .fbox-meters {
   display: grid;
@@ -590,7 +625,10 @@ th {
 .sheet-panels {
   position: absolute;
   inset: 0;
+  /* The camera looks from above and to the right, like at the folded boxes:
+     a lid standing back shows above the front, a side face to its right. */
   perspective: 1800px;
+  perspective-origin: 140% -80%;
 }
 .panel {
   position: absolute;
@@ -649,6 +687,12 @@ th {
 .crease {
   position: absolute;
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+/* the marks the folds left, once the sheet lies flat */
+.sheet-dialog[data-phase='open'] .crease {
+  opacity: 1;
 }
 .crease-top {
   top: var(--flap-top);
@@ -851,8 +895,14 @@ th {
   .tray-boxes {
     grid-template-columns: minmax(0, 1fr);
   }
+  .tray-meters {
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    gap: 14px;
+  }
   .tray-meters .gauge {
-    width: 132px;
+    flex: 1 1 0;
+    width: auto;
   }
   .sticker {
     margin-left: 0;

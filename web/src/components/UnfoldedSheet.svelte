@@ -5,6 +5,7 @@
    * folds it back into its slot and focus returns to the box.
    */
   import { onMount, untrack } from 'svelte';
+  import BoxFace from './BoxFace.svelte';
   import Gauge from './Gauge.svelte';
   import LogList from './LogList.svelte';
   import { apiFetch } from '../lib/api';
@@ -24,7 +25,7 @@
   let phase = $state<'unfolding' | 'open' | 'folding' | 'closed'>('unfolding');
   let closeWanted = false;
   let running: Animation[] = [];
-  let rows = $state<LogRow[]>(untrack(() => dashboard.linesBySource.get(source.id) ?? []));
+  let rows = $state.raw<LogRow[]>(untrack(() => dashboard.linesBySource.get(source.id) ?? []));
   let follow = $state(true);
   let older = $state<'idle' | 'loading' | 'done' | 'error'>('idle');
   const skipped = $derived(dashboard.skippedBySource.get(source.id) ?? 0);
@@ -103,8 +104,11 @@
       if (closeWanted) void close();
     });
     return () => {
+      // Unmounted mid-move (e.g. logged out): never leave the box hidden.
+      const wasOpen = phase !== 'closed';
+      phase = 'closed';
       if (dlg.open) dlg.close();
-      if (phase !== 'closed') {
+      if (wasOpen) {
         release(running);
         delete box.dataset.out;
         document.documentElement.classList.remove('sheet-open');
@@ -146,8 +150,11 @@
 >
   <div class="sheet-scrim" data-scrim aria-hidden="true"></div>
   <div class="sheet stock-{stock}" data-sheet>
+    <div class="sheet-cast" data-cast aria-hidden="true"></div>
     <div class="sheet-panels" aria-hidden="true">
-      <div class="panel panel-mid" data-panel="mid"></div>
+      <div class="panel panel-mid" data-panel="mid">
+        <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} /></span>
+      </div>
       {#each PANEL_ORDER as p (p)}
         <div class="panel panel-{p}" data-panel={p}>
           {#if p === 'left'}<span class="flap-print">{host.name}, {kindLabel(host)}</span>{/if}
