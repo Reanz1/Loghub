@@ -21,6 +21,11 @@
 //!   with `one-shot`, so CPU deltas use our own previous sample.
 //! - Podman serves at most API 1.44; bollard defaults to 1.53, so each
 //!   session negotiates the version first.
+//! - With the journald events backend (rootless default), Podman delivers
+//!   container events late or drops them under load. The per-tick reconcile
+//!   covers state changes; a container that starts and exits again between
+//!   two ticks with no event is only read again at its next start or `die`.
+//!   Docker's events are reliable, so `start`/`die` trigger a re-read there.
 
 mod logs;
 mod metrics;
@@ -28,7 +33,7 @@ mod metrics;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
@@ -44,6 +49,8 @@ use crate::stats::CpuSample;
 use logs::{LogReport, Reports, TaskGuard};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// Retry delay for a container whose logs the API refused.
+const LOG_RETRY: Duration = Duration::from_secs(60);
 const STACK_LABEL: &str = "com.docker.compose.project";
 /// Docker names plus Podman's `remove` (Docker says `destroy`).
 const WATCHED_EVENTS: [&str; 6] = ["start", "stop", "die", "destroy", "remove", "rename"];
@@ -110,6 +117,44 @@ struct Tracked {
     logs: Option<TaskGuard>,
     /// Logs were read at least once for this container id.
     attached: bool,
+    /// When the API last refused this container's logs.
+    failed_at: Option<Instant>,
+    /// Started or died since the last follower began. Kept until a follower
+    /// attaches, as the previous one may still be draining when the event is
+    /// handled. The read after `die` catches lines a follower attached too
+    /// early (or ended too soon) missed; positions drop the overlap.
+    reread_pending: bool,
+}
+
+impl Tracked {
+    fn new(id: String, info: SourceInfo) -> Self {
+        Tracked {
+            id,
+            info,
+            logs: None,
+            attached: false,
+            failed_at: None,
+            reread_pending: false,
+        }
+    }
+
+    /// Whether to start a log follower now. Readable logs are read once in
+    /// any state (catch up history), after every start or stop (`reread`)
+    /// even if the container already exited again, and whenever it runs
+    /// without a reader. Refused logs are retried on `reread` or after
+    /// `LOG_RETRY`.
+    fn should_attach(&self, reread: bool, now: Instant) -> bool {
+        if self.logs.is_some() {
+            return false;
+        }
+        if !self.info.logs_available {
+            let due = self
+                .failed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= LOG_RETRY);
+            return reread || due;
+        }
+        !self.attached || reread || self.info.state == SourceState::Running
+    }
 }
 
 struct Session {
@@ -121,6 +166,8 @@ struct Session {
     /// Previous CPU sample per container id.
     prev_cpu: HashMap<String, CpuSample>,
     sent: Option<Vec<SourceInfo>>,
+    /// Container ids with a `start` or `die` event since the last reconcile.
+    lifecycle: HashSet<String>,
 }
 
 async fn session(
@@ -141,6 +188,7 @@ async fn session(
         reports,
         containers: HashMap::new(),
         prev_cpu: HashMap::new(),
+        lifecycle: HashSet::new(),
         sent: None,
     };
     let Err(end) = s.drive(&mut report_rx, interval).await;
@@ -165,7 +213,16 @@ impl Session {
         loop {
             tokio::select! {
                 ev = events.next() => match ev {
-                    Some(Ok(_)) => self.reconcile().await?,
+                    Some(Ok(ev)) => {
+                        // A short-lived container may have exited again before
+                        // the list call, so remember that it started or died.
+                        if matches!(ev.action.as_deref(), Some("start" | "die"))
+                            && let Some(id) = ev.actor.and_then(|a| a.id)
+                        {
+                            self.lifecycle.insert(id);
+                        }
+                        self.reconcile().await?
+                    }
                     Some(Err(e)) => return Err(lost(e)),
                     None => return Err(End::Lost("event stream closed".into())),
                 },
@@ -198,30 +255,20 @@ impl Session {
             let t = self
                 .containers
                 .entry(info.key.clone())
-                .or_insert_with(|| Tracked {
-                    id: id.clone(),
-                    info: info.clone(),
-                    logs: None,
-                    attached: false,
-                });
+                .or_insert_with(|| Tracked::new(id.clone(), info.clone()));
             if t.id != id {
                 // Recreated under the same name: same key, new container.
-                *t = Tracked {
-                    id,
-                    info: info.clone(),
-                    logs: None,
-                    attached: false,
-                };
+                *t = Tracked::new(id, info.clone());
             }
-            let running = info.state == SourceState::Running;
-            let restarted = running && t.info.state != SourceState::Running;
+            if self.lifecycle.contains(&t.id)
+                || (info.state == SourceState::Running && t.info.state != SourceState::Running)
+            {
+                t.reread_pending = true;
+            }
             t.info.name = info.name;
             t.info.stack = info.stack;
             t.info.state = info.state;
-            // Read once in any state (catch up history); re-attach whenever it
-            // runs again. Unreadable logs are retried only after a restart.
-            if t.logs.is_none() && (!t.attached || running) && (t.info.logs_available || restarted)
-            {
+            if t.should_attach(t.reread_pending, Instant::now()) {
                 t.logs = Some(logs::spawn(
                     &self.docker,
                     &t.id,
@@ -231,8 +278,10 @@ impl Session {
                     &self.reports,
                 ));
                 t.attached = true;
+                t.reread_pending = false;
             }
         }
+        self.lifecycle.clear();
         self.containers.retain(|key, _| seen.contains(key));
         let ids: HashSet<&String> = self.containers.values().map(|t| &t.id).collect();
         self.prev_cpu.retain(|id, _| ids.contains(id));
@@ -247,14 +296,20 @@ impl Session {
             LogReport::Alive => {
                 t.info.logs_available = true;
                 t.info.unavailable_reason = None;
+                t.failed_at = None;
             }
             LogReport::Ended => t.logs = None,
             LogReport::Failed(err) => {
                 t.logs = None;
                 let driver = logs::driver(&self.docker, id).await;
-                tracing::warn!(source = key, driver, error = %err, "container logs unavailable");
+                if t.info.logs_available {
+                    tracing::warn!(source = key, driver, error = %err, "container logs unavailable");
+                } else {
+                    tracing::debug!(source = key, driver, error = %err, "container logs still unavailable");
+                }
                 t.info.logs_available = false;
                 t.info.unavailable_reason = Some(format!("{driver}: {err}"));
+                t.failed_at = Some(Instant::now());
             }
         }
         self.send_sources().await
@@ -298,6 +353,18 @@ fn new_ticker(secs: u32) -> Interval {
 }
 
 /// Container id and source info from a list entry; `None` without id or name.
+/// Compose renames the old container aside to `<12 hex>_<name>` while it
+/// recreates a service. Such a container is not a source of its own.
+fn is_compose_aside(name: &str, labels: Option<&HashMap<String, String>>) -> bool {
+    let b = name.as_bytes();
+    b.len() > 12
+        && b[12] == b'_'
+        && b[..12]
+            .iter()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        && labels.is_some_and(|l| l.contains_key(STACK_LABEL))
+}
+
 fn summary_info(c: &ContainerSummary) -> Option<(String, SourceInfo)> {
     let id = c.id.clone()?;
     // Legacy links add aliases like `/other/alias`; the real name has one `/`.
@@ -307,6 +374,9 @@ fn summary_info(c: &ContainerSummary) -> Option<(String, SourceInfo)> {
         .map(|n| n.trim_start_matches('/'))
         .find(|n| !n.contains('/'))
         .or_else(|| names.first().map(|n| n.trim_start_matches('/')))?;
+    if is_compose_aside(name, c.labels.as_ref()) {
+        return None;
+    }
     let state = match c.state {
         Some(ContainerSummaryStateEnum::RUNNING) => SourceState::Running,
         Some(ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD) => {
@@ -333,4 +403,67 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(state: SourceState, logs_available: bool) -> SourceInfo {
+        SourceInfo {
+            key: "docker:x".into(),
+            name: "x".into(),
+            kind: SourceKind::Container,
+            stack: None,
+            logs_available,
+            unavailable_reason: None,
+            state,
+        }
+    }
+
+    #[test]
+    fn failed_logs_retried_after_a_minute() {
+        let now = Instant::now();
+        let mut t = Tracked::new("id".into(), info(SourceState::Running, false));
+        t.attached = true;
+        t.failed_at = Some(now);
+        assert!(!t.should_attach(false, now + Duration::from_secs(10)));
+        assert!(t.should_attach(false, now + LOG_RETRY));
+        assert!(t.should_attach(true, now), "restart retries at once");
+        t.info.state = SourceState::Exited;
+        assert!(
+            t.should_attach(false, now + LOG_RETRY),
+            "retried in any state"
+        );
+    }
+
+    #[test]
+    fn readable_logs_attach_once_then_while_running() {
+        let now = Instant::now();
+        let mut t = Tracked::new("id".into(), info(SourceState::Exited, true));
+        assert!(t.should_attach(false, now));
+        t.attached = true;
+        assert!(!t.should_attach(false, now));
+        // Started and already exited again before we listed it.
+        assert!(t.should_attach(true, now), "short restart is read");
+        t.info.state = SourceState::Running;
+        assert!(t.should_attach(false, now));
+    }
+
+    #[test]
+    fn compose_aside_names_ignored_only_with_compose_label() {
+        let compose = HashMap::from([(STACK_LABEL.to_string(), "app".to_string())]);
+        assert!(is_compose_aside("0123456789ab_web", Some(&compose)));
+        assert!(!is_compose_aside("0123456789ab_web", None));
+        assert!(!is_compose_aside("0123456789AB_web", Some(&compose)));
+        assert!(!is_compose_aside("0123456789a_web", Some(&compose)));
+        assert!(!is_compose_aside("web", Some(&compose)));
+        let c = ContainerSummary {
+            id: Some("i".into()),
+            names: Some(vec!["/0123456789ab_web".into()]),
+            labels: Some(compose),
+            ..Default::default()
+        };
+        assert!(summary_info(&c).is_none());
+    }
 }

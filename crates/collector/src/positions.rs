@@ -45,32 +45,52 @@ impl Positions {
         }
     }
 
-    /// Whether a line of `key` at `ts_ns` is new; records it if so.
+    /// Whether a line of `key` at `ts_ns` is new; records it as sent if so.
     pub fn should_emit(&mut self, key: &str, ts_ns: i64) -> bool {
+        let new = self.is_new(key, ts_ns);
+        if new {
+            self.mark_sent(key, ts_ns);
+        }
+        new
+    }
+
+    /// A new follower for `key` starts replaying from `since`: forget the
+    /// lines counted in this run so replayed ones are matched to the mark.
+    pub fn begin_replay(&mut self, key: &str) {
+        self.seen.remove(key);
+    }
+
+    /// Count a line of `key` at `ts_ns` and report whether it is new.
+    /// Does not move the mark; call [`Positions::mark_sent`] once it is sent.
+    pub fn is_new(&mut self, key: &str, ts_ns: i64) -> bool {
         let seen = self.seen.entry(key.to_owned()).or_insert((ts_ns, 0));
         if seen.0 != ts_ns {
             *seen = (ts_ns, 0);
         }
         seen.1 += 1;
         let nth = seen.1;
-        match self.marks.get_mut(key) {
+        match self.marks.get(key) {
             Some(m) if ts_ns < m.ts_ns => false,
-            Some(m) if ts_ns == m.ts_ns => {
-                if nth <= m.count_at_ts {
-                    return false;
-                }
-                m.count_at_ts = nth;
-                true
-            }
+            Some(m) if ts_ns == m.ts_ns => nth > m.count_at_ts,
+            _ => true,
+        }
+    }
+
+    /// Record a line found new by [`Positions::is_new`] as sent.
+    pub fn mark_sent(&mut self, key: &str, ts_ns: i64) {
+        let nth = match self.seen.get(key) {
+            Some(&(ts, n)) if ts == ts_ns => n,
+            _ => 1,
+        };
+        match self.marks.get_mut(key) {
+            Some(m) if ts_ns < m.ts_ns => {}
+            Some(m) if ts_ns == m.ts_ns => m.count_at_ts = m.count_at_ts.max(nth),
             _ => {
-                self.marks.insert(
-                    key.to_owned(),
-                    Mark {
-                        ts_ns,
-                        count_at_ts: nth,
-                    },
-                );
-                true
+                let mark = Mark {
+                    ts_ns,
+                    count_at_ts: nth,
+                };
+                self.marks.insert(key.to_owned(), mark);
             }
         }
     }
@@ -138,6 +158,31 @@ mod tests {
         assert_eq!(p.last_ts("k"), Some(100));
         assert!(!dir.join("positions.json.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replay_after_reattach_skips_lines_already_sent() {
+        let mut p = Positions::default();
+        assert!(p.should_emit("k", 100));
+        p.begin_replay("k");
+        assert!(!p.should_emit("k", 100), "replayed line at the mark");
+        assert!(p.should_emit("k", 101));
+    }
+
+    #[test]
+    fn unsent_line_is_not_marked() {
+        let mut p = Positions::default();
+        assert!(p.should_emit("k", 100));
+        // Second line at 100 found new, but the follower is aborted before sending.
+        assert!(p.is_new("k", 100));
+        p.begin_replay("k");
+        assert!(!p.should_emit("k", 100));
+        assert!(p.is_new("k", 100), "unsent line is offered again");
+        p.mark_sent("k", 100);
+        p.begin_replay("k");
+        assert!(!p.should_emit("k", 100));
+        assert!(!p.should_emit("k", 100));
+        assert!(p.should_emit("k", 100));
     }
 
     #[test]

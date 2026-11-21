@@ -42,9 +42,9 @@ pub fn mem_used(usage: u64, stats: &HashMap<String, u64>) -> u64 {
     usage.saturating_sub(cache)
 }
 
-/// `used / limit * 100`; `None` without a limit.
+/// `used / limit * 100`, clamped to 0–100; `None` without a limit.
 pub fn mem_percent(used: u64, limit: u64) -> Option<f32> {
-    (limit > 0).then(|| (used as f64 / limit as f64 * 100.0) as f32)
+    (limit > 0).then(|| (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0) as f32)
 }
 
 #[cfg(test)]
@@ -131,5 +131,6 @@ mod tests {
         assert_eq!(mem_used(500, &stats), 0);
         assert_eq!(mem_used(500, &HashMap::new()), 500);
         assert_eq!(mem_percent(10, 0), None);
+        assert_eq!(mem_percent(200, 100), Some(100.0));
     }
 }

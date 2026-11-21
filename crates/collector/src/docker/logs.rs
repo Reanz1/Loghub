@@ -55,7 +55,12 @@ pub(super) fn spawn(
         .stdout(true)
         .stderr(true)
         .timestamps(true);
-    let last = lock(positions).last_ts(key);
+    let last = {
+        let mut p = lock(positions);
+        // The new follower replays from `since`; match it against the mark.
+        p.begin_replay(key);
+        p.last_ts(key)
+    };
     // `since` is whole seconds and inclusive; positions drop the overlap.
     let opts = match last {
         Some(ns) => builder
@@ -103,7 +108,13 @@ impl LogReader {
         let mut alive = false;
         let end = loop {
             let chunk = match stream.next().await {
-                None => break LogReport::Ended,
+                None => {
+                    // A clean end with no output still proves logs are readable.
+                    if !alive {
+                        report(LogReport::Alive);
+                    }
+                    break LogReport::Ended;
+                }
                 Some(Err(DockerError::DockerResponseServerError { message, .. })) if !alive => {
                     break LogReport::Failed(message);
                 }
@@ -146,20 +157,27 @@ impl LogReader {
         let text = sanitize(raw);
         let (ts_ns, msg) = match split_docker_ts(&text) {
             Some((ts_ns, msg)) => {
-                if !lock(&self.positions).should_emit(&self.key, ts_ns) {
+                if !lock(&self.positions).is_new(&self.key, ts_ns) {
                     return true;
                 }
-                (ts_ns, msg)
+                (Some(ts_ns), msg)
             }
-            None => (now_ms() * 1_000_000, text.as_str()),
+            None => (None, text.as_str()),
         };
         let line = LogLine {
             source: self.key.clone(),
-            ts_ms: ts_ns.div_euclid(1_000_000),
+            ts_ms: ts_ns.map_or_else(now_ms, |ns| ns.div_euclid(1_000_000)),
             level: level::detect(msg),
             stream,
             text: msg.to_owned(),
         };
-        self.tx.send(SourceEvent::Line(line)).await.is_ok()
+        if self.tx.send(SourceEvent::Line(line)).await.is_err() {
+            return false;
+        }
+        // Only a line that was really sent counts as sent.
+        if let Some(ns) = ts_ns {
+            lock(&self.positions).mark_sent(&self.key, ns);
+        }
+        true
     }
 }

@@ -4,6 +4,7 @@
 //! (in dev: the rootless Podman socket). Every test container is named
 //! `loghub-test-<unique>` and removed at the end, even when the test fails.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RemoveContainerOptionsBuilder,
+    RenameContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 use loghub_collector::docker::{DockerSource, SourceEvent};
@@ -107,6 +109,10 @@ struct Running {
     _interval: watch::Sender<u32>,
     /// Latest `Sources` seen, including ones skipped while waiting for lines.
     sources: Vec<SourceInfo>,
+    /// Every key that appeared in any `Sources` or `Line` event.
+    keys_seen: HashSet<String>,
+    /// Short history of events, printed when a wait times out.
+    history: Vec<String>,
 }
 
 impl Drop for Running {
@@ -126,6 +132,8 @@ fn start_source() -> Running {
         task,
         _interval: itx,
         sources: Vec::new(),
+        keys_seen: HashSet::new(),
+        history: Vec::new(),
     }
 }
 
@@ -137,15 +145,55 @@ impl Running {
             let left = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(left, self.rx.recv()).await {
                 Ok(Some(ev)) => {
-                    if let SourceEvent::Sources(s) = &ev {
-                        self.sources = s.clone();
-                    }
+                    self.observe(&ev);
                     if let Some(v) = f(&ev) {
                         return v;
                     }
                 }
                 Ok(None) => panic!("source stopped while waiting for {what}"),
-                Err(_) => panic!("timed out waiting for {what}"),
+                Err(_) => panic!(
+                    "timed out waiting for {what}; events:\n{}",
+                    self.history.join("\n")
+                ),
+            }
+        }
+    }
+
+    fn observe(&mut self, ev: &SourceEvent) {
+        let entry = match ev {
+            SourceEvent::Line(l) if l.source.starts_with("docker:loghub-test") => {
+                format!("line {} {} {:?}", l.source, l.ts_ms, l.text)
+            }
+            SourceEvent::Line(_) => String::new(),
+            SourceEvent::Sources(s) => {
+                let s: Vec<_> = s
+                    .iter()
+                    .filter(|i| i.key.starts_with("docker:loghub-test"))
+                    .map(|i| format!("{}={:?}", i.key, i.state))
+                    .collect();
+                format!("sources {s:?}")
+            }
+            SourceEvent::Metrics(_) => String::new(),
+        };
+        if !entry.is_empty() {
+            self.history.push(entry);
+        }
+        if let SourceEvent::Sources(s) = ev {
+            self.sources = s.clone();
+            self.keys_seen.extend(s.iter().map(|i| i.key.clone()));
+        }
+        if let SourceEvent::Line(l) = ev {
+            self.keys_seen.insert(l.source.clone());
+        }
+    }
+
+    /// Panic if any line from `key` arrives within `dur`.
+    async fn no_line_for(&mut self, key: &str, dur: Duration) {
+        let deadline = tokio::time::Instant::now() + dur;
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, self.rx.recv()).await {
+            self.observe(&ev);
+            if let SourceEvent::Line(l) = &ev {
+                assert!(l.source != key, "unexpected line from {key}: {:?}", l.text);
             }
         }
     }
@@ -214,11 +262,10 @@ async fn recreated_container_keeps_key() {
 
         remove(&d, name).await;
         run_container(&d, name, sh("echo second; sleep 60")).await;
-        // `first` must not be replayed: the next line under this key is `second`.
+        // `first` must not be replayed: the next line under this key is
+        // `second`, and it arrives exactly once.
         assert_eq!(src.line(&key).await.text, "second");
-
-        let sources = src.source(&key, |i| i.logs_available).await;
-        assert_eq!(sources.iter().filter(|i| i.key == key).count(), 1);
+        src.no_line_for(&key, Duration::from_secs(2)).await;
     })
     .await;
 }
@@ -304,6 +351,70 @@ async fn stopped_container_stays_listed_as_exited() {
         run_container(&d, name, sh("echo bye")).await;
         assert_eq!(src.line(&key).await.text, "bye");
         src.source(&key, |i| i.state == SourceState::Exited).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compose_renamed_aside_container_is_ignored() {
+    live!();
+    let name = unique_name();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let aside = format!("{:012x}_{name}", nanos as u64 & 0xffff_ffff_ffff);
+    with_containers(vec![name, aside], |names| async move {
+        let d = docker();
+        let (name, aside) = (&names[0], &names[1]);
+        let (key, aside_key) = (format!("docker:{name}"), format!("docker:{aside}"));
+        let labels = HashMap::from([(
+            "com.docker.compose.project".to_string(),
+            "loghubtest".to_string(),
+        )]);
+        let mut src = start_source();
+        let body = |script: &str| ContainerCreateBody {
+            labels: Some(labels.clone()),
+            ..sh(script)
+        };
+        run_container(&d, name, body("echo first; sleep 60")).await;
+        assert_eq!(src.line(&key).await.text, "first");
+
+        // What `docker compose up` does when it recreates a service.
+        let opts = RenameContainerOptionsBuilder::default().name(aside).build();
+        d.rename_container(name, opts).await.expect("rename");
+        run_container(&d, name, body("echo second; sleep 60")).await;
+        assert_eq!(src.line(&key).await.text, "second");
+        // Let a few reconciles (1 s ticks) see the aside container, then remove it.
+        src.no_line_for(&key, Duration::from_secs(2)).await;
+        remove(&d, aside).await;
+        src.no_line_for(&key, Duration::from_secs(1)).await;
+        assert!(
+            !src.keys_seen.contains(&aside_key),
+            "aside container was reported or followed"
+        );
+        assert_eq!(src.sources.iter().filter(|i| i.key == key).count(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarted_container_does_not_repeat_lines() {
+    live!();
+    with_containers(vec![unique_name()], |names| async move {
+        let d = docker();
+        let name = &names[0];
+        let key = format!("docker:{name}");
+        let mut src = start_source();
+        // Runs for 2 s so a 1 s reconcile sees it running even if Podman's
+        // journald events backend delivers the start event late (or never).
+        run_container(&d, name, sh("echo once; sleep 2")).await;
+        assert_eq!(src.line(&key).await.text, "once");
+        src.source(&key, |i| i.state == SourceState::Exited).await;
+        // Same container id again: the follower replays from `since`.
+        d.start_container(name, None).await.expect("restart");
+        assert_eq!(src.line(&key).await.text, "once");
+        src.no_line_for(&key, Duration::from_secs(2)).await;
     })
     .await;
 }
