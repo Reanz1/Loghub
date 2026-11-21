@@ -21,7 +21,6 @@ let onUnauthorized: (() => void) | null = null;
 export const setUnauthorizedHandler = (fn: (() => void) | null): void => {
   onUnauthorized = fn;
 };
-export const getCsrf = (): string | null => csrf;
 
 const LOGIN_PATH = '/api/v1/auth/login';
 

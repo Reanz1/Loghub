@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, apiFetch, postJson } from '../lib/api';
-  import { ago, errorText } from '../lib/format';
+  import { apiFetch, postJson } from '../lib/api';
+  import { ago, apiErrorText } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { CollectorRow, ProxmoxSettings, ProxmoxTestResult } from '../lib/types';
   import AddCollectorDialog from './AddCollectorDialog.svelte';
@@ -23,10 +23,6 @@
   let collectorsError = $state<string | null>(null);
   let adding = $state(false);
 
-  function fail(e: unknown): string {
-    return e instanceof ApiError ? errorText(e.code) : 'Could not reach the hub.';
-  }
-
   async function loadProxmox() {
     try {
       const p = await apiFetch<ProxmoxSettings>('/api/v1/settings/proxmox');
@@ -37,7 +33,7 @@
       pinned = p.fingerprint;
     } catch (e) {
       pmFailed = true;
-      pmMsg = fail(e);
+      pmMsg = apiErrorText(e);
     }
   }
 
@@ -46,7 +42,7 @@
       collectors = (await apiFetch<{ collectors: CollectorRow[] }>('/api/v1/collectors')).collectors;
       collectorsError = null;
     } catch (e) {
-      collectorsError = fail(e);
+      collectorsError = apiErrorText(e);
     }
   }
 
@@ -64,22 +60,28 @@
     ...(tokenSecret ? { token_secret: tokenSecret } : {}),
   });
 
-  async function test(e: SubmitEvent) {
-    e.preventDefault();
+  async function runPm(fn: () => Promise<void>) {
     busy = true;
     pmMsg = null;
     pmFailed = false;
-    testResult = null;
-    seen = null;
     try {
-      testResult = await postJson<ProxmoxTestResult>('/api/v1/settings/proxmox/test', payload());
-      seen = testResult.fingerprint_seen;
+      await fn();
     } catch (err) {
       pmFailed = true;
-      pmMsg = fail(err);
+      pmMsg = apiErrorText(err);
     } finally {
       busy = false;
     }
+  }
+
+  function test(e: SubmitEvent) {
+    e.preventDefault();
+    testResult = null;
+    seen = null;
+    return runPm(async () => {
+      testResult = await postJson<ProxmoxTestResult>('/api/v1/settings/proxmox/test', payload());
+      seen = testResult.fingerprint_seen;
+    });
   }
 
   function trust() {
@@ -87,11 +89,8 @@
     seen = null;
   }
 
-  async function save() {
-    busy = true;
-    pmMsg = null;
-    pmFailed = false;
-    try {
+  const save = () =>
+    runPm(async () => {
       const p = await postJson<ProxmoxSettings>(
         '/api/v1/settings/proxmox',
         { ...payload(), fingerprint: fingerprint.trim() || null },
@@ -101,13 +100,7 @@
       pinned = p.fingerprint;
       tokenSecret = '';
       pmMsg = 'Saved.';
-    } catch (err) {
-      pmFailed = true;
-      pmMsg = fail(err);
-    } finally {
-      busy = false;
-    }
-  }
+    });
 
   async function remove(c: CollectorRow) {
     if (!confirm(`Remove collector for ${c.host_name ?? c.host_id}?`)) return;
@@ -116,7 +109,7 @@
       await loadCollectors();
       void dashboard.refresh();
     } catch (err) {
-      collectorsError = fail(err);
+      collectorsError = apiErrorText(err);
     }
   }
 

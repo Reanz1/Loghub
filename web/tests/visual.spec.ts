@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const SHOTS = join(import.meta.dirname, '__screenshots__');
 mkdirSync(SHOTS, { recursive: true });
@@ -141,6 +141,12 @@ async function texturedContrast(page: Page, scope: string) {
 }
 
 /** Lets fonts and generated textures settle before a screenshot. */
+async function foldBack(page: Page, dialog: Locator, box: Locator) {
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(box).toBeFocused();
+}
+
 async function settle(page: Page) {
   await page.evaluate(() => document.fonts.ready);
   const html = page.locator('html');
@@ -190,16 +196,12 @@ test('papercraft: folded, unfolding, unfolded, keyboard and focus', async ({ pag
   }
 
   // Esc folds it back and focus returns to the box.
-  await page.keyboard.press('Escape');
-  await expect(dialog).toBeHidden();
-  await expect(box).toBeFocused();
+  await foldBack(page, dialog, box);
 
   // Enter and Space open it from the keyboard.
   await page.keyboard.press('Enter');
   await expect(dialog).toHaveAttribute('data-phase', 'open');
-  await page.keyboard.press('Escape');
-  await expect(dialog).toBeHidden();
-  await expect(box).toBeFocused();
+  await foldBack(page, dialog, box);
   await page.keyboard.press(' ');
   await expect(dialog).toHaveAttribute('data-phase', 'open');
   await page.getByRole('button', { name: 'Close' }).click();
@@ -246,9 +248,7 @@ test('minimal style', async ({ page }) => {
   await settle(page);
   await page.screenshot({ path: join(SHOTS, 'minimal-unfolded.png') });
   await contrast(page, 'dialog');
-  await page.keyboard.press('Escape');
-  await expect(dialog).toBeHidden();
-  await expect(box).toBeFocused();
+  await foldBack(page, dialog, box);
   await setStyle(page, 'papercraft');
 });
 
@@ -378,7 +378,5 @@ test('sheet: close during unfold, live lines, load older, skipped lines', async 
   expect(await count()).toBeGreaterThan(n2);
   await noDuplicates();
 
-  await page.keyboard.press('Escape');
-  await expect(dialog).toBeHidden();
-  await expect(box).toBeFocused();
+  await foldBack(page, dialog, box);
 });

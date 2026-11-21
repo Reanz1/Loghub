@@ -1,7 +1,6 @@
 <script lang="ts">
   import Wordmark from '../components/Wordmark.svelte';
-  import { ApiError } from '../lib/api';
-  import { errorText } from '../lib/format';
+  import { authErrorText } from '../lib/format';
   import { session } from '../lib/stores/session.svelte';
 
   let username = $state('');
@@ -16,12 +15,7 @@
     try {
       await session.login(username.trim(), password);
     } catch (err) {
-      if (err instanceof ApiError) {
-        error =
-          err.code === 'rate_limited' && err.retryAfter
-            ? `${errorText(err.code)} Try again in ${err.retryAfter} seconds.`
-            : errorText(err.code);
-      } else error = 'Could not reach the hub.';
+      error = authErrorText(err);
     } finally {
       busy = false;
     }

@@ -86,11 +86,10 @@ export class Dashboard {
       this.error = e instanceof ApiError ? errorText(e.code) : 'Cannot reach the hub.';
       return;
     }
-    const ids = this.hosts.flatMap((h) => h.sources.map((s) => s.id));
-    this.live?.subscribe(ids);
+    const sources = this.hosts.flatMap((h) => h.sources);
+    this.live?.subscribe(sources.map((s) => s.id));
     await Promise.all(
-      this.hosts
-        .flatMap((h) => h.sources)
+      sources
         .filter((s) => s.logs_available && !this.historyLoaded.has(s.id))
         .map(async (s) => {
           try {

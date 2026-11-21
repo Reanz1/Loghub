@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, postJson } from '../lib/api';
-  import { errorText } from '../lib/format';
+  import { postJson } from '../lib/api';
+  import { apiErrorText } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { EnrolResponse } from '../lib/types';
 
@@ -31,7 +31,7 @@
       const body = hostId ? { host_id: hostId } : { new_host_name: newName.trim() };
       result = await postJson<EnrolResponse>('/api/v1/collectors', body);
     } catch (err) {
-      error = err instanceof ApiError ? errorText(err.code) : 'Could not reach the hub.';
+      error = apiErrorText(err);
     } finally {
       busy = false;
     }
@@ -86,12 +86,14 @@
     </form>
   {:else}
     <p><strong>This token is shown once.</strong> Run one of these on the host.</p>
-    <h3>systemd</h3>
-    <pre id="cmd-systemd">{result.commands.systemd}</pre>
-    <button type="button" class="btn" onclick={() => copy('cmd-systemd', result!.commands.systemd)}>Copy</button>
-    <h3>Docker Compose</h3>
-    <pre id="cmd-compose">{result.commands.docker_compose}</pre>
-    <button type="button" class="btn" onclick={() => copy('cmd-compose', result!.commands.docker_compose)}>Copy</button>
+    {#each [
+      { id: 'cmd-systemd', title: 'systemd', text: result.commands.systemd },
+      { id: 'cmd-compose', title: 'Docker Compose', text: result.commands.docker_compose },
+    ] as c (c.id)}
+      <h3>{c.title}</h3>
+      <pre id={c.id}>{c.text}</pre>
+      <button type="button" class="btn" onclick={() => copy(c.id, c.text)}>Copy</button>
+    {/each}
     <p role="status">{copied ? 'Copied.' : ''}</p>
     {#if error}<p role="alert" class="error">{error}</p>{/if}
     <p><button type="button" class="btn btn-primary" onclick={close}>Done</button></p>

@@ -1,3 +1,5 @@
+import { ApiError } from './api';
+
 export function pct(v: number | null | undefined): string {
   return v == null || !Number.isFinite(v) ? '–' : `${v.toFixed(0)}%`;
 }
@@ -34,4 +36,17 @@ export function errorText(code: string): string {
     csrf: 'Request rejected. Reload the page.',
   };
   return map[code] ?? `Request failed (${code}).`;
+}
+
+/** Text for any failure of an API call: the code's text, or a network fallback. */
+export function apiErrorText(err: unknown): string {
+  return err instanceof ApiError ? errorText(err.code) : 'Could not reach the hub.';
+}
+
+/** Like `apiErrorText`, plus the retry delay of a rate-limited sign-in. */
+export function authErrorText(err: unknown): string {
+  if (err instanceof ApiError && err.code === 'rate_limited' && err.retryAfter) {
+    return `${errorText(err.code)} Try again in ${err.retryAfter} seconds.`;
+  }
+  return apiErrorText(err);
 }

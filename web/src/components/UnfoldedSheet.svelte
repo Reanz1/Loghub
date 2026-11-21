@@ -68,13 +68,17 @@
     }
   }
 
+  function restoreBox() {
+    release(running);
+    delete box.dataset.out;
+    document.documentElement.classList.remove('sheet-open');
+  }
+
   function finish() {
     if (phase === 'closed') return;
     phase = 'closed';
-    release(running);
+    restoreBox();
     running = [];
-    delete box.dataset.out;
-    document.documentElement.classList.remove('sheet-open');
     onclosed();
   }
 
@@ -108,11 +112,7 @@
       const wasOpen = phase !== 'closed';
       phase = 'closed';
       if (dlg.open) dlg.close();
-      if (wasOpen) {
-        release(running);
-        delete box.dataset.out;
-        document.documentElement.classList.remove('sheet-open');
-      }
+      if (wasOpen) restoreBox();
     };
   });
 

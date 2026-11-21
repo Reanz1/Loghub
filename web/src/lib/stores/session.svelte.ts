@@ -20,7 +20,7 @@ export class Session {
     });
   }
 
-  /** Reads /auth/state. Returns false if the hub could not be reached. */
+  /** Reads /auth/state. */
   async load(): Promise<void> {
     if (this.retry) clearTimeout(this.retry);
     this.retry = null;
@@ -49,18 +49,19 @@ export class Session {
     }
   }
 
-  async login(username: string, password: string): Promise<void> {
-    const r = await postJson<{ csrf: string }>('/api/v1/auth/login', { username, password });
+  private async enter(path: string, body: object): Promise<void> {
+    const r = await postJson<{ csrf: string }>(path, body);
     setCsrf(r.csrf);
     this.status = 'authed';
     navigate('/');
   }
 
-  async setup(code: string, username: string, password: string): Promise<void> {
-    const r = await postJson<{ csrf: string }>('/api/v1/setup', { code, username, password });
-    setCsrf(r.csrf);
-    this.status = 'authed';
-    navigate('/');
+  login(username: string, password: string): Promise<void> {
+    return this.enter('/api/v1/auth/login', { username, password });
+  }
+
+  setup(code: string, username: string, password: string): Promise<void> {
+    return this.enter('/api/v1/setup', { code, username, password });
   }
 
   async logout(): Promise<void> {

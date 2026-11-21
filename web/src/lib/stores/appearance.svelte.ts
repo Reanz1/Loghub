@@ -22,9 +22,15 @@ function stored(): Partial<AppearanceDto> {
 }
 
 export class Appearance {
-  style = $state<Style>(stored().style ?? 'papercraft');
-  reduceMotion = $state(stored().reduce_motion ?? false);
+  style = $state<Style>('papercraft');
+  reduceMotion = $state(false);
   private mq: MediaQueryList | null = null;
+
+  constructor() {
+    const s = stored();
+    this.style = s.style ?? 'papercraft';
+    this.reduceMotion = s.reduce_motion ?? false;
+  }
 
   /** True when motion is off: the setting or the OS preference. */
   get motionReduced(): boolean {
