@@ -29,23 +29,34 @@ fn builtin_rules() -> Vec<(String, String)> {
     // A key is an optional identifier prefix, the keyword, then a separator,
     // so `accessToken=x` and `DB_PASSWORD=x` match but `tokens=5` does not.
     // Values: closed quotes (plain or JSON-escaped `\"`), then an unclosed
-    // quote masked to end of line, then a bare run up to whitespace or `&`.
-    const VALUE: &str = concat!(
-        r#"(?:\\"(?P<secret_edq>(?:[^"\\]|\\[^"])*)\\""#,
-        r#"|"(?P<secret_dq>(?:[^"\\]|\\.)*)""#,
-        r#"|'(?P<secret_sq>(?:[^'\\]|\\.)*)'"#,
-        r#"|\\"(?P<secret_uedq>.*)"#,
-        r#"|"(?P<secret_udq>.*)"#,
-        r#"|'(?P<secret_usq>.*)"#,
-        r#"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>[^\s&]+))"#,
-    );
-    let kv = format!(r#"(?i)(?:{KEYS})(?:\\?["'])?\s*[:=]\s*{VALUE}"#);
+    // quote masked to end of line, then a bare token. The escaped-quote body
+    // knows both encoding levels: `\\\"` and `\\\\` are middle-level escapes.
+    fn value(bare: &str) -> String {
+        [
+            r#"(?:\\"(?P<secret_edq>(?:\\\\\\"|\\\\\\\\|\\\\[^\\"]|\\[^"\\]|[^"\\])*)\\""#,
+            r#"|"(?P<secret_dq>(?:[^"\\]|\\.)*)""#,
+            r#"|'(?P<secret_sq>(?:[^'\\]|\\.)*)'"#,
+            r#"|\\"(?P<secret_uedq>.*)"#,
+            r#"|"(?P<secret_udq>.*)"#,
+            r#"|'(?P<secret_usq>.*)"#,
+        ]
+        .concat()
+            + &format!(r"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>{bare}+))")
+    }
+    // Unquoted key: bare value runs to whitespace or `&`. Quoted key (JSON):
+    // bare tokens such as numbers or null stop at whitespace, `,` or `}`.
+    let (loose, json) = (value(r"[^\s&]"), value(r"[^\s,}]"));
+    let kv = format!(r#"(?i)(?:{KEYS})\s*[:=]\s*{loose}"#);
+    let kv_q = format!(r#"(?i)(?:{KEYS})\\?["']\s*[:=]\s*{json}"#);
     // `pass` is common in prose: only `pass=x` and `"pass":"x"`, and only at
     // identifier start or after a separator (`db_pass`, `db.pass`), not `bypass`.
-    let pass = format!(r#"(?i)(?:^|[^A-Za-z0-9])(?:pass\s*=|pass\\?["']\s*[:=])\s*{VALUE}"#);
+    let pass = format!(r#"(?i)(?:^|[^A-Za-z0-9])pass\s*=\s*{loose}"#);
+    let pass_q = format!(r#"(?i)(?:^|[^A-Za-z0-9])pass\\?["']\s*[:=]\s*{json}"#);
     [
         ("builtin:key-value", kv.as_str()),
+        ("builtin:key-value-quoted", kv_q.as_str()),
         ("builtin:pass", pass.as_str()),
+        ("builtin:pass-quoted", pass_q.as_str()),
         (
             "builtin:authorization",
             r#"(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+(?P<secret>[^\s"',;]+)"#,

@@ -78,6 +78,19 @@ const CASES: &[(&str, &str)] = &[
     (r#"{"db_pass":"x"}"#, r#"{"db_pass":"••••••"}"#),
     ("db.pass=x", "db.pass=••••••"),
     ("bypass=1 compass=north", "bypass=1 compass=north"),
+    (
+        r#"{"msg":"{\"password\":\"hun\\\"ter2\"}"}"#,
+        r#"{"msg":"{\"password\":\"••••••\"}"}"#,
+    ),
+    (
+        r#"{"msg":"{\"password\":\"a\\\\\",\"user\":\"bob\"}"}"#,
+        r#"{"msg":"{\"password\":\"••••••\",\"user\":\"bob\"}"}"#,
+    ),
+    (
+        r#"{"pwd":12345,"user":"bob"}"#,
+        r#"{"pwd":••••••,"user":"bob"}"#,
+    ),
+    (r#"{"token":null}"#, r#"{"token":••••••}"#),
     ("", ""),
     ("héllo wörld ✓", "héllo wörld ✓"),
 ];
