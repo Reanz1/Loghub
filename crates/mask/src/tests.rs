@@ -203,6 +203,17 @@ fn clamp_len_cuts_on_char_boundary() {
 }
 
 #[test]
+fn clamp_len_keeps_a_line_cut_upstream() {
+    // A short body that already carries the suffix (cut by the collector).
+    let cut = format!("{}{TRUNCATED_SUFFIX}", "a".repeat(MAX_LINE_BYTES - 3));
+    assert!(matches!(clamp_len(&cut), Cow::Borrowed(_)));
+    let long = "b".repeat(MAX_LINE_BYTES * 2);
+    let once = clamp_len(&long).into_owned();
+    assert_eq!(clamp_len(&once), once);
+    assert_eq!(once.matches(TRUNCATED_SUFFIX).count(), 1);
+}
+
+#[test]
 fn never_panics_on_long_input() {
     let m = Masker::builtin();
     let mut s = BlockState::default();

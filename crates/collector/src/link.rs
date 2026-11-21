@@ -1,8 +1,9 @@
 //! Collector -> hub WebSocket link: one connection lifetime per [`run`] call.
 //!
 //! The outbox is a `std::sync::Mutex`; it is never held across an `.await`.
-//! Batches taken from the outbox are removed; if sending fails the batch is
-//! lost (accepted for phase 1; there is no ack protocol).
+//! Batches taken from the outbox are removed; if sending fails, the lines of
+//! that batch are counted as dropped and reported to the hub after the next
+//! connect (phase 1 has no ack protocol).
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const BATCH_LINES: usize = 500;
+/// The hub pings every 30 s; silence this long means the link is dead.
+pub const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Clone)]
 pub struct LinkConfig {
@@ -181,13 +184,57 @@ pub async fn probe(cfg: &LinkConfig) -> Result<String, LinkError> {
 /// accepted; anything else is `Rejected` before any connection is made.
 ///
 /// Returns `Ok(())` only when the hub closes the socket cleanly after
-/// `Welcome`; a close before `Welcome` is `Err(Transport)`. Callers should
-/// reset their backoff only for connections that stayed up for a while.
+/// `Welcome`; a close before `Welcome` is `Err(Transport)`, and so is a hub
+/// that sends nothing for [`READ_IDLE_TIMEOUT`]. Callers should reset their
+/// backoff only for connections that stayed up for a while.
 pub async fn run(
     cfg: &LinkConfig,
     outbox: Arc<Mutex<Outbox>>,
     notify: Arc<Notify>,
     config_tx: watch::Sender<CollectorConfig>,
+) -> Result<(), LinkError> {
+    run_inner(cfg, outbox, notify, config_tx, None, READ_IDLE_TIMEOUT).await
+}
+
+/// Like [`run`], but when `stop` turns `true` the outbox is flushed until it
+/// is empty, the socket is closed and `Ok(())` is returned. The caller bounds
+/// how long that final flush may take.
+pub async fn run_until_stopped(
+    cfg: &LinkConfig,
+    outbox: Arc<Mutex<Outbox>>,
+    notify: Arc<Notify>,
+    config_tx: watch::Sender<CollectorConfig>,
+    stop: watch::Receiver<bool>,
+) -> Result<(), LinkError> {
+    run_inner(
+        cfg,
+        outbox,
+        notify,
+        config_tx,
+        Some(stop),
+        READ_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// Resolves once `stop` holds `true`; never when there is no stop channel
+/// or its sender is gone.
+async fn stop_requested(stop: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = stop
+        && rx.wait_for(|v| *v).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn run_inner(
+    cfg: &LinkConfig,
+    outbox: Arc<Mutex<Outbox>>,
+    notify: Arc<Notify>,
+    config_tx: watch::Sender<CollectorConfig>,
+    mut stop: Option<watch::Receiver<bool>>,
+    idle: Duration,
 ) -> Result<(), LinkError> {
     let mut ws = open(cfg).await?;
 
@@ -199,23 +246,40 @@ pub async fn run(
 
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_rx = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            incoming = ws.next() => match incoming {
-                Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
-                    Ok(HubMsg::Config { config }) => {
-                        let _ = config_tx.send(config);
-                    }
-                    Ok(HubMsg::Error { code, message }) => {
-                        return Err(hub_error(code, message));
-                    }
-                    Ok(HubMsg::Welcome { .. }) => {}
-                    Err(e) => tracing::warn!("ignoring bad hub message: {e}"),
-                },
-                Some(Ok(Message::Close(_))) | None => return Ok(()),
-                Some(Ok(_)) => {} // ping/pong handled by tungstenite
-                Some(Err(e)) => return Err(transport(e)),
-            },
+            incoming = ws.next() => {
+                last_rx = tokio::time::Instant::now();
+                match incoming {
+                    Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
+                        Ok(HubMsg::Config { config }) => {
+                            let _ = config_tx.send(config);
+                        }
+                        Ok(HubMsg::Error { code, message }) => {
+                            return Err(hub_error(code, message));
+                        }
+                        Ok(HubMsg::Welcome { .. }) => {}
+                        Err(e) => tracing::warn!("ignoring bad hub message: {e}"),
+                    },
+                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(_)) => {} // ping/pong handled by tungstenite
+                    Some(Err(e)) => return Err(transport(e)),
+                }
+            }
+            _ = tokio::time::sleep_until(last_rx + idle) => {
+                return Err(LinkError::Transport(format!(
+                    "no data from hub for {} s",
+                    idle.as_secs_f32()
+                )));
+            }
+            _ = stop_requested(&mut stop) => {
+                while !lock(&outbox).is_empty() {
+                    flush(&mut ws, &outbox, &notify).await?;
+                }
+                let _ = ws.close(None).await;
+                return Ok(());
+            }
             _ = tick.tick() => flush(&mut ws, &outbox, &notify).await?,
             _ = notify.notified() => flush(&mut ws, &outbox, &notify).await?,
         }
@@ -241,17 +305,19 @@ where
             Err(_) => Err(LinkError::Transport("send timeout".into())),
         };
         if let Err(e) = sent {
-            // The batch is lost, but re-report any drop count it carried (and
-            // any not yet attempted) so the hub still learns about it.
-            let lost: u64 = msgs[i..]
-                .iter()
-                .map(|m| match m {
-                    CollectorMsg::Dropped { count } => *count,
-                    _ => 0,
-                })
-                .sum();
-            if lost > 0 {
-                lock(outbox).restore_dropped(lost);
+            // The batch is gone from the outbox. Its lines (and any drop
+            // count it carried) are reported as dropped after the reconnect,
+            // so the hub learns about the gap instead of losing it silently.
+            let (counts, lines) = msgs[i..].iter().fold((0u64, 0u64), |(c, l), m| match m {
+                CollectorMsg::Dropped { count } => (c + count, l),
+                CollectorMsg::Logs { lines } => (c, l + lines.len() as u64),
+                _ => (c, l),
+            });
+            let mut o = lock(outbox);
+            o.restore_dropped(counts);
+            o.lost_in_flight(lines);
+            if lines > 0 {
+                tracing::warn!(lines, "send failed; batch counted as dropped");
             }
             return Err(e);
         }
@@ -490,5 +556,130 @@ mod tests {
             run_once(&lcfg).await,
             Err(LinkError::Transport(_))
         ));
+    }
+
+    /// Accepts one collector, says Welcome, then runs `after` on the socket.
+    fn serve_one<F, Fut>(srv: TestServer, after: F) -> tokio::task::JoinHandle<()>
+    where
+        F: FnOnce(WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        tokio::spawn(async move {
+            let (tcp, _) = srv.listener.accept().await.unwrap();
+            let tls = srv.acceptor.accept(tcp).await.unwrap();
+            let mut ws = accept_hdr_async(tls, |_: &Request, r: Response| Ok(r))
+                .await
+                .unwrap();
+            let _hello = ws.next().await;
+            ws.send(text(&HubMsg::Welcome {
+                host_id: "h1".into(),
+            }))
+            .await
+            .unwrap();
+            after(ws).await;
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_batch_lines_count_as_dropped() {
+        // A socket whose peer is gone: every send fails.
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let mut ws = WebSocketStream::from_raw_socket(
+            a,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let outbox = Mutex::new(Outbox::new(1 << 20));
+        for t in ["a", "b", "c"] {
+            outbox.lock().unwrap().push_line(line(t));
+        }
+        outbox.lock().unwrap().restore_dropped(2);
+        assert!(flush(&mut ws, &outbox, &Notify::new()).await.is_err());
+        let mut o = outbox.lock().unwrap();
+        assert_eq!(o.dropped(), 3);
+        // The earlier count and the three lost lines, reported together.
+        assert_eq!(o.drain(100), vec![CollectorMsg::Dropped { count: 5 }]);
+    }
+
+    #[tokio::test]
+    async fn silent_hub_is_a_transport_error_after_read_idle() {
+        let srv = test_server().await;
+        let lcfg = cfg(&srv.url, srv.pin);
+        let server = serve_one(srv, |ws| async move {
+            // Say nothing more, but keep the socket open.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(ws);
+        });
+        let outbox = Arc::new(Mutex::new(Outbox::new(1024)));
+        let (config_tx, _rx) = watch::channel(CollectorConfig::default());
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_inner(
+                &lcfg,
+                outbox,
+                Arc::new(Notify::new()),
+                config_tx,
+                None,
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("idle timeout fired");
+        match r {
+            Err(LinkError::Transport(m)) => assert!(m.contains("no data from hub"), "{m}"),
+            r => panic!("expected Transport, got {r:?}"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_flushes_the_outbox_then_closes() {
+        let srv = test_server().await;
+        let lcfg = cfg(&srv.url, srv.pin);
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let _server = serve_one(srv, |mut ws| async move {
+            let mut texts = Vec::new();
+            while let Some(Ok(m)) = ws.next().await {
+                match m {
+                    Message::Text(t) => {
+                        if let Ok(CollectorMsg::Logs { lines }) = serde_json::from_str(&t) {
+                            texts.extend(lines.into_iter().map(|l| l.text));
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            let _ = got_tx.send(texts);
+        });
+        let outbox = Arc::new(Mutex::new(Outbox::new(1 << 30)));
+        let (config_tx, _rx) = watch::channel(CollectorConfig::default());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let client = tokio::spawn({
+            let o = outbox.clone();
+            async move { run_until_stopped(&lcfg, o, Arc::new(Notify::new()), config_tx, stop_rx).await }
+        });
+        // More than one batch, queued without a notify, then stop at once.
+        for i in 0..1200 {
+            outbox.lock().unwrap().push_line(line(&format!("l{i}")));
+        }
+        stop_tx.send_replace(true);
+        let r = tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("stopped in time")
+            .unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        let texts = tokio::time::timeout(Duration::from_secs(3), got_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(texts.len(), 1200);
+        assert!(outbox.lock().unwrap().is_empty());
     }
 }

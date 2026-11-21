@@ -32,11 +32,21 @@ fn json_len(line: &LogLine) -> usize {
     }
 }
 
-/// Buffers log lines (bounded by total `text` bytes, oldest dropped first) plus
-/// one latest-wins metrics slot and one latest-wins sources slot.
+/// Memory charged for one buffered line: text, source key, and a fixed
+/// allowance for the struct and queue slot, so even empty lines are bounded.
+pub(crate) fn line_cost(line: &LogLine) -> usize {
+    line.text.len() + line.source.len() + LINE_OVERHEAD_BYTES
+}
+
+/// Fixed per-line allowance in [`line_cost`].
+const LINE_OVERHEAD_BYTES: usize = 64;
+
+/// Buffers log lines (bounded by [`line_cost`] per line, oldest dropped first)
+/// plus one latest-wins metrics slot and one latest-wins sources slot.
 ///
 /// Anything handed out by [`Outbox::drain`] is removed. If the connection fails
-/// while sending that batch, it is lost (accepted for phase 1; no ack protocol).
+/// while sending that batch, the link counts its lines as dropped through
+/// [`Outbox::restore_dropped`] (no ack protocol in phase 1).
 pub struct Outbox {
     max_bytes: usize,
     bytes: usize,
@@ -62,13 +72,13 @@ impl Outbox {
     }
 
     pub fn push_line(&mut self, line: LogLine) {
-        self.bytes += line.text.len();
+        self.bytes += line_cost(&line);
         self.lines.push_back(line);
         while self.bytes > self.max_bytes {
             let Some(old) = self.lines.pop_front() else {
                 break;
             };
-            self.bytes -= old.text.len();
+            self.bytes -= line_cost(&old);
             self.dropped += 1;
             self.unreported += 1;
         }
@@ -113,7 +123,7 @@ impl Outbox {
         }
         if n > 0 {
             let lines: Vec<LogLine> = self.lines.drain(..n).collect();
-            self.bytes -= lines.iter().map(|l| l.text.len()).sum::<usize>();
+            self.bytes -= lines.iter().map(line_cost).sum::<usize>();
             out.push(CollectorMsg::Logs { lines });
         }
         if let Some((host, containers)) = self.metrics.take() {
@@ -125,6 +135,12 @@ impl Outbox {
     /// Re-queue a `Dropped` count whose batch failed to send.
     pub fn restore_dropped(&mut self, count: u64) {
         self.unreported += count;
+    }
+
+    /// Count `lines` drained in a batch that failed to send as dropped.
+    pub fn lost_in_flight(&mut self, lines: u64) {
+        self.dropped += lines;
+        self.unreported += lines;
     }
 
     /// True when `drain` would return something.
@@ -163,7 +179,8 @@ mod tests {
 
     #[test]
     fn outbox_drops_oldest_and_counts() {
-        let mut o = Outbox::new(10);
+        // Room for two of these lines, not three.
+        let mut o = Outbox::new(2 * line_cost(&line("aaaaa")));
         o.push_line(line("aaaaa"));
         o.push_line(line("bbbbb"));
         o.push_line(line("ccccc"));
@@ -185,6 +202,25 @@ mod tests {
     }
 
     #[test]
+    fn outbox_bound_counts_per_line_overhead() {
+        // Empty lines still cost memory: the cap must bound them too.
+        let mut o = Outbox::new(10 * 1024);
+        for _ in 0..100_000 {
+            o.push_line(line(""));
+        }
+        let kept = 10 * 1024 / line_cost(&line(""));
+        assert_eq!(o.dropped(), 100_000 - kept as u64);
+        let msgs = o.drain(usize::MAX);
+        assert_eq!(
+            msgs[0],
+            CollectorMsg::Dropped {
+                count: 100_000 - kept as u64
+            }
+        );
+        assert!(matches!(&msgs[1], CollectorMsg::Logs { lines } if lines.len() == kept));
+    }
+
+    #[test]
     fn outbox_metrics_latest_wins() {
         let mut o = Outbox::new(100);
         o.set_metrics(host(1), vec![]);
@@ -203,7 +239,7 @@ mod tests {
 
     #[test]
     fn outbox_restore_dropped_is_re_reported() {
-        let mut o = Outbox::new(5);
+        let mut o = Outbox::new(line_cost(&line("aaaaa")));
         o.push_line(line("aaaaa"));
         o.push_line(line("bbbbb"));
         assert_eq!(o.drain(100)[0], CollectorMsg::Dropped { count: 1 });
@@ -269,7 +305,7 @@ mod tests {
 
     #[test]
     fn outbox_drain_respects_max_lines() {
-        let mut o = Outbox::new(100);
+        let mut o = Outbox::new(1000);
         for _ in 0..5 {
             o.push_line(line("a"));
         }

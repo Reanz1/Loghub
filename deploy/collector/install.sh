@@ -7,8 +7,8 @@
 #   sudo ./install.sh --uninstall [--purge]
 #
 # Copy the `loghub-collector` binary next to this script (or pass --binary).
-# Exit codes: 0 ok, 1 runtime failure, 2 usage error, 3 hub rejected the token
-# (from `loghub-collector check`).
+# Exit codes: 0 ok, 1 runtime failure or a failed `loghub-collector check`
+# (including a rejected token or fingerprint), 2 usage error.
 set -euo pipefail
 
 readonly SVC_USER="loghub-collector"

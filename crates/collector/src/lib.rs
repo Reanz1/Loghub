@@ -9,6 +9,7 @@ pub mod host;
 pub mod level;
 pub mod line;
 pub mod link;
+pub mod logging;
 pub mod outbox;
 pub mod positions;
 pub mod run;

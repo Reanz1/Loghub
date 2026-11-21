@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use loghub_collector::cli::{Cli, Cmd};
 use loghub_collector::config::{Config, DEFAULT_CONFIG_PATH};
+use loghub_collector::logging::log_filter;
 use loghub_collector::{check, run};
-use tracing_subscriber::EnvFilter;
 
 fn load_config(path: Option<PathBuf>) -> Result<Config, ExitCode> {
     let explicit = path.is_some();
@@ -23,9 +23,7 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
         .init();
     match cli.cmd {
         Cmd::Run { config } => match load_config(config) {

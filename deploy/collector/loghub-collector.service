@@ -40,6 +40,8 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
 UMask=0077
+# Hard ceiling: the offline buffer is 50 MiB; this caps everything else too.
+MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target

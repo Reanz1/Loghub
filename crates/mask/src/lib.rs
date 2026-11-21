@@ -15,7 +15,8 @@ use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 pub const MARKER: &str = "••••••";
 /// Maximum length of a stored log line in bytes (before the truncation suffix).
 pub const MAX_LINE_BYTES: usize = 16384;
-const TRUNCATED_SUFFIX: &str = " …[truncated]";
+/// Appended to a line that was cut.
+pub const TRUNCATED_SUFFIX: &str = " …[truncated]";
 /// An unterminated private-key block closes itself after this many body lines.
 const MAX_KEY_BODY_LINES: usize = 100;
 const SIZE_LIMIT: usize = 1 << 20;
@@ -240,8 +241,12 @@ fn pem_ranges(state: &mut BlockState, line: &str, ranges: &mut Vec<(usize, usize
 }
 
 /// Cut `s` to `MAX_LINE_BYTES` on a char boundary and append a truncation suffix.
+/// A line already cut upstream (short enough body plus the suffix) is kept,
+/// so clamping twice never doubles the suffix.
 pub fn clamp_len(s: &str) -> Cow<'_, str> {
-    if s.len() <= MAX_LINE_BYTES {
+    if s.len() <= MAX_LINE_BYTES
+        || (s.len() <= MAX_LINE_BYTES + TRUNCATED_SUFFIX.len() && s.ends_with(TRUNCATED_SUFFIX))
+    {
         return Cow::Borrowed(s);
     }
     let cut = s.floor_char_boundary(MAX_LINE_BYTES);

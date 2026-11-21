@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use loghub_mask::{BlockState, Masker};
+use loghub_mask::{BlockState, Masker, clamp_len};
 use loghub_proto::{CollectorConfig, ContainerMetrics, LogLine, MaskRuleSpec};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::MissedTickBehavior;
@@ -18,9 +18,11 @@ use crate::lock;
 use crate::outbox::Outbox;
 use crate::positions::Positions;
 
-/// Offline buffer: 50 MiB of log text.
+/// Offline buffer: 50 MiB, charged per line by `outbox::line_cost`.
 pub const OUTBOX_BYTES: usize = 52_428_800;
 const POSITIONS_SAVE_EVERY: Duration = Duration::from_secs(5);
+/// On SIGTERM, how long the final outbox flush may take before exit.
+const STOP_FLUSH_CAP: Duration = Duration::from_secs(3);
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 
 pub const EXIT_OK: u8 = 0;
@@ -28,8 +30,9 @@ pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_CONFIG: u8 = 2;
 pub const EXIT_REJECTED: u8 = 3;
 
-/// Masks `line.text` (state per source key), then buffers it. Nothing reaches
-/// the outbox unmasked.
+/// Masks `line.text` (state per source key), clamps it to `MAX_LINE_BYTES`,
+/// then buffers it. Nothing reaches the outbox unmasked, and the clamp comes
+/// after masking so a cut cannot hide a secret from its rule.
 pub fn ingest_line(
     masker: &Masker,
     states: &mut HashMap<String, BlockState>,
@@ -37,8 +40,8 @@ pub fn ingest_line(
     mut line: LogLine,
 ) {
     let state = states.entry(line.source.clone()).or_default();
-    let masked = masker.mask(state, &line.text).into_owned();
-    line.text = masked;
+    let masked = masker.mask(state, &line.text);
+    line.text = clamp_len(&masked).into_owned();
     lock(outbox).push_line(line);
 }
 
@@ -66,25 +69,41 @@ pub fn update_masker(
     }
 }
 
-/// Link loop with backoff. Returns the reason when the hub rejects us.
+/// Link loop with backoff. Returns the reason when the hub rejects us, or
+/// `None` once `stop` is set (after a final flush if a link was up).
 async fn link_loop(
     cfg: LinkConfig,
     outbox: Arc<Mutex<Outbox>>,
     notify: Arc<Notify>,
     config_tx: watch::Sender<CollectorConfig>,
-) -> String {
+    mut stop: watch::Receiver<bool>,
+) -> Option<String> {
     let mut backoff = Backoff::new();
     loop {
         let started = Instant::now();
-        match link::run(&cfg, outbox.clone(), notify.clone(), config_tx.clone()).await {
+        let res = link::run_until_stopped(
+            &cfg,
+            outbox.clone(),
+            notify.clone(),
+            config_tx.clone(),
+            stop.clone(),
+        )
+        .await;
+        if *stop.borrow() {
+            return None;
+        }
+        match res {
             Ok(()) => tracing::info!("hub closed the connection"),
-            Err(LinkError::Rejected(m)) => return m,
+            Err(LinkError::Rejected(m)) => return Some(m),
             Err(LinkError::Transport(m)) => tracing::warn!(error = %m, "hub link failed"),
         }
         if started.elapsed() >= STABLE_AFTER {
             backoff.reset();
         }
-        tokio::time::sleep(backoff.next_delay()).await;
+        tokio::select! {
+            _ = tokio::time::sleep(backoff.next_delay()) => {}
+            _ = stop.wait_for(|v| *v) => return None,
+        }
     }
 }
 
@@ -132,11 +151,13 @@ pub async fn run(cfg: Config) -> u8 {
 
     let docker_task = tokio::spawn(source.run(ev_tx, interval_rx, positions.clone()));
     let link_cfg = cfg.link_config();
+    let (stop_tx, stop_rx) = watch::channel(false);
     let mut link_task = tokio::spawn(link_loop(
         link_cfg,
         outbox.clone(),
         notify.clone(),
         config_tx,
+        stop_rx,
     ));
 
     let mut masker = Masker::builtin();
@@ -160,7 +181,10 @@ pub async fn run(cfg: Config) -> u8 {
             }
             res = &mut link_task => {
                 match res {
-                    Ok(reason) => tracing::error!(reason = %reason, "hub rejected this collector"),
+                    Ok(reason) => tracing::error!(
+                        reason = %reason.unwrap_or_default(),
+                        "hub rejected this collector"
+                    ),
                     Err(e) => {
                         tracing::error!(error = %e, "link task failed");
                         break EXIT_FAILURE;
@@ -206,6 +230,23 @@ pub async fn run(cfg: Config) -> u8 {
     };
 
     docker_task.abort();
+    if code == EXIT_OK {
+        // Lines already read (and marked sent in positions) must not be
+        // left in the channel: buffer them, then give the link one bounded
+        // chance to deliver the outbox.
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let SourceEvent::Line(line) = ev {
+                ingest_line(&masker, &mut states, &outbox, line);
+            }
+        }
+        stop_tx.send_replace(true);
+        if tokio::time::timeout(STOP_FLUSH_CAP, &mut link_task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("final flush to the hub did not finish within 3 s");
+        }
+    }
     link_task.abort();
     save_positions(&positions, &positions_path);
     code
@@ -254,6 +295,78 @@ mod tests {
             line("docker:a", "password=hunter2"),
         );
         assert_eq!(drained_texts(&outbox), vec!["password=••••••"]);
+    }
+
+    /// Raw stream bytes -> LineBuf -> sanitize -> ingest_line -> outbox texts.
+    fn pipeline(raw: &[u8]) -> Vec<String> {
+        let outbox = Mutex::new(Outbox::new(1 << 30));
+        let mut states = HashMap::new();
+        let mut buf = crate::line::LineBuf::default();
+        let mut rows = Vec::new();
+        for chunk in raw.chunks(4096) {
+            rows.extend(buf.push(chunk));
+        }
+        rows.extend(buf.flush());
+        for r in rows {
+            let l = line("docker:a", &crate::line::sanitize(&r));
+            ingest_line(&Masker::builtin(), &mut states, &outbox, l);
+        }
+        let mut out = Vec::new();
+        while !lock(&outbox).is_empty() {
+            out.extend(drained_texts(&outbox));
+        }
+        out
+    }
+
+    fn assert_no_part_of(secret: &str, rows: &[String]) {
+        for w in 4..=secret.len() {
+            for part in secret.as_bytes().windows(w) {
+                let part = std::str::from_utf8(part).unwrap();
+                for r in rows {
+                    assert!(
+                        !r.contains(part),
+                        "row leaks {part:?}: ...{}",
+                        &r[r.len().saturating_sub(80)..]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secret_straddling_the_64k_cut_does_not_leak() {
+        let secret = "hunter2-very-secret-tail";
+        // Chunks are 4 KiB: the old cut fell on the first chunk end past 64 KiB.
+        let at = crate::line::MAX_PENDING + 4096 - 20;
+        let mut raw = vec![b'x'; at];
+        raw.extend_from_slice(format!("password={secret} rest of line\nafter\n").as_bytes());
+        let rows = pipeline(&raw);
+        assert_eq!(rows.len(), 2, "one cut row plus `after`");
+        assert!(rows[0].ends_with(" …[truncated]"));
+        assert_eq!(rows[1], "after");
+        assert_no_part_of(secret, &rows);
+    }
+
+    #[test]
+    fn secret_straddling_the_16k_clamp_is_masked_before_the_cut() {
+        // URL credentials need the `@`; a clamp before masking would cut it off.
+        let secret = "hunter2verysecrettail";
+        let mut raw = vec![b'x'; loghub_mask::MAX_LINE_BYTES - 30];
+        raw.extend_from_slice(format!(" https://admin:{secret}@db.example.com/x\n").as_bytes());
+        let rows = pipeline(&raw);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ends_with(" …[truncated]"));
+        assert_no_part_of(secret, &rows);
+    }
+
+    #[test]
+    fn one_megabyte_line_is_exactly_one_truncated_row() {
+        let mut raw = vec![b'{'; 1 << 20];
+        raw.push(b'\n');
+        let rows = pipeline(&raw);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ends_with(" …[truncated]"));
+        assert!(rows[0].len() <= loghub_mask::MAX_LINE_BYTES + " …[truncated]".len());
     }
 
     #[test]
