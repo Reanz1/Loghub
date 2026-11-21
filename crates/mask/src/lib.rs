@@ -16,32 +16,35 @@ pub const MARKER: &str = "••••••";
 /// Maximum length of a stored log line in bytes (before the truncation suffix).
 pub const MAX_LINE_BYTES: usize = 16384;
 const TRUNCATED_SUFFIX: &str = " …[truncated]";
+/// An unterminated private-key block closes itself after this many body lines.
+const MAX_KEY_BODY_LINES: usize = 100;
 const SIZE_LIMIT: usize = 1 << 20;
 
-const KEYS: &str =
-    "password|passwd|pwd|pass|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret";
+const KEYS: &str = "password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret";
 
 /// Built-in rules as `(id, pattern)`. A group whose name starts with
 /// `secret` marks the text to replace; without one, the whole match goes.
 fn builtin_rules() -> Vec<(String, String)> {
-    let kv = format!(
-        concat!(
-            r#"(?i)(?:^|[^A-Za-z0-9])(?:{keys})["']?\s*[:=]\s*"#,
-            r#"(?:"(?P<secret_dq>(?:[^"\\]|\\.)*)""#,
-            r#"|'(?P<secret_sq>(?:[^'\\]|\\.)*)'"#,
-            r#"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>[^\s&,;"']+))"#,
-        ),
-        keys = KEYS
+    // A key is an optional identifier prefix, the keyword, then a separator,
+    // so `accessToken=x` and `DB_PASSWORD=x` match but `tokens=5` does not.
+    const VALUE: &str = concat!(
+        r#"(?:"(?P<secret_dq>(?:[^"\\]|\\.)*)""#,
+        r#"|'(?P<secret_sq>(?:[^'\\]|\\.)*)'"#,
+        r#"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>[^\s&,;"']+))"#,
     );
+    let kv = format!(r#"(?i)(?:{KEYS})["']?\s*[:=]\s*{VALUE}"#);
+    // `pass` is common in prose, so only `pass=x` and `"pass":"x"` count.
+    let pass = format!(r#"(?i)(?:pass\s*=|["']pass["']\s*[:=])\s*{VALUE}"#);
     [
         ("builtin:key-value", kv.as_str()),
+        ("builtin:pass", pass.as_str()),
         (
             "builtin:authorization",
             r#"(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+(?P<secret>[^\s"',;]+)"#,
         ),
         (
             "builtin:url-userinfo",
-            r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:(?P<secret>[^\s/@]+)@",
+            r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:(?P<secret>[^\s/]+)@",
         ),
         (
             "builtin:jwt",
@@ -81,6 +84,7 @@ impl std::error::Error for MaskError {}
 #[derive(Debug, Default)]
 pub struct BlockState {
     in_key: bool,
+    body_lines: usize,
 }
 
 struct Rule {
@@ -189,7 +193,12 @@ fn pem_ranges(state: &mut BlockState, line: &str, ranges: &mut Vec<(usize, usize
     let mut pos = 0;
     if state.in_key {
         match PEM_END.find(line) {
-            None => return true,
+            None if state.body_lines < MAX_KEY_BODY_LINES => {
+                state.body_lines += 1;
+                return true;
+            }
+            // Fail-safe bound: give up on a block that never ends.
+            None => state.in_key = false,
             Some(e) => {
                 ranges.push((0, e.start()));
                 state.in_key = false;
@@ -209,6 +218,7 @@ fn pem_ranges(state: &mut BlockState, line: &str, ranges: &mut Vec<(usize, usize
             None => {
                 ranges.push((b.end(), line.len()));
                 state.in_key = true;
+                state.body_lines = 0;
                 break;
             }
         }

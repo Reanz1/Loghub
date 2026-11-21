@@ -43,6 +43,20 @@ const CASES: &[(&str, &str)] = &[
         "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
         "token=••••••",
     ),
+    ("accessToken=x", "accessToken=••••••"),
+    ("apiKey: x", "apiKey: ••••••"),
+    ("clientSecret=x", "clientSecret=••••••"),
+    ("authToken=x", "authToken=••••••"),
+    ("db.password=x", "db.password=••••••"),
+    ("x-api-key: x", "x-api-key: ••••••"),
+    (r#"{"refreshToken":"x"}"#, r#"{"refreshToken":"••••••"}"#),
+    ("pass=x ok", "pass=•••••• ok"),
+    (r#"{"pass":"x"}"#, r#"{"pass":"••••••"}"#),
+    ("pass: the build", "pass: the build"),
+    (
+        "https://bob:p@ss@example.com/x",
+        "https://bob:••••••@example.com/x",
+    ),
     ("", ""),
     ("héllo wörld ✓", "héllo wörld ✓"),
 ];
@@ -155,4 +169,19 @@ fn never_panics_on_long_input() {
     let line = "password=".repeat(5000);
     let _ = m.mask(&mut s, &line);
     let _ = m.mask(&mut s, &"é".repeat(50_000));
+}
+
+#[test]
+fn unterminated_private_key_closes_after_100_lines() {
+    let m = Masker::builtin();
+    let mut s = BlockState::default();
+    m.mask(&mut s, "-----BEGIN PRIVATE KEY-----");
+    for i in 1..=150 {
+        let out = m.mask(&mut s, "body");
+        if i <= 100 {
+            assert_eq!(out, MARKER, "line {i}");
+        } else {
+            assert_eq!(out, "body", "line {i}");
+        }
+    }
 }
