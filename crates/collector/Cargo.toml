@@ -1,0 +1,31 @@
+[package]
+name = "loghub-collector"
+description = "Loghub collector: reads container logs and stats and sends them to the hub"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "loghub_collector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loghub-collector"
+path = "src/main.rs"
+
+[dependencies]
+loghub-mask = { path = "../mask" }
+loghub-proto = { path = "../proto" }
+# bollard's default features are `http` + `pipe` (plain HTTP and unix socket);
+# no `ssl`, so neither ring nor aws-lc-rs nor OpenSSL is pulled in.
+bollard.workspace = true
+futures-util.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["parsing"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
