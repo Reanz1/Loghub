@@ -26,8 +26,9 @@ use loghub_proto::{
     PROTOCOL_VERSION, SourceInfo,
 };
 
-use crate::auth::session::now_ms;
+use crate::auth::error;
 use crate::crypto::tokens;
+use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{
     self, CollectorId, CollectorRow, HostId, Origin, SourceId, Store, StoreError, StoredLine,
@@ -104,10 +105,6 @@ fn masker_for(rules: &[MaskRuleSpec]) -> Masker {
     })
 }
 
-fn json_error(status: StatusCode, code: &'static str) -> Response {
-    (status, axum::Json(serde_json::json!({ "error": code }))).into_response()
-}
-
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = v.split_once(' ')?;
@@ -122,15 +119,15 @@ async fn ingest(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Some(token) = bearer(&headers) else {
-        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
     let hash = tokens::hash(token);
     let row = match store::blocking(st.store.clone(), move |s| s.collector_by_token(&hash)).await {
         Ok(Some(row)) => row,
-        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, "unauthorized"),
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
         Err(e) => {
             tracing::error!(error = %e, "ingest: token lookup failed");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         }
     };
     let ws = match ws {
@@ -168,6 +165,15 @@ fn fail(code: &'static str, message: impl Into<String>) -> End {
         code,
         message: message.into(),
         close: close_code::POLICY,
+    }
+}
+
+/// A store failure ends the connection: a deleted collector was revoked,
+/// anything else is an internal error.
+fn store_end(e: StoreError) -> End {
+    match e {
+        StoreError::NotFound => End::Close("collector revoked"),
+        e => internal(e),
     }
 }
 
@@ -324,18 +330,14 @@ impl Connection {
 
     /// Touch, Welcome, Config, initial source map.
     async fn start(&mut self, ws: &mut WebSocket) -> Result<(), End> {
-        let (id, host) = (self.collector.id.clone(), self.collector.host_id.clone());
-        let (version, cipher) = (self.hello.version.clone(), self.hello.cipher.clone());
-        let now = now_ms();
+        let host = self.collector.host_id.clone();
+        let (id, version, cipher, now) = self.touch_args();
         let (cfg, sources) = store::blocking(self.st.store.clone(), move |s| {
             s.touch_collector(&id, &version, &cipher, now)?;
             Ok::<_, StoreError>((current_config(s)?, s.list_sources(&host)?))
         })
         .await
-        .map_err(|e| match e {
-            StoreError::NotFound => End::Close("collector revoked"),
-            e => internal(e),
-        })?;
+        .map_err(store_end)?;
         self.sources = sources.into_iter().map(|r| (r.info.key, r.id)).collect();
         self.masker = masker_for(&cfg.custom_mask_rules);
         tracing::info!(
@@ -425,22 +427,27 @@ impl Connection {
         self.st.registry.promote(&self.collector.id, self.conn_id);
     }
 
+    /// What `touch_collector` needs: `(id, version, cipher, now)`.
+    fn touch_args(&self) -> (CollectorId, String, String, i64) {
+        (
+            self.collector.id.clone(),
+            self.hello.version.clone(),
+            self.hello.cipher.clone(),
+            now_ms(),
+        )
+    }
+
     async fn maybe_touch(&mut self) -> Result<(), End> {
         if self.last_touch.elapsed() < TOUCH_EVERY {
             return Ok(());
         }
         self.last_touch = Instant::now();
-        let id = self.collector.id.clone();
-        let (version, cipher) = (self.hello.version.clone(), self.hello.cipher.clone());
-        let now = now_ms();
+        let (id, version, cipher, now) = self.touch_args();
         store::blocking(self.st.store.clone(), move |s| {
             s.touch_collector(&id, &version, &cipher, now)
         })
         .await
-        .map_err(|e| match e {
-            StoreError::NotFound => End::Close("collector revoked"),
-            e => internal(e),
-        })
+        .map_err(store_end)
     }
 
     async fn handle_text(&mut self, text: &str) -> Result<(), End> {

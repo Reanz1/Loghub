@@ -92,12 +92,12 @@ pub(crate) async fn setup(
         Ok(()) => {}
         Err(StoreError::AlreadyExists) => {
             // Setup is over either way; the code must not stay usable.
-            *st.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            st.clear_setup_code();
             return Err(error(StatusCode::CONFLICT, "already_set_up"));
         }
         Err(e) => return Err(internal(e)),
     }
-    *st.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    st.clear_setup_code();
     tracing::info!("admin account created");
 
     let (cookie, csrf) = session::start(&st).await?;

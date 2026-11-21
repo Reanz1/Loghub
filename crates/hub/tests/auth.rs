@@ -1,13 +1,10 @@
 //! Integration tests for hub login, setup code and sessions.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use axum::middleware;
 use axum::routing::get;
 use loghub_hub::auth::{self, Session};
@@ -16,6 +13,10 @@ use loghub_hub::state::AppState;
 use loghub_hub::store::{SessionRow, SqliteStore};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+mod common;
+
+use common::{Req, Resp, now_ms};
 
 const PASSWORD: &str = "correct horse battery";
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -57,17 +58,8 @@ fn code(state: &AppState) -> String {
         .expect("setup code")
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
-struct Resp {
-    status: StatusCode,
-    headers: HeaderMap,
-    json: Value,
+fn call(method: Method, uri: &str) -> Req {
+    Req::new(method, uri).ip([10, 0, 0, 1])
 }
 
 impl Resp {
@@ -88,86 +80,6 @@ impl Resp {
 
     fn csrf(&self) -> String {
         self.json["csrf"].as_str().expect("csrf").to_string()
-    }
-}
-
-struct Call {
-    method: Method,
-    uri: String,
-    ip: Option<[u8; 4]>,
-    cookie: Option<String>,
-    csrf: Option<String>,
-    body: Option<Value>,
-}
-
-fn call(method: Method, uri: &str) -> Call {
-    Call {
-        method,
-        uri: uri.to_string(),
-        ip: Some([10, 0, 0, 1]),
-        cookie: None,
-        csrf: None,
-        body: None,
-    }
-}
-
-impl Call {
-    fn ip(mut self, ip: [u8; 4]) -> Self {
-        self.ip = Some(ip);
-        self
-    }
-    fn no_ip(mut self) -> Self {
-        self.ip = None;
-        self
-    }
-    fn cookie(mut self, c: &str) -> Self {
-        self.cookie = Some(c.to_string());
-        self
-    }
-    fn csrf(mut self, c: &str) -> Self {
-        self.csrf = Some(c.to_string());
-        self
-    }
-    fn json(mut self, v: Value) -> Self {
-        self.body = Some(v);
-        self
-    }
-
-    async fn send(self, app: &Router) -> Resp {
-        let mut b = Request::builder().method(self.method).uri(self.uri);
-        if let Some(c) = &self.cookie {
-            b = b.header(header::COOKIE, c);
-        }
-        if let Some(c) = &self.csrf {
-            b = b.header("x-csrf-token", c);
-        }
-        let mut req = match self.body {
-            Some(v) => b
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => b.body(Body::empty()).unwrap(),
-        };
-        if let Some(ip) = self.ip {
-            req.extensions_mut()
-                .insert(ConnectInfo(SocketAddr::from((ip, 40000))));
-        }
-        let res = app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let headers = res.headers().clone();
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let json = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-        };
-        Resp {
-            status,
-            headers,
-            json,
-        }
     }
 }
 

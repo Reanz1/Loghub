@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::json;
 use url::{Host, Url};
 
-use crate::auth::{JsonBody, error};
+use super::dashboard::version_cipher;
+use crate::auth::{JsonBody, error, internal_in};
 use crate::crypto::tokens;
 use crate::state::AppState;
 use crate::store::{self, CollectorId, HostId, StoreError};
@@ -36,8 +37,7 @@ pub fn router() -> Router<AppState> {
 }
 
 fn internal(e: impl Display) -> Response {
-    tracing::error!(error = %e, "collectors api: internal error");
-    error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+    internal_in("collectors api", e)
 }
 
 #[derive(Deserialize)]
@@ -208,10 +208,7 @@ async fn list(State(st): State<AppState>) -> Result<Response, Response> {
         .into_iter()
         .map(|r| {
             let live = st.registry.info(&r.id);
-            let (version, cipher) = match &live {
-                Some(i) => (Some(i.version.clone()), Some(i.cipher.clone())),
-                None => (r.version.clone(), r.cipher.clone()),
-            };
+            let (version, cipher) = version_cipher(live.as_ref(), &r);
             json!({
                 "id": r.id.0,
                 "host_id": r.host_id.0,

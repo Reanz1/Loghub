@@ -3,8 +3,8 @@
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::now_ms;
 use loghub_proto::{
     ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
 };
@@ -72,12 +72,6 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn to_i64(v: u64) -> i64 {

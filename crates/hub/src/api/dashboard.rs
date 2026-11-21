@@ -8,18 +8,17 @@ use std::collections::HashMap;
 use std::fmt::Display;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router, middleware};
 use serde_json::{Value, json};
 
-use crate::auth::error;
-use crate::auth::session::now_ms;
+use crate::auth::internal_in;
+use crate::ingest::registry::ConnInfo;
+use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{
-    self, CollectorRow, HostId, HostSample, LatestMetrics, Origin, PerOrigin, SourceRow,
-    SourceSample, StoreError,
+    self, CollectorRow, HostId, HostSample, LatestMetrics, Origin, PerOrigin, SourceRow, StoreError,
 };
 
 /// A collector sample younger than this wins over a Proxmox one.
@@ -32,8 +31,7 @@ pub fn router() -> Router<AppState> {
 }
 
 fn internal(e: impl Display) -> Response {
-    tracing::error!(error = %e, "dashboard api: internal error");
-    error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+    internal_in("dashboard api", e)
 }
 
 /// The host sample to show: a fresh collector sample, else the Proxmox one,
@@ -54,13 +52,40 @@ pub(crate) fn origin_str(o: Origin) -> &'static str {
     }
 }
 
-fn source_metrics(s: &SourceSample) -> Value {
+/// Host CPU/RAM figures as shown in the dashboard and live socket.
+pub(crate) fn host_metrics_json(cpu_pct: f32, mem_pct: f32, origin: Origin, ts_ms: i64) -> Value {
     json!({
-        "cpu_pct": s.cpu_pct,
-        "cpu_docker_pct": s.cpu_docker_pct,
-        "mem_pct": s.mem_pct,
-        "ts_ms": s.ts_ms,
+        "cpu_pct": cpu_pct,
+        "mem_pct": mem_pct,
+        "origin": origin_str(origin),
+        "ts_ms": ts_ms,
     })
+}
+
+/// Container CPU/RAM figures as shown in the dashboard and live socket.
+pub(crate) fn source_metrics_json(
+    cpu_pct: f32,
+    cpu_docker_pct: f32,
+    mem_pct: f32,
+    ts_ms: i64,
+) -> Value {
+    json!({
+        "cpu_pct": cpu_pct,
+        "cpu_docker_pct": cpu_docker_pct,
+        "mem_pct": mem_pct,
+        "ts_ms": ts_ms,
+    })
+}
+
+/// `(version, cipher)`: the live connection's, else the last stored ones.
+pub(crate) fn version_cipher(
+    live: Option<&ConnInfo>,
+    row: &CollectorRow,
+) -> (Option<String>, Option<String>) {
+    match live {
+        Some(i) => (Some(i.version.clone()), Some(i.cipher.clone())),
+        None => (row.version.clone(), row.cipher.clone()),
+    }
 }
 
 /// The collector shown for a host: an online one, else the newest.
@@ -73,10 +98,7 @@ fn pick_collector<'a>(st: &AppState, list: &[&'a CollectorRow]) -> Option<&'a Co
 
 fn collector_json(st: &AppState, c: &CollectorRow) -> Value {
     let live = st.registry.info(&c.id);
-    let (version, cipher) = match &live {
-        Some(i) => (Some(i.version.clone()), Some(i.cipher.clone())),
-        None => (c.version.clone(), c.cipher.clone()),
-    };
+    let (version, cipher) = version_cipher(live.as_ref(), c);
     json!({
         "id": c.id.0,
         "online": live.is_some(),
@@ -91,7 +113,7 @@ fn source_json(r: &SourceRow, metrics: &LatestMetrics) -> Value {
         .sources
         .get(&r.id)
         .and_then(|m| m.collector.as_ref())
-        .map(source_metrics);
+        .map(|s| source_metrics_json(s.cpu_pct, s.cpu_docker_pct, s.mem_pct, s.ts_ms));
     json!({
         "id": r.id.0,
         "key": i.key,
@@ -130,14 +152,7 @@ async fn dashboard(State(st): State<AppState>) -> Result<Response, Response> {
                 .hosts
                 .get(&h.id)
                 .and_then(|m| pick_host_sample(m, now))
-                .map(|(s, o)| {
-                    json!({
-                        "cpu_pct": s.cpu_pct,
-                        "mem_pct": s.mem_pct,
-                        "origin": origin_str(o),
-                        "ts_ms": s.ts_ms,
-                    })
-                });
+                .map(|(s, o)| host_metrics_json(s.cpu_pct, s.mem_pct, o, s.ts_ms));
             let collector = by_host
                 .get(&h.id)
                 .and_then(|l| pick_collector(&st, l))

@@ -70,6 +70,11 @@ impl AppState {
             .clone()
     }
 
+    /// Forgets the setup code: setup is over, so it must not stay usable.
+    pub(crate) fn clear_setup_code(&self) {
+        *self.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Test helper: random in-memory secret key and a dummy TLS fingerprint.
     pub fn for_tests(store: Arc<dyn Store>) -> AppState {
         use base64::Engine;

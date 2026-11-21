@@ -1,8 +1,6 @@
 //! Browser sessions: `lh_session` cookie, SHA-256 storage, sliding expiry and
 //! CSRF checks.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -11,6 +9,7 @@ use axum::response::Response;
 
 use super::{ct_eq, error, internal, unauthorized};
 use crate::crypto::tokens;
+use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{self, SessionRow};
 
@@ -55,13 +54,6 @@ impl<S: Send + Sync> FromRequestParts<S> for Session {
 pub(crate) struct Found {
     pub session: Session,
     pub refresh_cookie: Option<HeaderValue>,
-}
-
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 fn cookie_value(id: &str) -> HeaderValue {

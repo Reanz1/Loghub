@@ -8,8 +8,9 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use super::client::{GuestInfo, ProxmoxError};
-use super::{CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING, now_ms};
+use super::{CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING};
 use crate::ingest::LiveEvent;
+use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{self, HostId, Origin, StoreError};
 

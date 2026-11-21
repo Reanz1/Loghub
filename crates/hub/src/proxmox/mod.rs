@@ -3,8 +3,6 @@
 //! The API token secret is stored sealed (see [`crate::crypto::secretbox`])
 //! and never logged or returned by the API.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use loghub_tls::Fingerprint;
@@ -93,11 +91,4 @@ impl ProxmoxConfig {
             self.fingerprint,
         ))
     }
-}
-
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

@@ -15,7 +15,7 @@ use loghub_proto::{Level, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::auth::error;
+use crate::auth::{error, internal_in};
 use crate::state::AppState;
 use crate::store::{self, SourceId, StoredLine};
 
@@ -78,10 +78,7 @@ async fn logs(
         s.logs_before(sid, q.before, limit).map(Some)
     })
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "logs api: internal error");
-        error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
-    })?
+    .map_err(|e| internal_in("logs api", e))?
     .ok_or_else(|| error(StatusCode::NOT_FOUND, "not_found"))?;
     let view: Vec<LineView<'_>> = lines.iter().map(LineView::from).collect();
     Ok(Json(json!({ "lines": view })).into_response())

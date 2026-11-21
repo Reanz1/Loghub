@@ -44,11 +44,12 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use url::Url;
 
-use crate::api::dashboard::{COLLECTOR_FRESH_MS, origin_str};
+use crate::api::dashboard::{COLLECTOR_FRESH_MS, host_metrics_json, source_metrics_json};
 use crate::api::logs::LineView;
 use crate::auth::error;
-use crate::auth::session::{self, now_ms};
+use crate::auth::session;
 use crate::ingest::LiveEvent;
+use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{self, HostId, Origin, SourceId, StoredLine};
 
@@ -251,24 +252,14 @@ impl Subscriber {
         if show_host {
             self.hosts.insert(
                 host.0.clone(),
-                json!({
-                    "cpu_pct": m.cpu_pct,
-                    "mem_pct": m.mem_pct,
-                    "origin": origin_str(origin),
-                    "ts_ms": m.ts_ms,
-                }),
+                host_metrics_json(m.cpu_pct, m.mem_pct, origin, m.ts_ms),
             );
         }
         for (sid, c) in sources {
             if self.subs.contains_key(sid) {
                 self.sources.insert(
                     sid.0.to_string(),
-                    json!({
-                        "cpu_pct": c.cpu_pct,
-                        "cpu_docker_pct": c.cpu_docker_pct,
-                        "mem_pct": c.mem_pct,
-                        "ts_ms": c.ts_ms,
-                    }),
+                    source_metrics_json(c.cpu_pct, c.cpu_docker_pct, c.mem_pct, c.ts_ms),
                 );
             }
         }
@@ -374,19 +365,14 @@ impl Conn {
     /// it and owes a resync, which goes out first as soon as there is room.
     fn push(&mut self, msg: Message) {
         if self.resync_owed {
-            if !self.try_send(Message::text(RESYNC)) {
+            self.push_resync_only();
+            if self.resync_owed {
                 return;
             }
-            self.resync_owed = false;
-            self.sub.reset_owed();
         }
-        if !self.try_send(msg) {
+        if !self.queue.try_push(msg) {
             self.resync_owed = true;
         }
-    }
-
-    fn try_send(&self, msg: Message) -> bool {
-        self.queue.try_push(msg)
     }
 
     fn on_event(&mut self, ev: LiveEvent) {
@@ -419,7 +405,7 @@ impl Conn {
     }
 
     fn push_resync_only(&mut self) {
-        if self.try_send(Message::text(RESYNC)) {
+        if self.queue.try_push(Message::text(RESYNC)) {
             self.resync_owed = false;
             self.sub.reset_owed();
         }

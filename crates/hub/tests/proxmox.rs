@@ -1,53 +1,41 @@
 //! Proxmox client, poller and settings API. A TLS stand-in plays the Proxmox
 //! API; the hub router is driven in-process with an admin session.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use loghub_hub::crypto::{tls, tokens};
+use loghub_hub::crypto::tls;
 use loghub_hub::ingest::LiveEvent;
 use loghub_hub::proxmox::client::{ProxmoxClient, ProxmoxError, parse_resources};
 use loghub_hub::proxmox::poller;
 use loghub_hub::state::AppState;
-use loghub_hub::store::{GuestKind, Origin, SessionRow, SqliteStore};
-use loghub_tls::{Fingerprint, Strength};
+use loghub_hub::store::{GuestKind, Origin, SqliteStore};
+use loghub_tls::Fingerprint;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use url::Url;
 
+mod common;
+
+use common::{Req, Resp, seed_session, serve_tls};
+
 const FIXTURE: &str = include_str!("fixtures/proxmox/cluster_resources.json");
 const TOKEN_ID: &str = "loghub@pve!hub";
 const SECRET: &str = "00000000-0000-0000-0000-000000000000";
 const AUTH: &str = "PVEAPIToken=loghub@pve!hub=00000000-0000-0000-0000-000000000000";
-const WAIT: Duration = Duration::from_secs(10);
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
+const WAIT: Duration = common::WAIT;
 
 fn temp_dir() -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "loghub-proxmox-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    common::temp_dir("proxmox")
 }
 
 // ---------------------------------------------------------------------------
@@ -112,17 +100,7 @@ async fn start_pve() -> Pve {
     let app = Router::new()
         .route("/api2/json/cluster/resources", get(resources))
         .with_state(st.clone());
-    let rustls = loghub_tls::server_config(cert.cert_der, cert.key_der, Strength::Auto).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = axum_server::from_tcp_rustls(
-        listener,
-        axum_server::tls_rustls::RustlsConfig::from_config(rustls),
-    )
-    .unwrap();
-    let task = tokio::spawn(async move {
-        server.serve(app.into_make_service()).await.unwrap();
-    });
+    let (addr, task) = serve_tls(app, &cert);
     Pve {
         url: Url::parse(&format!("https://{addr}/")).unwrap(),
         pin: cert.fingerprint,
@@ -158,33 +136,15 @@ impl Drop for Hub {
     }
 }
 
-struct Resp {
-    status: StatusCode,
-    json: Value,
-    text: String,
-}
-
 fn start_hub() -> Hub {
     let dir = temp_dir();
     let store = Arc::new(SqliteStore::open(dir.join("loghub.db")).unwrap());
     let state = AppState::for_tests(store);
-    let (sid, id_hash) = tokens::new_session_id();
-    let csrf = tokens::new_session_id().0;
-    let now = now_ms();
-    state
-        .store
-        .create_session(&SessionRow {
-            id_hash,
-            csrf: csrf.clone(),
-            created_ms: now,
-            expires_ms: now + 3_600_000,
-            last_seen_ms: now,
-        })
-        .unwrap();
+    let (cookie, csrf) = seed_session(&state);
     Hub {
         app: loghub_hub::api::router(state.clone()),
         state,
-        cookie: format!("lh_session={sid}"),
+        cookie,
         csrf,
         dir,
     }
@@ -192,32 +152,11 @@ fn start_hub() -> Hub {
 
 impl Hub {
     async fn call(&self, method: Method, uri: &str, body: Option<Value>, csrf: bool) -> Resp {
-        let mut b = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::COOKIE, &self.cookie);
+        let mut req = Req::new(method, uri).body(body).cookie(&self.cookie);
         if csrf {
-            b = b.header("x-csrf-token", &self.csrf);
+            req = req.csrf(&self.csrf);
         }
-        let mut req = match body {
-            Some(v) => b
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => b.body(Body::empty()).unwrap(),
-        };
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        Resp {
-            status,
-            json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-            text: String::from_utf8_lossy(&bytes).into_owned(),
-        }
+        req.send(&self.app).await
     }
 
     async fn api(&self, method: Method, uri: &str, body: Option<Value>) -> Resp {

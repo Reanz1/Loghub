@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
-use crate::auth::{JsonBody, error};
+use crate::auth::{JsonBody, error, internal_in};
 use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, client::ProxmoxClient};
 use crate::state::AppState;
 use crate::store;
@@ -47,8 +47,7 @@ pub fn router() -> Router<AppState> {
 }
 
 fn internal(e: impl Display) -> Response {
-    tracing::error!(error = %e, "settings api: internal error");
-    error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+    internal_in("settings api", e)
 }
 
 fn unprocessable(code: &'static str) -> Response {
@@ -233,11 +232,9 @@ async fn test_proxmox(
         (None, Some(c)) => match c.open_secret(&st.secrets) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(Json(json!({
-                    "ok": false, "fingerprint_seen": null,
-                    "guests_found": null, "error": e.to_string(),
-                }))
-                .into_response());
+                return Ok(
+                    Json(test_result(false, None, None, Some(e.to_string()))).into_response()
+                );
             }
         },
         (None, None) => return Err(unprocessable("token_secret_required")),
@@ -246,16 +243,23 @@ async fn test_proxmox(
     let result = client.list_resources().await;
     let seen = client.seen_fingerprint().map(|f| f.to_string());
     let out = match result {
-        Ok(guests) => json!({
-            "ok": true, "fingerprint_seen": seen,
-            "guests_found": guests.len(), "error": null,
-        }),
-        Err(e) => json!({
-            "ok": false, "fingerprint_seen": seen,
-            "guests_found": null, "error": e.to_string(),
-        }),
+        Ok(guests) => test_result(true, seen, Some(guests.len()), None),
+        Err(e) => test_result(false, seen, None, Some(e.to_string())),
     };
     Ok(Json(out).into_response())
+}
+
+/// The body of a Proxmox connection test.
+fn test_result(
+    ok: bool,
+    seen: Option<String>,
+    guests: Option<usize>,
+    error: Option<String>,
+) -> serde_json::Value {
+    json!({
+        "ok": ok, "fingerprint_seen": seen,
+        "guests_found": guests, "error": error,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -53,11 +53,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/setup", post(setup::setup))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
-        .layer(middleware::map_response(|mut res: Response| async move {
-            res.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            res
-        }))
+        .layer(middleware::map_response(crate::api::no_store))
 }
 
 /// `{"error": code}` with `status`.
@@ -70,9 +66,13 @@ pub(crate) fn unauthorized() -> Response {
 }
 
 /// 500 for an unexpected failure. `e` must not contain secrets.
-pub(crate) fn internal(e: impl Display) -> Response {
-    tracing::error!(error = %e, "auth: internal error");
+pub(crate) fn internal_in(area: &'static str, e: impl Display) -> Response {
+    tracing::error!(error = %e, "{area}: internal error");
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+}
+
+fn internal(e: impl Display) -> Response {
+    internal_in("auth", e)
 }
 
 pub(crate) fn rate_limited(wait: Duration) -> Response {

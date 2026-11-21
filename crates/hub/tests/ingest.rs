@@ -4,9 +4,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -15,29 +14,28 @@ use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use loghub_collector::link::{self, LinkConfig, LinkError};
 use loghub_collector::outbox::Outbox;
-use loghub_hub::crypto::{tls, tokens};
+use loghub_hub::crypto::tls;
 use loghub_hub::ingest::LiveEvent;
 use loghub_hub::state::AppState;
-use loghub_hub::store::{
-    self, CollectorId, HostId, SessionRow, SourceId, SqliteStore, Store, StoredLine,
-};
+use loghub_hub::store::{self, CollectorId, HostId, SourceId, SqliteStore, Store, StoredLine};
 use loghub_proto::{
     CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, Level, LogLine,
-    PROTOCOL_VERSION, SourceInfo, SourceKind, SourceState, Stream,
+    PROTOCOL_VERSION, SourceInfo, SourceState,
 };
-use loghub_tls::{Fingerprint, Strength, pinned_client_config};
+use loghub_tls::Fingerprint;
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use tower::ServiceExt;
 use url::Url;
 
-const WAIT: Duration = Duration::from_secs(10);
+mod common;
+
+use common::{
+    Req, Resp, WAIT, Ws, next_text, now_ms, seed_session, send_json, serve_tls, wait_until,
+    ws_connect_pinned,
+};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -60,23 +58,8 @@ impl Drop for Hub {
     }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
 fn temp_dir() -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "loghub-ingest-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    common::temp_dir("ingest")
 }
 
 async fn start_hub() -> Hub {
@@ -87,52 +70,20 @@ async fn start_hub() -> Hub {
     state.tls_fingerprint = cert.fingerprint;
 
     // A logged-in admin session for the API calls.
-    let (sid, id_hash) = tokens::new_session_id();
-    let csrf = tokens::new_session_id().0;
-    let now = now_ms();
-    state
-        .store
-        .create_session(&SessionRow {
-            id_hash,
-            csrf: csrf.clone(),
-            created_ms: now,
-            expires_ms: now + 3_600_000,
-            last_seen_ms: now,
-        })
-        .unwrap();
+    let (cookie, csrf) = seed_session(&state);
 
     let app = loghub_hub::api::router(state.clone());
-    let rustls = loghub_tls::server_config(cert.cert_der, cert.key_der, Strength::Auto).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = axum_server::from_tcp_rustls(
-        listener,
-        axum_server::tls_rustls::RustlsConfig::from_config(rustls),
-    )
-    .unwrap();
-    let svc = app
-        .clone()
-        .into_make_service_with_connect_info::<SocketAddr>();
-    let task = tokio::spawn(async move {
-        server.serve(svc).await.unwrap();
-    });
+    let (addr, task) = serve_tls(app.clone(), &cert);
     Hub {
         state,
         app,
         url: Url::parse(&format!("wss://{addr}")).unwrap(),
         pin: cert.fingerprint,
         dir,
-        cookie: format!("lh_session={sid}"),
+        cookie,
         csrf,
         _server: task,
     }
-}
-
-struct Resp {
-    status: StatusCode,
-    json: Value,
-    text: String,
-    no_store: bool,
 }
 
 impl Hub {
@@ -150,41 +101,14 @@ impl Hub {
         authed: bool,
         host: Option<&str>,
     ) -> Resp {
-        let mut b = Request::builder().method(method).uri(uri);
+        let mut req = Req::new(method, uri).body(body);
         if authed {
-            b = b
-                .header(header::COOKIE, &self.cookie)
-                .header("x-csrf-token", &self.csrf);
+            req = req.cookie(&self.cookie).csrf(&self.csrf);
         }
         if let Some(h) = host {
-            b = b.header(header::HOST, h);
+            req = req.host(h);
         }
-        let mut req = match body {
-            Some(v) => b
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => b.body(Body::empty()).unwrap(),
-        };
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let no_store = res
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .is_some_and(|v| v == "no-store");
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        Resp {
-            status,
-            json,
-            text,
-            no_store,
-        }
+        req.send(&self.app).await
     }
 
     /// Enrols a collector for a new standalone host `docker-main`.
@@ -276,40 +200,11 @@ async fn run_once(cfg: LinkConfig) -> Result<(), LinkError> {
 }
 
 fn source(key: &str) -> SourceInfo {
-    SourceInfo {
-        key: key.to_string(),
-        name: key.trim_start_matches("docker:").to_string(),
-        kind: SourceKind::Container,
-        stack: None,
-        logs_available: true,
-        unavailable_reason: None,
-        state: SourceState::Running,
-    }
+    common::source(key, None)
 }
 
 fn line(source: &str, text: &str) -> LogLine {
-    LogLine {
-        source: source.to_string(),
-        ts_ms: 1_700_000_000_000,
-        level: Level::Error,
-        stream: Stream::Stdout,
-        text: text.to_string(),
-    }
-}
-
-async fn wait_until<F, Fut>(what: &str, mut f: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let start = Instant::now();
-    while start.elapsed() < WAIT {
-        if f().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for {what}");
+    common::line(source, Level::Error, text)
 }
 
 async fn source_id(st: &Arc<dyn Store>, host: &HostId, key: &str) -> Option<SourceId> {
@@ -351,51 +246,26 @@ async fn wait_online(hub: &Hub, id: &CollectorId, online: bool) {
 
 // Hand-written client ------------------------------------------------------
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 async fn raw_connect(hub: &Hub, token: Option<&str>) -> Result<Ws, WsError> {
-    let mut req = format!("{}/ingest/v1", hub.url.as_str().trim_end_matches('/'))
-        .into_client_request()
-        .unwrap();
-    if let Some(t) = token {
-        req.headers_mut().insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {t}")).unwrap(),
-        );
-    }
-    let connector = Connector::Rustls(pinned_client_config(hub.pin));
-    let (ws, _) =
-        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector)).await?;
-    Ok(ws)
+    let url = format!("{}/ingest/v1", hub.url.as_str().trim_end_matches('/'));
+    let auth = token.map(|t| format!("Bearer {t}"));
+    let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("authorization", a.as_str())).collect();
+    ws_connect_pinned(&url, hub.pin, &headers).await
 }
 
 async fn send(ws: &mut Ws, m: &CollectorMsg) {
-    ws.send(Message::text(serde_json::to_string(m).unwrap()))
-        .await
-        .unwrap();
+    send_json(ws, m).await;
 }
 
 /// Next hub message, or `None` once the socket is closed.
 async fn recv(ws: &mut Ws) -> Option<HubMsg> {
-    loop {
-        match tokio::time::timeout(WAIT, ws.next())
-            .await
-            .expect("hub answered in time")
-        {
-            Some(Ok(Message::Text(t))) => return Some(serde_json::from_str(&t).unwrap()),
-            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return None,
-            Some(Ok(_)) => {}
-        }
-    }
+    next_text(ws)
+        .await
+        .map(|t| serde_json::from_str(&t).unwrap())
 }
 
 fn hello(protocol: u32) -> CollectorMsg {
-    CollectorMsg::Hello {
-        protocol,
-        collector_version: "0.1.0-test".into(),
-        hostname: "docker-main".into(),
-        cipher: "TLS13_AES_256_GCM_SHA384".into(),
-    }
+    common::hello(protocol, "TLS13_AES_256_GCM_SHA384")
 }
 
 /// Connects, says Hello and reads Welcome + Config.
@@ -858,7 +728,7 @@ async fn enrol_returns_token_once() {
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    assert!(r.no_store);
+    assert!(r.no_store());
     let token = r.json["token"].as_str().unwrap().to_string();
     assert!(token.starts_with("lhc_"));
     let fp = hub.pin.to_string();
