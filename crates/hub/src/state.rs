@@ -9,6 +9,7 @@ use url::Url;
 use crate::auth::ratelimit::LoginLimiter;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
+use crate::crypto::tls::ServerTls;
 use crate::ingest::{LiveEvent, Registry};
 use crate::store::{self, Store};
 
@@ -26,6 +27,9 @@ pub struct AppState {
     pub live: broadcast::Sender<LiveEvent>,
     /// Live collector connections.
     pub registry: Arc<Registry>,
+    /// The serving TLS config, reloaded when the strength setting changes.
+    /// `None` when not serving TLS (router-only tests).
+    pub server_tls: Option<Arc<ServerTls>>,
 }
 
 /// Capacity of [`AppState::live`].
@@ -53,6 +57,7 @@ impl AppState {
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,
             registry: Arc::new(Registry::new()),
+            server_tls: None,
         })
     }
 

@@ -3,7 +3,8 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
-use loghub_tls::Fingerprint;
+use axum_server::tls_rustls::RustlsConfig;
+use loghub_tls::{Fingerprint, Strength};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use time::{Duration, OffsetDateTime};
@@ -22,6 +23,47 @@ impl std::fmt::Debug for CertBundle {
         f.debug_struct("CertBundle")
             .field("fingerprint", &self.fingerprint.to_string())
             .finish_non_exhaustive()
+    }
+}
+
+/// The serving TLS config plus what is needed to rebuild it when the owner
+/// changes the collector encryption strength.
+pub struct ServerTls {
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    config: RustlsConfig,
+}
+
+impl std::fmt::Debug for ServerTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServerTls(<redacted>)")
+    }
+}
+
+impl ServerTls {
+    pub fn new(cert: &CertBundle, strength: Strength) -> std::result::Result<Self, rustls::Error> {
+        let config =
+            loghub_tls::server_config(cert.cert_der.clone(), cert.key_der.clone(), strength)?;
+        Ok(ServerTls {
+            cert_der: cert.cert_der.clone(),
+            key_der: cert.key_der.clone(),
+            config: RustlsConfig::from_config(config),
+        })
+    }
+
+    /// The live config handed to the server; [`apply`](Self::apply) swaps
+    /// its contents for new handshakes.
+    pub fn rustls_config(&self) -> RustlsConfig {
+        self.config.clone()
+    }
+
+    /// Rebuilds the config for `strength` and reloads it. Existing
+    /// connections keep their negotiated suite.
+    pub fn apply(&self, strength: Strength) -> std::result::Result<(), rustls::Error> {
+        let config =
+            loghub_tls::server_config(self.cert_der.clone(), self.key_der.clone(), strength)?;
+        self.config.reload_from_config(config);
+        Ok(())
     }
 }
 

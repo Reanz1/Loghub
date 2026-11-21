@@ -1,7 +1,8 @@
-//! Settings API. Proxmox part: connection settings and a connectivity test.
+//! Settings API: Proxmox connection settings and a connectivity test,
+//! appearance, and the collector encryption strength.
 //!
-//! The token secret is write-only: it is sealed before it is stored and no
-//! response ever contains it.
+//! The Proxmox token secret is write-only: it is sealed before it is stored
+//! and no response ever contains it.
 
 // Handlers return `Result<_, Response>` so `?` yields the JSON error body.
 #![allow(clippy::result_large_err)]
@@ -13,8 +14,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use loghub_tls::Fingerprint;
-use serde::Deserialize;
+use loghub_tls::{Fingerprint, Strength};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
@@ -34,6 +35,14 @@ pub fn router() -> Router<AppState> {
             get(get_proxmox).put(put_proxmox),
         )
         .route("/api/v1/settings/proxmox/test", post(test_proxmox))
+        .route(
+            "/api/v1/settings/appearance",
+            get(get_appearance).put(put_appearance),
+        )
+        .route(
+            "/api/v1/settings/security/strength",
+            get(get_strength).put(put_strength),
+        )
         .layer(middleware::map_response(super::no_store))
 }
 
@@ -247,4 +256,104 @@ async fn test_proxmox(
         }),
     };
     Ok(Json(out).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Appearance
+
+/// Setting holding [`Appearance`].
+pub const APPEARANCE_SETTING: &str = "appearance";
+const STYLES: [&str; 2] = ["papercraft", "minimal"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub style: String,
+    pub reduce_motion: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Appearance {
+            style: "papercraft".into(),
+            reduce_motion: false,
+        }
+    }
+}
+
+async fn get_appearance(State(st): State<AppState>) -> Result<Response, Response> {
+    let v = store::blocking(st.store.clone(), |s| s.get_setting(APPEARANCE_SETTING))
+        .await
+        .map_err(internal)?;
+    let a = v
+        .and_then(|v| serde_json::from_value::<Appearance>(v).ok())
+        .filter(|a| STYLES.contains(&a.style.as_str()))
+        .unwrap_or_default();
+    Ok(Json(a).into_response())
+}
+
+async fn put_appearance(
+    State(st): State<AppState>,
+    JsonBody(a): JsonBody<Appearance>,
+) -> Result<Response, Response> {
+    if !STYLES.contains(&a.style.as_str()) {
+        return Err(unprocessable("bad_request"));
+    }
+    let value = serde_json::to_value(&a).map_err(internal)?;
+    store::blocking(st.store.clone(), move |s| {
+        s.set_setting(APPEARANCE_SETTING, &value)
+    })
+    .await
+    .map_err(internal)?;
+    Ok(Json(a).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Collector encryption strength
+
+/// Setting holding the [`Strength`] as a JSON string.
+pub const STRENGTH_SETTING: &str = "tls_strength";
+
+/// The stored strength; `Auto` when unset or unreadable.
+pub fn stored_strength(store: &dyn store::Store) -> store::Result<Strength> {
+    Ok(match store.get_setting(STRENGTH_SETTING)? {
+        None => Strength::Auto,
+        Some(v) => serde_json::from_value(v).unwrap_or_else(|_| {
+            tracing::warn!("stored tls_strength is malformed; using auto");
+            Strength::Auto
+        }),
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+struct StrengthBody {
+    strength: Strength,
+}
+
+async fn get_strength(State(st): State<AppState>) -> Result<Response, Response> {
+    let strength = store::blocking(st.store.clone(), |s| stored_strength(s))
+        .await
+        .map_err(internal)?;
+    Ok(Json(StrengthBody { strength }).into_response())
+}
+
+/// Saves the strength, reloads the server's TLS config for new handshakes and
+/// closes every collector connection so they reconnect with it.
+async fn put_strength(
+    State(st): State<AppState>,
+    JsonBody(raw): JsonBody<serde_json::Value>,
+) -> Result<Response, Response> {
+    let StrengthBody { strength } =
+        serde_json::from_value(raw).map_err(|_| unprocessable("bad_request"))?;
+    let value = serde_json::to_value(strength).map_err(internal)?;
+    store::blocking(st.store.clone(), move |s| {
+        s.set_setting(STRENGTH_SETTING, &value)
+    })
+    .await
+    .map_err(internal)?;
+    if let Some(tls) = &st.server_tls {
+        tls.apply(strength).map_err(internal)?;
+    }
+    st.registry.kick_all();
+    tracing::info!(?strength, "collector encryption strength changed");
+    Ok(Json(StrengthBody { strength }).into_response())
 }
