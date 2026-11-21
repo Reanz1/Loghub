@@ -52,7 +52,8 @@ log() { printf 'dev-stack: %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 
 # The state dir: explicit, else under the per-user runtime dir, else a private
-# mktemp dir whose path is kept in a pointer file. `create` makes it if needed.
+# mktemp dir whose path is kept in a pointer file. Never creates anything; an
+# empty STATE means "fallback mode and nothing is up" (see new_state).
 resolve_state() {
   if [[ -n ${LOGHUB_DEV_STATE:-} ]]; then
     STATE=$LOGHUB_DEV_STATE
@@ -60,15 +61,20 @@ resolve_state() {
     STATE=$XDG_RUNTIME_DIR/loghub-dev-stack
   elif [[ -f $POINTER ]]; then
     STATE=$(<"$POINTER")
-  elif [[ ${1:-} == create ]]; then
-    mkdir -p "$(dirname "$POINTER")"
-    STATE=$(mktemp -d "${TMPDIR:-/tmp}/loghub-dev-stack.XXXXXXXX")
-    : >"$STATE/$MARKER"
-    printf '%s\n' "$STATE" >"$POINTER"
   else
     STATE=''
   fi
   FAILED_LOGS=${STATE:+$STATE.failed-logs}
+}
+
+# Fallback mode only: a fresh private dir, with its marker and the pointer.
+# Called after any stale clean-up, so the new dir is never mistaken for stale.
+new_state() {
+  mkdir -p "$(dirname "$POINTER")"
+  STATE=$(mktemp -d "${TMPDIR:-/tmp}/loghub-dev-stack.XXXXXXXX")
+  : >"$STATE/$MARKER"
+  printf '%s\n' "$STATE" >"$POINTER"
+  FAILED_LOGS=$STATE.failed-logs
 }
 
 # True when $STATE is a dir this script created (it holds the marker).
@@ -207,18 +213,20 @@ cmd_up() {
     shift
   done
   need curl jq openssl python3 podman cargo npm
-  resolve_state create
+  resolve_state
 
-  if [[ -f $STATE/state.json ]] && owned "$(jq -r .hub_pid "$STATE/state.json")" loghub-hub; then
+  if [[ -n $STATE && -f $STATE/state.json ]] && owned "$(jq -r .hub_pid "$STATE/state.json")" loghub-hub; then
     log "already up"
     print_creds
     return 0
   fi
-  if [[ -e $STATE ]]; then
+  if [[ -n $STATE && -e $STATE ]]; then
     ours || die "$STATE exists but was not made by this script; remove it or set LOGHUB_DEV_STATE"
     log "stale state found, cleaning up"
     cmd_down
+    resolve_state # the clean-up removed the dir and, in fallback mode, the pointer
   fi
+  [[ -n $STATE ]] || new_state
 
   if ((build)); then
     log "building web"

@@ -540,6 +540,8 @@ th {
   top: var(--flap-top);
   bottom: var(--flap-bottom);
   pointer-events: none;
+  /* resting offset of the set-down shadow; fold.ts CAST_DOWN must match */
+  transform: translate3d(6px, 10px, 0);
 }
 .fbox-meters {
   display: grid;

@@ -150,7 +150,9 @@ const SHADE: Record<Panel, [number, number, number]> = {
   left: [0.6, 0.34, 0],
 };
 const CAST_LIFTED = 'translate3d(40px,60px,0) scale(1.04)';
-const CAST_DOWN = 'translate3d(6px,10px,0) scale(1)';
+// Same as the resting transform of .sheet-cast in app.css, so handing the
+// element back after the move changes nothing on screen.
+const CAST_DOWN = 'translate3d(6px, 10px, 0)';
 const FLAT = 'rotateX(0deg) rotateY(0deg)';
 const LIFTED = 'translate3d(0,-6px,0) scale(1.025)';
 const REST = 'translate3d(0,0,0) scale(1)';
