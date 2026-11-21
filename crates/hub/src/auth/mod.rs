@@ -1,0 +1,267 @@
+//! Single-admin login, one-time setup code and browser sessions.
+//!
+//! Never log passwords, setup codes, session ids or CSRF tokens here.
+
+// Handlers return `Result<_, Response>` so `?` yields the JSON error body;
+// boxing every error response would only add noise.
+#![allow(clippy::result_large_err)]
+
+use std::convert::Infallible;
+use std::fmt::Display;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use argon2::{Argon2, PasswordHasher, PasswordVerifier};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router, middleware};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+use crate::state::AppState;
+use crate::store;
+
+pub mod ratelimit;
+pub mod session;
+pub mod setup;
+
+pub use session::{Session, require_session};
+
+pub const MIN_PASSWORD_CHARS: usize = 12;
+/// Bounds the Argon2 input.
+pub const MAX_PASSWORD_BYTES: usize = 1024;
+pub const MAX_USERNAME_CHARS: usize = 64;
+
+/// Argon2id (crate defaults) hash of a random password nobody knows. Verified
+/// against when the username is wrong so timing does not reveal it.
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$X4IzwK3qxsbVARS3dEad4A$k+oq5YAXu8+F/7qEi5aMsOwjeqtBzSMhj/ISoX8mv1Q";
+
+/// Concurrent Argon2 jobs (19 MiB each); the rest queue.
+static ARGON2_SLOTS: Semaphore = Semaphore::const_new(4);
+
+/// Auth routes. Responses carry `Cache-Control: no-store`.
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/auth/state", get(auth_state))
+        .route("/api/v1/setup", post(setup::setup))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .layer(middleware::map_response(|mut res: Response| async move {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res
+        }))
+}
+
+/// `{"error": code}` with `status`.
+pub(crate) fn error(status: StatusCode, code: &'static str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+pub(crate) fn unauthorized() -> Response {
+    error(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
+/// 500 for an unexpected failure. `e` must not contain secrets.
+pub(crate) fn internal(e: impl Display) -> Response {
+    tracing::error!(error = %e, "auth: internal error");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+}
+
+pub(crate) fn rate_limited(wait: Duration) -> Response {
+    let mut res = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs()));
+    res
+}
+
+/// Constant-time string equality (length is not hidden).
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+/// Client address from `ConnectInfo<SocketAddr>`, else `0.0.0.0`.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientIp(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(ClientIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        ))
+    }
+}
+
+/// `Json<T>` whose rejections use the `{"error": ..}` body.
+pub(crate) struct JsonBody<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(JsonBody(v)),
+            Err(JsonRejection::MissingJsonContentType(_)) => {
+                Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required"))
+            }
+            Err(_) => Err(error(StatusCode::BAD_REQUEST, "bad_request")),
+        }
+    }
+}
+
+async fn argon2_job<R, F>(f: F) -> Result<R, Response>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let _permit = ARGON2_SLOTS.acquire().await.map_err(internal)?;
+    tokio::task::spawn_blocking(f).await.map_err(internal)
+}
+
+/// Argon2id PHC string with the crate defaults and a random salt.
+pub(crate) async fn hash_password(password: String) -> Result<String, Response> {
+    argon2_job(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|h| h.to_string())
+    })
+    .await?
+    .map_err(internal)
+}
+
+/// `false` for a wrong password or an unparsable hash.
+pub(crate) async fn verify_password(password: String, phc: String) -> Result<bool, Response> {
+    argon2_job(move || {
+        Argon2::default()
+            .verify_password(password.as_bytes(), phc.as_str())
+            .is_ok()
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+async fn auth_state(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, Response> {
+    let admin = store::blocking(st.store.clone(), |s| s.admin())
+        .await
+        .map_err(internal)?;
+    let found = session::lookup(&st, &headers).await?;
+    let mut res = Json(json!({
+        "setup_required": admin.is_none(),
+        "logged_in": found.is_some(),
+        "csrf": found.as_ref().map(|f| f.session.csrf.clone()),
+    }))
+    .into_response();
+    if let Some(c) = found.and_then(|f| f.refresh_cookie) {
+        res.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    Ok(res)
+}
+
+async fn login(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    JsonBody(body): JsonBody<LoginBody>,
+) -> Result<Response, Response> {
+    let attempt = st.limiter.attempt(ip).map_err(rate_limited)?;
+    if body.password.len() > MAX_PASSWORD_BYTES {
+        st.limiter.forgive(attempt);
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "password_too_long"));
+    }
+    let admin = match store::blocking(st.store.clone(), |s| s.admin()).await {
+        Ok(a) => a,
+        Err(e) => {
+            st.limiter.forgive(attempt);
+            return Err(internal(e));
+        }
+    };
+    // Exactly one Argon2 verify whatever the username, against the dummy hash
+    // when it does not match.
+    let username = body.username.trim();
+    let (user_ok, phc) = match admin {
+        Some(a) if ct_eq(&a.username, username) => (true, a.password_hash),
+        _ => (false, DUMMY_HASH.to_string()),
+    };
+    let pw_ok = match verify_password(body.password, phc).await {
+        Ok(ok) => ok,
+        Err(r) => {
+            st.limiter.forgive(attempt);
+            return Err(r);
+        }
+    };
+    if !(user_ok && pw_ok) {
+        return Err(error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+    }
+    st.limiter.forgive(attempt);
+    let (cookie, csrf) = session::start(&st).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "csrf": csrf })),
+    )
+        .into_response())
+}
+
+/// Ends the current session if any. Idempotent; with a live session the
+/// CSRF header is required.
+async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, Response> {
+    if let Some(found) = session::lookup(&st, &headers).await? {
+        if !session::csrf_ok(&headers, &found.session) {
+            return Err(error(StatusCode::FORBIDDEN, "csrf"));
+        }
+        let hash = found.session.id_hash;
+        store::blocking(st.store.clone(), move |s| s.delete_session(&hash))
+            .await
+            .map_err(internal)?;
+    }
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, session::clear_cookie())],
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argon2::PasswordHash;
+
+    #[test]
+    fn dummy_hash_uses_crate_defaults() {
+        let real = Argon2::default().hash_password(b"x").unwrap().to_string();
+        let real = PasswordHash::new(&real).unwrap();
+        let dummy = PasswordHash::new(DUMMY_HASH).unwrap();
+        assert_eq!(dummy.algorithm, real.algorithm);
+        assert_eq!(dummy.version, real.version);
+        assert_eq!(dummy.params, real.params);
+        assert_eq!(
+            dummy.hash.unwrap().as_bytes().len(),
+            real.hash.unwrap().as_bytes().len()
+        );
+        assert!(Argon2::default().verify_password(b"x", DUMMY_HASH).is_err());
+    }
+
+    #[test]
+    fn ct_eq_works() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "ab"));
+    }
+}

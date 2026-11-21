@@ -227,7 +227,8 @@ pub trait Store: Send + Sync {
     fn create_admin(&self, username: &str, password_hash: &str) -> Result<()>;
     fn create_session(&self, session: &SessionRow) -> Result<()>;
     fn session(&self, id_hash: &[u8; 32]) -> Result<Option<SessionRow>>;
-    fn touch_session(&self, id_hash: &[u8; 32], ts_ms: i64) -> Result<()>;
+    /// Sets `last_seen_ms` and the (sliding) `expires_ms`.
+    fn touch_session(&self, id_hash: &[u8; 32], ts_ms: i64, expires_ms: i64) -> Result<()>;
     fn delete_session(&self, id_hash: &[u8; 32]) -> Result<()>;
 }
 

@@ -694,10 +694,10 @@ impl Store for SqliteStore {
         .transpose()
     }
 
-    fn touch_session(&self, id_hash: &[u8; 32], ts_ms: i64) -> Result<()> {
+    fn touch_session(&self, id_hash: &[u8; 32], ts_ms: i64, expires_ms: i64) -> Result<()> {
         self.conn().execute(
-            "UPDATE sessions SET last_seen_ms = ?2 WHERE id_hash = ?1",
-            params![id_hash.as_slice(), ts_ms],
+            "UPDATE sessions SET last_seen_ms = ?2, expires_ms = ?3 WHERE id_hash = ?1",
+            params![id_hash.as_slice(), ts_ms, expires_ms],
         )?;
         Ok(())
     }

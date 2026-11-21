@@ -1,0 +1,68 @@
+//! Shared state handed to every HTTP handler.
+
+use std::sync::{Arc, Mutex};
+
+use loghub_tls::Fingerprint;
+use url::Url;
+
+use crate::auth::ratelimit::LoginLimiter;
+use crate::auth::setup;
+use crate::crypto::secretbox::SecretBox;
+use crate::store::{self, Store};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<dyn Store>,
+    pub secrets: Arc<SecretBox>,
+    /// One-time setup code; `Some` only while no admin exists.
+    pub setup_code: Arc<Mutex<Option<String>>>,
+    pub limiter: Arc<LoginLimiter>,
+    pub tls_fingerprint: Fingerprint,
+    pub public_url: Option<Url>,
+}
+
+impl AppState {
+    /// Builds the state. While no admin exists a fresh setup code is
+    /// generated; read it with [`current_setup_code`](Self::current_setup_code).
+    pub fn new(
+        store: Arc<dyn Store>,
+        secrets: SecretBox,
+        tls_fingerprint: Fingerprint,
+        public_url: Option<Url>,
+    ) -> store::Result<AppState> {
+        let code = match store.admin()? {
+            None => Some(setup::generate_code()),
+            Some(_) => None,
+        };
+        Ok(AppState {
+            store,
+            secrets: Arc::new(secrets),
+            setup_code: Arc::new(Mutex::new(code)),
+            limiter: Arc::new(LoginLimiter::new()),
+            tls_fingerprint,
+            public_url,
+        })
+    }
+
+    /// The setup code, if setup is still pending. The binary prints it once
+    /// to stderr as `loghub: setup code: XXXX-XXXX`; never log it elsewhere.
+    pub fn current_setup_code(&self) -> Option<String> {
+        self.setup_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Test helper: random in-memory secret key and a dummy TLS fingerprint.
+    pub fn for_tests(store: Arc<dyn Store>) -> AppState {
+        use base64::Engine;
+        let mut key = [0u8; 32];
+        rand::fill(&mut key);
+        let key = base64::engine::general_purpose::STANDARD.encode(key);
+        // With an env value set, `from_env_value` never touches the directory.
+        let secrets = SecretBox::from_env_value(Some(&key), std::path::Path::new("/nonexistent"))
+            .expect("valid test key");
+        AppState::new(store, secrets, Fingerprint::of_der(b"loghub-test"), None)
+            .expect("store readable")
+    }
+}

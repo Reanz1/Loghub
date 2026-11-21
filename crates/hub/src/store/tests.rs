@@ -225,8 +225,9 @@ fn settings_and_sessions() {
     };
     s.create_session(&row).unwrap();
     assert_eq!(s.session(&[1; 32]).unwrap().unwrap(), row);
-    s.touch_session(&[1; 32], 50).unwrap();
-    assert_eq!(s.session(&[1; 32]).unwrap().unwrap().last_seen_ms, 50);
+    s.touch_session(&[1; 32], 50, 200).unwrap();
+    let touched = s.session(&[1; 32]).unwrap().unwrap();
+    assert_eq!((touched.last_seen_ms, touched.expires_ms), (50, 200));
     s.delete_session(&[1; 32]).unwrap();
     assert!(s.session(&[1; 32]).unwrap().is_none());
 }

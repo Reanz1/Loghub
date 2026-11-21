@@ -1,0 +1,177 @@
+//! In-memory limiter for password and setup-code guessing, keyed by client IP.
+//!
+//! An attempt is recorded as a failure up front (so parallel requests cannot
+//! slip past the limit) and forgiven when it turns out not to be a failed
+//! guess.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Failures allowed per window; the next attempt is refused.
+pub const MAX_FAILURES: usize = 5;
+pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Default)]
+pub struct LoginLimiter {
+    failures: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+/// Proof of a recorded attempt; pass it to [`LoginLimiter::forgive`].
+#[derive(Debug)]
+#[must_use]
+pub struct Attempt {
+    key: IpAddr,
+    at: Instant,
+}
+
+/// IPv6 clients usually control a whole /64, so they share one bucket.
+fn key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+impl LoginLimiter {
+    pub fn new() -> LoginLimiter {
+        LoginLimiter::default()
+    }
+
+    /// Records an attempt from `ip`, or returns how long until the next one
+    /// is allowed (at least one second).
+    pub fn attempt(&self, ip: IpAddr) -> Result<Attempt, Duration> {
+        self.attempt_at(ip, Instant::now())
+    }
+
+    pub fn attempt_at(&self, ip: IpAddr, now: Instant) -> Result<Attempt, Duration> {
+        let key = key(ip);
+        let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune every bucket so memory stays bounded by the window.
+        map.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|&t| now.saturating_duration_since(t) >= WINDOW)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = map.entry(key).or_default();
+        if q.len() >= MAX_FAILURES {
+            let oldest = q[0];
+            let wait = (oldest + WINDOW).saturating_duration_since(now);
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            return Err(Duration::from_secs(secs.max(1)));
+        }
+        q.push_back(now);
+        Ok(Attempt { key, at: now })
+    }
+
+    /// Removes the failure recorded by `attempt` (it was not a failed guess).
+    pub fn forgive(&self, attempt: Attempt) {
+        let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = map.get_mut(&attempt.key) {
+            if let Some(i) = q.iter().rposition(|&t| t == attempt.at) {
+                q.remove(i);
+            }
+            if q.is_empty() {
+                map.remove(&attempt.key);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn buckets(&self) -> usize {
+        self.failures.lock().unwrap().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    const B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
+
+    #[test]
+    fn sixth_refused_until_oldest_leaves_window() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            let _ = l.attempt_at(A, t0 + Duration::from_secs(i * 60)).unwrap();
+        }
+        let wait = l.attempt_at(A, t0 + Duration::from_secs(300)).unwrap_err();
+        assert_eq!(wait, Duration::from_secs(600));
+        // Other IPs are independent.
+        let _ = l.attempt_at(B, t0 + Duration::from_secs(300)).unwrap();
+        // Once the oldest failure is 15 min old, one more attempt is allowed.
+        let _ = l.attempt_at(A, t0 + WINDOW).unwrap();
+        assert!(l.attempt_at(A, t0 + WINDOW).is_err());
+    }
+
+    #[test]
+    fn retry_after_rounds_up_to_at_least_one_second() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let _ = l.attempt_at(A, t0).unwrap();
+        }
+        let near = t0 + WINDOW - Duration::from_millis(1);
+        assert_eq!(l.attempt_at(A, near).unwrap_err(), Duration::from_secs(1));
+        let mid = t0 + Duration::from_millis(1500);
+        assert_eq!(
+            l.attempt_at(A, mid).unwrap_err(),
+            Duration::from_secs(WINDOW.as_secs() - 1)
+        );
+    }
+
+    #[test]
+    fn forgive_removes_only_that_attempt() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..4 {
+            let _ = l.attempt_at(A, t0 + Duration::from_secs(i)).unwrap();
+        }
+        let ok = l.attempt_at(A, t0 + Duration::from_secs(10)).unwrap();
+        l.forgive(ok);
+        let _ = l.attempt_at(A, t0 + Duration::from_secs(11)).unwrap();
+        assert!(l.attempt_at(A, t0 + Duration::from_secs(12)).is_err());
+    }
+
+    #[test]
+    fn prunes_stale_buckets() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        let _ = l.attempt_at(A, t0).unwrap();
+        let _ = l.attempt_at(B, t0).unwrap();
+        assert_eq!(l.buckets(), 2);
+        let _ = l.attempt_at(B, t0 + WINDOW).unwrap();
+        assert_eq!(l.buckets(), 1);
+    }
+
+    #[test]
+    fn ipv6_shares_a_slash_64() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..5u16 {
+            let ip: IpAddr = Ipv6Addr::new(0x2001, 0xdb8, 1, 2, i, i, i, i).into();
+            let _ = l.attempt_at(ip, t0).unwrap();
+        }
+        let other_host: IpAddr = Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 9, 9, 9, 9).into();
+        assert!(l.attempt_at(other_host, t0).is_err());
+        let other_net: IpAddr = Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1).into();
+        assert!(l.attempt_at(other_net, t0).is_ok());
+        let mapped: IpAddr = std::net::Ipv4Addr::new(192, 0, 2, 1)
+            .to_ipv6_mapped()
+            .into();
+        assert_eq!(key(mapped), A);
+    }
+}
