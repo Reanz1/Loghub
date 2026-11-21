@@ -29,7 +29,7 @@ serde_json.workspace = true
 sysinfo = { workspace = true, features = ["system"] }
 toml = "1"
 time = { workspace = true, features = ["parsing"] }
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 # `__rustls-tls` = rustls glue without bundled roots or a default provider; the
 # pinned config from loghub-tls is passed in explicitly.
 tokio-tungstenite = { workspace = true, features = ["connect", "__rustls-tls"] }

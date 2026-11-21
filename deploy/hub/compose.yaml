@@ -1,0 +1,21 @@
+# Loghub hub. The first start prints the TLS fingerprint and a one-time setup
+# code in the container log:  docker compose logs loghub-hub
+services:
+  loghub-hub:
+    image: loghub-hub:dev
+    container_name: loghub-hub
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - hub-data:/var/lib/loghub
+    # Give collectors a stable address if the request Host is not the one
+    # they should use:
+    # command: ["--listen", "0.0.0.0:8443", "--data-dir", "/var/lib/loghub", "--public-url", "https://192.0.2.10:8443"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  hub-data:
