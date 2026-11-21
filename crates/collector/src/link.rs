@@ -1,0 +1,407 @@
+//! Collector -> hub WebSocket link: one connection lifetime per [`run`] call.
+//!
+//! The outbox is a `std::sync::Mutex`; it is never held across an `.await`.
+//! Batches taken from the outbox are removed; if sending fails the batch is
+//! lost (accepted for phase 1; there is no ack protocol).
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use loghub_proto::{CollectorConfig, CollectorMsg, HubMsg, PROTOCOL_VERSION};
+use loghub_tls::{Fingerprint, pinned_client_config};
+use tokio::sync::{Notify, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{Connector, MaybeTlsStream, connect_async_tls_with_config};
+use url::Url;
+
+use crate::outbox::Outbox;
+
+const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const BATCH_LINES: usize = 500;
+
+#[derive(Clone)]
+pub struct LinkConfig {
+    /// `wss://host:port`; `/ingest/v1` is appended.
+    pub hub_url: Url,
+    pub token: String,
+    pub pin: Fingerprint,
+    pub hostname: String,
+}
+
+/// `Rejected`: retrying with the same settings cannot work (bad token, pin
+/// mismatch, protocol unsupported). `Transport`: retry with backoff.
+#[derive(Debug)]
+pub enum LinkError {
+    Rejected(String),
+    Transport(String),
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkError::Rejected(m) => write!(f, "rejected by hub: {m}"),
+            LinkError::Transport(m) => write!(f, "transport error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+fn transport(e: impl fmt::Display) -> LinkError {
+    LinkError::Transport(e.to_string())
+}
+
+fn classify_connect(e: WsError) -> LinkError {
+    if let WsError::Http(resp) = &e {
+        let code = resp.status().as_u16();
+        if code == 401 || code == 403 {
+            return LinkError::Rejected(format!("HTTP {code} on upgrade"));
+        }
+    }
+    let text = e.to_string();
+    // Pin mismatch surfaces as a rustls error, usually wrapped in an io error.
+    if text.contains("certificate fingerprint mismatch") {
+        return LinkError::Rejected(text);
+    }
+    LinkError::Transport(text)
+}
+
+fn send_text(msg: &CollectorMsg) -> Result<Message, LinkError> {
+    serde_json::to_string(msg)
+        .map(Message::text)
+        .map_err(transport)
+}
+
+/// Runs one connection: connect, hello, welcome, then flush the outbox every
+/// 250 ms or when notified, applying `Config` pushes. Returns `Ok(())` when the
+/// hub closes the socket cleanly.
+pub async fn run(
+    cfg: &LinkConfig,
+    outbox: Arc<Mutex<Outbox>>,
+    notify: Arc<Notify>,
+    config_tx: watch::Sender<CollectorConfig>,
+) -> Result<(), LinkError> {
+    let url = format!("{}/ingest/v1", cfg.hub_url.as_str().trim_end_matches('/'));
+    let mut req = url.into_client_request().map_err(transport)?;
+    let auth = HeaderValue::from_str(&format!("Bearer {}", cfg.token))
+        .map_err(|_| LinkError::Rejected("token contains invalid header characters".into()))?;
+    req.headers_mut().insert(AUTHORIZATION, auth);
+
+    let connector = Connector::Rustls(pinned_client_config(cfg.pin));
+    let (mut ws, _resp) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_tls_with_config(req, None, false, Some(connector)),
+    )
+    .await
+    .map_err(|_| LinkError::Transport("connect timed out".into()))?
+    .map_err(classify_connect)?;
+
+    let cipher = match ws.get_ref() {
+        MaybeTlsStream::Rustls(s) => s
+            .get_ref()
+            .1
+            .negotiated_cipher_suite()
+            .map(|c| format!("{:?}", c.suite()))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    tracing::info!(cipher = %cipher, "connected to hub");
+
+    let hello = CollectorMsg::Hello {
+        protocol: PROTOCOL_VERSION,
+        collector_version: env!("CARGO_PKG_VERSION").to_string(),
+        hostname: cfg.hostname.clone(),
+        cipher,
+    };
+    ws.send(send_text(&hello)?).await.map_err(transport)?;
+
+    // Wait for Welcome.
+    let welcome = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
+                    Ok(HubMsg::Welcome { host_id }) => return Ok(host_id),
+                    Ok(HubMsg::Error { code, message }) => {
+                        return Err(if code == "protocol_unsupported" {
+                            LinkError::Rejected(format!("{code}: {message}"))
+                        } else {
+                            LinkError::Transport(format!("hub error {code}: {message}"))
+                        });
+                    }
+                    Ok(HubMsg::Config { config }) => {
+                        let _ = config_tx.send(config);
+                    }
+                    Err(e) => return Err(transport(format!("bad hub message: {e}"))),
+                },
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(LinkError::Transport("closed before welcome".into()));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(transport(e)),
+            }
+        }
+    };
+    let host_id = tokio::time::timeout(WELCOME_TIMEOUT, welcome)
+        .await
+        .map_err(|_| LinkError::Transport("no welcome within 10 s".into()))??;
+    tracing::info!(host_id = %host_id, "hub accepted collector");
+
+    let mut tick = tokio::time::interval(FLUSH_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            incoming = ws.next() => match incoming {
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
+                    Ok(HubMsg::Config { config }) => {
+                        let _ = config_tx.send(config);
+                    }
+                    Ok(HubMsg::Error { code, message }) => {
+                        return Err(if code == "protocol_unsupported" {
+                            LinkError::Rejected(format!("{code}: {message}"))
+                        } else {
+                            LinkError::Transport(format!("hub error {code}: {message}"))
+                        });
+                    }
+                    Ok(HubMsg::Welcome { .. }) => {}
+                    Err(e) => tracing::warn!("ignoring bad hub message: {e}"),
+                },
+                Some(Ok(Message::Close(_))) | None => return Ok(()),
+                Some(Ok(_)) => {} // ping/pong handled by tungstenite
+                Some(Err(e)) => return Err(transport(e)),
+            },
+            _ = tick.tick() => flush(&mut ws, &outbox, &notify).await?,
+            _ = notify.notified() => flush(&mut ws, &outbox, &notify).await?,
+        }
+    }
+}
+
+async fn flush<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    outbox: &Mutex<Outbox>,
+    notify: &Notify,
+) -> Result<(), LinkError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (msgs, more) = {
+        let mut o = outbox.lock().unwrap_or_else(|p| p.into_inner());
+        let msgs = o.drain(BATCH_LINES);
+        (msgs, !o.is_empty())
+    };
+    for m in &msgs {
+        ws.send(send_text(m)?).await.map_err(transport)?;
+    }
+    if more {
+        // Come back soon without starving the read side.
+        notify.notify_one();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::result_large_err)] // callback signature is dictated by tungstenite
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use loghub_proto::{Level, LogLine, Stream};
+    use loghub_tls::{Strength, server_config};
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+
+    struct TestServer {
+        url: Url,
+        pin: Fingerprint,
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+    }
+
+    async fn test_server() -> TestServer {
+        let ck = rcgen::generate_simple_self_signed(vec!["loghub-hub".to_string()]).unwrap();
+        let cert = ck.cert.der().to_vec();
+        let pin = Fingerprint::of_der(&cert);
+        let cfg = server_config(cert, ck.signing_key.serialize_der(), Strength::Auto).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("wss://{}", listener.local_addr().unwrap())).unwrap();
+        TestServer {
+            url,
+            pin,
+            listener,
+            acceptor: TlsAcceptor::from(cfg),
+        }
+    }
+
+    fn cfg(url: &Url, pin: Fingerprint) -> LinkConfig {
+        LinkConfig {
+            hub_url: url.clone(),
+            token: "tok123".into(),
+            pin,
+            hostname: "guest1".into(),
+        }
+    }
+
+    fn line(t: &str) -> LogLine {
+        LogLine {
+            source: "docker:x".into(),
+            ts_ms: 1,
+            level: Level::Info,
+            stream: Stream::Stdout,
+            text: t.into(),
+        }
+    }
+
+    fn text(m: &impl serde::Serialize) -> Message {
+        Message::text(serde_json::to_string(m).unwrap())
+    }
+
+    #[tokio::test]
+    async fn link_happy_path() {
+        let srv = test_server().await;
+        let auth = Arc::new(StdMutex::new((None::<String>, None::<String>)));
+        let auth2 = auth.clone();
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<Vec<CollectorMsg>>();
+        let server = tokio::spawn({
+            let acceptor = srv.acceptor.clone();
+            let listener = srv.listener;
+            async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let mut ws = accept_hdr_async(tls, |req: &Request, resp: Response| {
+                    let h = req
+                        .headers()
+                        .get("authorization")
+                        .map(|v| v.to_str().unwrap().to_string());
+                    auth2.lock().unwrap().0 = h;
+                    auth2.lock().unwrap().1 = Some(req.uri().path().to_string());
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+                let mut seen = Vec::new();
+                let hello = ws.next().await.unwrap().unwrap();
+                seen.push(serde_json::from_str::<CollectorMsg>(hello.to_text().unwrap()).unwrap());
+                ws.send(text(&HubMsg::Welcome {
+                    host_id: "h1".into(),
+                }))
+                .await
+                .unwrap();
+                ws.send(text(&HubMsg::Config {
+                    config: CollectorConfig {
+                        sample_interval_s: 7,
+                        ..CollectorConfig::default()
+                    },
+                }))
+                .await
+                .unwrap();
+                while let Some(Ok(m)) = ws.next().await {
+                    if let Message::Text(t) = m {
+                        let msg: CollectorMsg = serde_json::from_str(&t).unwrap();
+                        let is_logs = matches!(msg, CollectorMsg::Logs { .. });
+                        seen.push(msg);
+                        if is_logs {
+                            break;
+                        }
+                    }
+                }
+                got_tx.send(seen).unwrap();
+            }
+        });
+
+        let outbox = Arc::new(Mutex::new(Outbox::new(1024)));
+        let notify = Arc::new(Notify::new());
+        let (config_tx, mut config_rx) = watch::channel(CollectorConfig::default());
+        let lcfg = cfg(&srv.url, srv.pin);
+        let client = tokio::spawn({
+            let (o, n) = (outbox.clone(), notify.clone());
+            async move { run(&lcfg, o, n, config_tx).await }
+        });
+
+        config_rx.changed().await.unwrap();
+        assert_eq!(config_rx.borrow().sample_interval_s, 7);
+        outbox.lock().unwrap().push_line(line("hello world"));
+        notify.notify_one();
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), got_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        match &seen[0] {
+            CollectorMsg::Hello {
+                protocol,
+                cipher,
+                hostname,
+                ..
+            } => {
+                assert_eq!(*protocol, PROTOCOL_VERSION);
+                assert_eq!(*protocol, 1);
+                assert!(!cipher.is_empty());
+                assert!(cipher.starts_with("TLS13_"), "{cipher}");
+                assert_eq!(hostname, "guest1");
+            }
+            m => panic!("expected Hello, got {m:?}"),
+        }
+        match seen.last().unwrap() {
+            CollectorMsg::Logs { lines } => assert_eq!(lines[0].text, "hello world"),
+            m => panic!("expected Logs, got {m:?}"),
+        }
+        let (h, path) = auth.lock().unwrap().clone();
+        assert_eq!(h.as_deref(), Some("Bearer tok123"));
+        assert_eq!(path.as_deref(), Some("/ingest/v1"));
+        server.await.unwrap();
+        client.abort();
+    }
+
+    async fn run_once(lcfg: &LinkConfig) -> Result<(), LinkError> {
+        let outbox = Arc::new(Mutex::new(Outbox::new(1024)));
+        let (config_tx, _rx) = watch::channel(CollectorConfig::default());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run(lcfg, outbox, Arc::new(Notify::new()), config_tx),
+        )
+        .await
+        .expect("run returned in time")
+    }
+
+    #[tokio::test]
+    async fn link_http_401_is_rejected() {
+        let srv = test_server().await;
+        let lcfg = cfg(&srv.url, srv.pin);
+        tokio::spawn(async move {
+            let (tcp, _) = srv.listener.accept().await.unwrap();
+            let tls = srv.acceptor.accept(tcp).await.unwrap();
+            let _ = accept_hdr_async(tls, |_: &Request, _: Response| {
+                let mut r = ErrorResponse::new(Some("no".to_string()));
+                *r.status_mut() = StatusCode::UNAUTHORIZED;
+                Err(r)
+            })
+            .await;
+        });
+        assert!(matches!(run_once(&lcfg).await, Err(LinkError::Rejected(_))));
+    }
+
+    #[tokio::test]
+    async fn link_wrong_pin_is_rejected() {
+        let srv = test_server().await;
+        let wrong = Fingerprint::of_der(b"not the hub certificate");
+        let lcfg = cfg(&srv.url, wrong);
+        tokio::spawn(async move {
+            let (tcp, _) = srv.listener.accept().await.unwrap();
+            let _ = srv.acceptor.accept(tcp).await;
+        });
+        match run_once(&lcfg).await {
+            Err(LinkError::Rejected(m)) => {
+                assert!(m.contains("certificate fingerprint mismatch"), "{m}")
+            }
+            r => panic!("expected Rejected, got {r:?}"),
+        }
+    }
+}

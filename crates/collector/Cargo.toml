@@ -16,16 +16,25 @@ path = "src/main.rs"
 [dependencies]
 loghub-mask = { path = "../mask" }
 loghub-proto = { path = "../proto" }
+loghub-tls = { path = "../tls" }
 # bollard's default features are `http` + `pipe` (plain HTTP and unix socket);
 # no `ssl`, so neither ring nor aws-lc-rs nor OpenSSL is pulled in.
 bollard.workspace = true
 futures-util.workspace = true
+rand.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sysinfo = { workspace = true, features = ["system"] }
 time = { workspace = true, features = ["parsing"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+# `__rustls-tls` = rustls glue without bundled roots or a default provider; the
+# pinned config from loghub-tls is passed in explicitly.
+tokio-tungstenite = { workspace = true, features = ["connect", "__rustls-tls"] }
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
