@@ -91,6 +91,10 @@ const CASES: &[(&str, &str)] = &[
         r#"{"pwd":••••••,"user":"bob"}"#,
     ),
     (r#"{"token":null}"#, r#"{"token":••••••}"#),
+    (r#"{"token":["a","b"]}"#, r#"{"token":••••••"#),
+    (r#"{"password":{"v":"x","w":"y"}}"#, r#"{"password":••••••"#),
+    (r#"{"password": ["a", "b"]}"#, r#"{"password": ••••••"#),
+    ("password=[a b", "password=••••••"),
     ("", ""),
     ("héllo wörld ✓", "héllo wörld ✓"),
 ];

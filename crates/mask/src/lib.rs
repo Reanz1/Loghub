@@ -39,6 +39,8 @@ fn builtin_rules() -> Vec<(String, String)> {
             r#"|\\"(?P<secret_uedq>.*)"#,
             r#"|"(?P<secret_udq>.*)"#,
             r#"|'(?P<secret_usq>.*)"#,
+            // Arrays and objects cannot be bounded safely: fail closed.
+            r#"|(?P<secret_agg>[\[{].*)"#,
         ]
         .concat()
             + &format!(r"|(?:(?:bearer|basic|token)\s+)?(?P<secret_raw>{bare}+))")
