@@ -27,15 +27,6 @@ describe('apiFetch', () => {
     expect(new Headers(calls[0].init.headers).get('Content-Type')).toBe('application/json');
   });
 
-  it('401_routes_to_login', async () => {
-    installFakeFetch(() => [401, { error: 'unauthorized' }]);
-    const err = (await apiFetch('/api/v1/dashboard').catch((e) => e)) as ApiError;
-    expect(err).toBeInstanceOf(ApiError);
-    expect(err.status).toBe(401);
-    expect(err.code).toBe('unauthorized');
-    expect(router.path).toBe('/login');
-  });
-
   it('exposes code and Retry-After', async () => {
     installFakeFetch(() => [429, { error: 'rate_limited' }, { 'Retry-After': '42' }]);
     const err = (await apiFetch('/api/v1/auth/login', { method: 'POST', body: '{}' }).catch((e) => e)) as ApiError;

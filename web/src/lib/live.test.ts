@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LiveClient, type LiveHandlers } from './live';
+import { LiveClient, type LiveHandlers, type VisibilitySource } from './live';
 import { FakeWebSocket, installFakeWebSocket } from './testutil';
 
 function handlers(): LiveHandlers {
@@ -69,5 +69,68 @@ describe('LiveClient', () => {
     c.close();
     vi.advanceTimersByTime(60_000);
     expect(FakeWebSocket.instances.length).toBe(1);
+  });
+
+  it('visibility_pauses_and_resumes_reconnects', () => {
+    let hidden = false;
+    let fire: () => void = () => {};
+    const visibility: VisibilitySource = {
+      hidden: () => hidden,
+      subscribe: (cb) => {
+        fire = cb;
+        return () => {};
+      },
+    };
+    const c = new LiveClient('wss://x/api/v1/live', handlers(), { visibility });
+    const n = () => FakeWebSocket.instances.length;
+    // grow the backoff
+    FakeWebSocket.instances[0].drop();
+    vi.advanceTimersByTime(1000);
+    hidden = true;
+    FakeWebSocket.instances[1].drop();
+    expect(n()).toBe(2);
+    vi.advanceTimersByTime(60_000);
+    expect(n()).toBe(2); // paused
+    hidden = false;
+    fire();
+    expect(n()).toBe(3); // immediate
+    // backoff was reset: next retry after 1 s
+    FakeWebSocket.instances[2].drop();
+    vi.advanceTimersByTime(1000);
+    expect(n()).toBe(4);
+    c.close();
+  });
+
+  it('hidden while a reconnect timer is pending does not reconnect in the background', () => {
+    let hidden = false;
+    const visibility: VisibilitySource = { hidden: () => hidden, subscribe: () => () => {} };
+    const c = new LiveClient('wss://x/api/v1/live', handlers(), { visibility });
+    hidden = true;
+    FakeWebSocket.instances[0].drop();
+    vi.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances.length).toBe(1);
+    c.close();
+  });
+
+  it('close_before_open_checks_session_and_stops_when_logged_out', async () => {
+    const checkSession = vi.fn(async () => false);
+    const onLoggedOut = vi.fn();
+    const c = new LiveClient('wss://x/api/v1/live', handlers(), { checkSession, onLoggedOut });
+    FakeWebSocket.instances[0].drop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(checkSession).toHaveBeenCalledTimes(1);
+    expect(onLoggedOut).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeWebSocket.instances.length).toBe(1);
+    c.close();
+  });
+
+  it('close_before_open_reconnects_when_session_still_valid', async () => {
+    const checkSession = vi.fn(async () => true);
+    const c = new LiveClient('wss://x/api/v1/live', handlers(), { checkSession });
+    FakeWebSocket.instances[0].drop();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.instances.length).toBe(2);
+    c.close();
   });
 });

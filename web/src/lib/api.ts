@@ -16,6 +16,11 @@ let csrf: string | null = null;
 export const setCsrf = (t: string | null): void => {
   csrf = t;
 };
+let onUnauthorized: (() => void) | null = null;
+/** Registered by the session store: called on any 401 other than a failed login. */
+export const setUnauthorizedHandler = (fn: (() => void) | null): void => {
+  onUnauthorized = fn;
+};
 export const getCsrf = (): string | null => csrf;
 
 const LOGIN_PATH = '/api/v1/auth/login';
@@ -45,6 +50,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     const ra = Number(res.headers.get('Retry-After'));
     if (res.status === 401 && path !== LOGIN_PATH) {
       csrf = null;
+      onUnauthorized?.();
       navigate('/login');
     }
     throw new ApiError(res.status, code, Number.isFinite(ra) && ra > 0 ? ra : null);

@@ -1,6 +1,7 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { apiFetch } from '../api';
-import { LiveClient, liveUrl } from '../live';
+import { errorText } from '../format';
+import { ApiError, apiFetch } from '../api';
+import { LiveClient, liveUrl, type LiveOptions } from '../live';
 import type { DashboardResponse, Host, LinesMsg, LogRow, MetricsMsg } from '../types';
 
 export const LINE_CAP = 200;
@@ -14,6 +15,7 @@ export class Dashboard {
   linesBySource = new SvelteMap<number, LogRow[]>();
 
   private live: LiveClient | null = null;
+  private historyLoaded = new Set<number>();
   private refreshing: Promise<void> | null = null;
   private again = false;
 
@@ -71,7 +73,7 @@ export class Dashboard {
       this.loaded = true;
       this.error = null;
     } catch (e) {
-      this.error = e instanceof Error ? e.message : 'load failed';
+      this.error = e instanceof ApiError ? errorText(e.code) : 'Cannot reach the hub.';
       return;
     }
     const ids = this.hosts.flatMap((h) => h.sources.map((s) => s.id));
@@ -79,12 +81,13 @@ export class Dashboard {
     await Promise.all(
       this.hosts
         .flatMap((h) => h.sources)
-        .filter((s) => s.logs_available)
+        .filter((s) => s.logs_available && !this.historyLoaded.has(s.id))
         .map(async (s) => {
           try {
             const r = await apiFetch<{ lines: LogRow[] }>(
               `/api/v1/sources/${s.id}/logs?limit=${HISTORY_LIMIT}`,
             );
+            this.historyLoaded.add(s.id);
             this.merge(s.id, r.lines);
           } catch {
             /* history is best effort; live lines still arrive */
@@ -93,7 +96,7 @@ export class Dashboard {
     );
   }
 
-  start(url: string = liveUrl()): void {
+  start(url: string = liveUrl(), opts: LiveOptions = {}): void {
     this.stop();
     this.live = new LiveClient(url, {
       onLines: (m) => this.applyLines(m),
@@ -101,7 +104,7 @@ export class Dashboard {
       onInventoryChanged: () => void this.refresh(),
       onResync: () => void this.refresh(),
       onStatus: (c) => (this.connected = c),
-    });
+    }, opts);
   }
 
   stop(): void {
@@ -115,6 +118,7 @@ export class Dashboard {
     this.hosts = [];
     this.loaded = false;
     this.linesBySource.clear();
+    this.historyLoaded.clear();
   }
 }
 

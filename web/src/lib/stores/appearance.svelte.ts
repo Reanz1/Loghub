@@ -6,19 +6,26 @@ interface AppearanceDto {
   reduce_motion: boolean;
 }
 
-class Appearance {
+export class Appearance {
   style = $state<Style>('papercraft');
   reduceMotion = $state(false);
+  private mq: MediaQueryList | null = null;
 
   /** True when motion is off: the setting or the OS preference. */
   get motionReduced(): boolean {
-    const os = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-    return this.reduceMotion || os;
+    return this.reduceMotion || (this.mq?.matches ?? false);
+  }
+
+  private watchOs(): void {
+    if (this.mq || !globalThis.matchMedia) return;
+    this.mq = globalThis.matchMedia('(prefers-reduced-motion: reduce)');
+    this.mq.addEventListener?.('change', () => this.apply());
   }
 
   apply(): void {
     const el = globalThis.document?.documentElement;
     if (!el) return;
+    this.watchOs();
     el.dataset.style = this.style;
     el.dataset.motion = this.motionReduced ? 'reduce' : 'full';
   }

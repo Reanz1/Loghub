@@ -86,4 +86,22 @@ describe('Dashboard store', () => {
     await vi.waitFor(() => expect(ws.sent.at(-1)).toBe(JSON.stringify({ subscribe: [1, 2] })));
     d.stop();
   });
+
+  it('history_only_for_sources_without_lines', async () => {
+    const d = new Dashboard();
+    await d.refresh();
+    await d.refresh();
+    const logCalls = () => calls.filter((c) => c.url.includes('/logs')).length;
+    expect(logCalls()).toBe(2); // one per source, not per refresh
+    hosts = [...hosts, host('c', [3])];
+    await d.refresh();
+    expect(logCalls()).toBe(3);
+  });
+
+  it('load error uses errorText', async () => {
+    calls = installFakeFetch(() => [500, { error: 'boom' }]);
+    const d = new Dashboard();
+    await d.refresh();
+    expect(d.error).toBe('Request failed (boom).');
+  });
 });
