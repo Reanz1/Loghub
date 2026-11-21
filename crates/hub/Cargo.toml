@@ -1,0 +1,30 @@
+[package]
+name = "loghub-hub"
+description = "Loghub hub: central server storing logs and metrics"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "loghub_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loghub-hub"
+path = "src/main.rs"
+
+[dependencies]
+loghub-mask = { path = "../mask" }
+loghub-proto = { path = "../proto" }
+loghub-tls = { path = "../tls" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+loghub-collector = { path = "../collector" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
