@@ -12,7 +12,7 @@ tokio = "1.54"
 axum = "0.8.9"
 axum-server = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = "0.30"
 rcgen = "0.14"
 bollard = "0.21.1"
