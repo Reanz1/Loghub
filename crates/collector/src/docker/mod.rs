@@ -33,7 +33,7 @@ mod metrics;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
@@ -357,7 +357,6 @@ fn new_ticker(secs: u32) -> Interval {
     t
 }
 
-/// Container id and source info from a list entry; `None` without id or name.
 /// Compose renames the old container aside to `<12 hex>_<name>` while it
 /// recreates a service. Such a container is not a source of its own.
 fn is_compose_aside(name: &str, labels: Option<&HashMap<String, String>>) -> bool {
@@ -370,6 +369,7 @@ fn is_compose_aside(name: &str, labels: Option<&HashMap<String, String>>) -> boo
         && labels.is_some_and(|l| l.contains_key(STACK_LABEL))
 }
 
+/// Container id and source info from a list entry; `None` without id or name.
 fn summary_info(c: &ContainerSummary) -> Option<(String, SourceInfo)> {
     let id = c.id.clone()?;
     // Legacy links add aliases like `/other/alias`; the real name has one `/`.
@@ -402,12 +402,6 @@ fn summary_info(c: &ContainerSummary) -> Option<(String, SourceInfo)> {
         state,
     };
     Some((id, info))
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[cfg(test)]

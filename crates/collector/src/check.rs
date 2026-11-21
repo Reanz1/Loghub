@@ -8,8 +8,7 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::docker::DockerSource;
-use crate::host::hostname;
-use crate::link::{self, LinkConfig, LinkError};
+use crate::link::{self, LinkError};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const LOG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,6 +73,27 @@ pub async fn run(cfg: &Config) -> Report {
     Report::new(checks)
 }
 
+/// Runs one Docker call under `STEP_TIMEOUT`. On error or timeout pushes a
+/// `Fail` item for "docker" and returns `Err(())`.
+async fn step<T, E: std::fmt::Display>(
+    out: &mut Vec<Item>,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    err_detail: impl FnOnce(E) -> String,
+    timeout_detail: &str,
+) -> Result<T, ()> {
+    match tokio::time::timeout(STEP_TIMEOUT, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            out.push(item("docker", Status::Fail, err_detail(e)));
+            Err(())
+        }
+        Err(_) => {
+            out.push(item("docker", Status::Fail, timeout_detail));
+            Err(())
+        }
+    }
+}
+
 async fn docker_checks(cfg: &Config, out: &mut Vec<Item>) {
     let source = match DockerSource::connect(cfg.docker_host.as_deref()) {
         Ok(s) => s,
@@ -82,41 +102,36 @@ async fn docker_checks(cfg: &Config, out: &mut Vec<Item>) {
             return;
         }
     };
-    let docker =
-        match tokio::time::timeout(STEP_TIMEOUT, source.client().clone().negotiate_version()).await
-        {
-            Ok(Ok(d)) => d,
-            Ok(Err(e)) => {
-                out.push(item("docker", Status::Fail, format!("unreachable: {e}")));
-                return;
-            }
-            Err(_) => {
-                out.push(item("docker", Status::Fail, "unreachable: timed out"));
-                return;
-            }
-        };
-    let version = match tokio::time::timeout(STEP_TIMEOUT, docker.version()).await {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => {
-            out.push(item("docker", Status::Fail, format!("version failed: {e}")));
-            return;
-        }
-        Err(_) => {
-            out.push(item("docker", Status::Fail, "version timed out"));
-            return;
-        }
+    let Ok(docker) = step(
+        out,
+        source.client().clone().negotiate_version(),
+        |e| format!("unreachable: {e}"),
+        "unreachable: timed out",
+    )
+    .await
+    else {
+        return;
+    };
+    let Ok(version) = step(
+        out,
+        docker.version(),
+        |e| format!("version failed: {e}"),
+        "version timed out",
+    )
+    .await
+    else {
+        return;
     };
     let opts = ListContainersOptionsBuilder::default().all(true).build();
-    let list = match tokio::time::timeout(STEP_TIMEOUT, docker.list_containers(Some(opts))).await {
-        Ok(Ok(l)) => l,
-        Ok(Err(e)) => {
-            out.push(item("docker", Status::Fail, format!("list failed: {e}")));
-            return;
-        }
-        Err(_) => {
-            out.push(item("docker", Status::Fail, "list timed out"));
-            return;
-        }
+    let Ok(list) = step(
+        out,
+        docker.list_containers(Some(opts)),
+        |e| format!("list failed: {e}"),
+        "list timed out",
+    )
+    .await
+    else {
+        return;
     };
     out.push(item(
         "docker",
@@ -153,12 +168,7 @@ async fn docker_checks(cfg: &Config, out: &mut Vec<Item>) {
 }
 
 async fn hub_check(cfg: &Config) -> Item {
-    let lc = LinkConfig {
-        hub_url: cfg.hub_url.clone(),
-        token: cfg.token.clone(),
-        pin: cfg.fingerprint,
-        hostname: hostname(),
-    };
+    let lc = cfg.link_config();
     let target = format!(
         "{}:{}",
         cfg.hub_url.host_str().unwrap_or("?"),

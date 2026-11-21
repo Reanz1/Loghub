@@ -12,8 +12,9 @@ use tokio::time::MissedTickBehavior;
 use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::docker::{DockerSource, SourceEvent};
-use crate::host::{HostSampler, hostname};
+use crate::host::HostSampler;
 use crate::link::{self, LinkConfig, LinkError};
+use crate::lock;
 use crate::outbox::Outbox;
 use crate::positions::Positions;
 
@@ -26,10 +27,6 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_CONFIG: u8 = 2;
 pub const EXIT_REJECTED: u8 = 3;
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 /// Masks `line.text` (state per source key), then buffers it. Nothing reaches
 /// the outbox unmasked.
@@ -134,12 +131,7 @@ pub async fn run(cfg: Config) -> u8 {
     let (ev_tx, mut ev_rx) = mpsc::channel(1024);
 
     let docker_task = tokio::spawn(source.run(ev_tx, interval_rx, positions.clone()));
-    let link_cfg = LinkConfig {
-        hub_url: cfg.hub_url.clone(),
-        token: cfg.token.clone(),
-        pin: cfg.fingerprint,
-        hostname: hostname(),
-    };
+    let link_cfg = cfg.link_config();
     let mut link_task = tokio::spawn(link_loop(
         link_cfg,
         outbox.clone(),

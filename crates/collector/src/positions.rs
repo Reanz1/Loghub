@@ -46,6 +46,7 @@ impl Positions {
     }
 
     /// Whether a line of `key` at `ts_ns` is new; records it as sent if so.
+    #[cfg(test)]
     pub fn should_emit(&mut self, key: &str, ts_ns: i64) -> bool {
         let new = self.is_new(key, ts_ns);
         if new {

@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use futures_util::future::join_all;
 use loghub_proto::ContainerMetrics;
 
-use super::now_ms;
+use crate::now_ms;
 use crate::stats::{CpuSample, cpu_percent, mem_percent, mem_used};
 
 const STATS_TIMEOUT: Duration = Duration::from_secs(5);

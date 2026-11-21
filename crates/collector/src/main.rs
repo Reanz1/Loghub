@@ -13,7 +13,7 @@ fn load_config(path: Option<PathBuf>) -> Result<Config, ExitCode> {
     let path = path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
     Config::load(&path, explicit, |k| std::env::var(k).ok()).map_err(|e| {
         eprintln!("error: {e}");
-        ExitCode::from(2)
+        ExitCode::from(run::EXIT_CONFIG)
     })
 }
 
@@ -43,7 +43,11 @@ async fn main() -> ExitCode {
                 } else {
                     print!("{}", report.text());
                 }
-                ExitCode::from(if report.ok { 0 } else { 1 })
+                ExitCode::from(if report.ok {
+                    run::EXIT_OK
+                } else {
+                    run::EXIT_FAILURE
+                })
             }
             Err(code) => code,
         },

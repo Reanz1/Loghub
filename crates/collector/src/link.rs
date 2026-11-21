@@ -21,6 +21,7 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
+use crate::lock;
 use crate::outbox::Outbox;
 
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,6 +60,14 @@ impl std::error::Error for LinkError {}
 
 fn transport(e: impl fmt::Display) -> LinkError {
     LinkError::Transport(e.to_string())
+}
+
+fn hub_error(code: String, message: String) -> LinkError {
+    if code == "protocol_unsupported" {
+        LinkError::Rejected(format!("{code}: {message}"))
+    } else {
+        LinkError::Transport(format!("hub error {code}: {message}"))
+    }
 }
 
 fn classify_connect(e: WsError) -> LinkError {
@@ -128,23 +137,21 @@ async fn open(cfg: &LinkConfig) -> Result<Ws, LinkError> {
     Ok(ws)
 }
 
-/// Connects, sends `Hello`, waits for `Welcome`, closes. Returns the host id.
-/// Never touches the outbox. Used by `check`.
-pub async fn probe(cfg: &LinkConfig) -> Result<String, LinkError> {
-    let mut ws = open(cfg).await?;
+/// Waits (up to `WELCOME_TIMEOUT`) for `Welcome`, passing any earlier `Config`
+/// push to `on_config`. Returns the host id.
+async fn await_welcome(
+    ws: &mut Ws,
+    mut on_config: impl FnMut(CollectorConfig),
+) -> Result<String, LinkError> {
     let welcome = async {
         loop {
             match ws.next().await {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
                     Ok(HubMsg::Welcome { host_id }) => return Ok(host_id),
                     Ok(HubMsg::Error { code, message }) => {
-                        return Err(if code == "protocol_unsupported" {
-                            LinkError::Rejected(format!("{code}: {message}"))
-                        } else {
-                            LinkError::Transport(format!("hub error {code}: {message}"))
-                        });
+                        return Err(hub_error(code, message));
                     }
-                    Ok(HubMsg::Config { .. }) => {}
+                    Ok(HubMsg::Config { config }) => on_config(config),
                     Err(e) => return Err(transport(format!("bad hub message: {e}"))),
                 },
                 Some(Ok(Message::Close(_))) | None => {
@@ -155,9 +162,16 @@ pub async fn probe(cfg: &LinkConfig) -> Result<String, LinkError> {
             }
         }
     };
-    let host_id = tokio::time::timeout(WELCOME_TIMEOUT, welcome)
+    tokio::time::timeout(WELCOME_TIMEOUT, welcome)
         .await
-        .map_err(|_| LinkError::Transport("no welcome within 10 s".into()))??;
+        .map_err(|_| LinkError::Transport("no welcome within 10 s".into()))?
+}
+
+/// Connects, sends `Hello`, waits for `Welcome`, closes. Returns the host id.
+/// Never touches the outbox. Used by `check`.
+pub async fn probe(cfg: &LinkConfig) -> Result<String, LinkError> {
+    let mut ws = open(cfg).await?;
+    let host_id = await_welcome(&mut ws, |_| {}).await?;
     let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
     Ok(host_id)
 }
@@ -177,35 +191,10 @@ pub async fn run(
 ) -> Result<(), LinkError> {
     let mut ws = open(cfg).await?;
 
-    // Wait for Welcome.
-    let welcome = async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(t))) => match serde_json::from_str::<HubMsg>(&t) {
-                    Ok(HubMsg::Welcome { host_id }) => return Ok(host_id),
-                    Ok(HubMsg::Error { code, message }) => {
-                        return Err(if code == "protocol_unsupported" {
-                            LinkError::Rejected(format!("{code}: {message}"))
-                        } else {
-                            LinkError::Transport(format!("hub error {code}: {message}"))
-                        });
-                    }
-                    Ok(HubMsg::Config { config }) => {
-                        let _ = config_tx.send(config);
-                    }
-                    Err(e) => return Err(transport(format!("bad hub message: {e}"))),
-                },
-                Some(Ok(Message::Close(_))) | None => {
-                    return Err(LinkError::Transport("closed before welcome".into()));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(transport(e)),
-            }
-        }
-    };
-    let host_id = tokio::time::timeout(WELCOME_TIMEOUT, welcome)
-        .await
-        .map_err(|_| LinkError::Transport("no welcome within 10 s".into()))??;
+    let host_id = await_welcome(&mut ws, |c| {
+        let _ = config_tx.send(c);
+    })
+    .await?;
     tracing::info!(host_id = %host_id, "hub accepted collector");
 
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
@@ -218,11 +207,7 @@ pub async fn run(
                         let _ = config_tx.send(config);
                     }
                     Ok(HubMsg::Error { code, message }) => {
-                        return Err(if code == "protocol_unsupported" {
-                            LinkError::Rejected(format!("{code}: {message}"))
-                        } else {
-                            LinkError::Transport(format!("hub error {code}: {message}"))
-                        });
+                        return Err(hub_error(code, message));
                     }
                     Ok(HubMsg::Welcome { .. }) => {}
                     Err(e) => tracing::warn!("ignoring bad hub message: {e}"),
@@ -246,7 +231,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (msgs, more) = {
-        let mut o = outbox.lock().unwrap_or_else(|p| p.into_inner());
+        let mut o = lock(outbox);
         let msgs = o.drain(BATCH_LINES);
         (msgs, !o.is_empty())
     };
@@ -266,10 +251,7 @@ where
                 })
                 .sum();
             if lost > 0 {
-                outbox
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .restore_dropped(lost);
+                lock(outbox).restore_dropped(lost);
             }
             return Err(e);
         }

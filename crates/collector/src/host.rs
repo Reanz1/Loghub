@@ -1,7 +1,5 @@
 //! Host CPU and memory sampling.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use loghub_proto::HostMetrics;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -42,10 +40,7 @@ impl HostSampler {
         } else {
             (used as f64 / total as f64 * 100.0) as f32
         };
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let ts_ms = crate::now_ms();
         HostMetrics {
             ts_ms,
             cpu_pct: clamp_pct(self.sys.global_cpu_usage()),

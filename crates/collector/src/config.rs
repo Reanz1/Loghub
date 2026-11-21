@@ -8,6 +8,9 @@ use loghub_tls::Fingerprint;
 use serde::Deserialize;
 use url::Url;
 
+use crate::host::hostname;
+use crate::link::LinkConfig;
+
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/loghub/collector.toml";
 const DEFAULT_STATE_DIR: &str = "/var/lib/loghub-collector";
 const DEFAULT_ALLOW: &str = "/var/log";
@@ -65,6 +68,16 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
+    /// Hub link settings derived from this config.
+    pub fn link_config(&self) -> LinkConfig {
+        LinkConfig {
+            hub_url: self.hub_url.clone(),
+            token: self.token.clone(),
+            pin: self.fingerprint,
+            hostname: hostname(),
+        }
+    }
+
     /// Reads `path` (a missing file is fine unless `explicit`), then applies
     /// env overrides read through `env`. Non-empty env values win.
     pub fn load(

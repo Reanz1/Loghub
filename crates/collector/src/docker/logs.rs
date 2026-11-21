@@ -11,9 +11,11 @@ use loghub_proto::{LogLine, Stream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use super::{SourceEvent, now_ms};
+use super::SourceEvent;
 use crate::level;
 use crate::line::{LineBuf, sanitize, split_docker_ts};
+use crate::lock;
+use crate::now_ms;
 use crate::positions::Positions;
 
 /// Lines of history read for a container without a saved position.
@@ -86,10 +88,6 @@ pub(super) async fn driver(docker: &Docker, id: &str) -> String {
         .ok()
         .and_then(|i| i.host_config?.log_config?.typ)
         .unwrap_or_else(|| "unknown".into())
-}
-
-fn lock(p: &Mutex<Positions>) -> std::sync::MutexGuard<'_, Positions> {
-    p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct LogReader {
