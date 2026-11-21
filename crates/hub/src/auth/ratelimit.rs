@@ -12,10 +12,46 @@ use std::time::{Duration, Instant};
 /// Failures allowed per window; the next attempt is refused.
 pub const MAX_FAILURES: usize = 5;
 pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Most tracked clients; when full, the least recently failing is evicted.
+pub const MAX_BUCKETS: usize = 10_000;
+/// Minimum gap between full sweeps of stale buckets.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub struct LoginLimiter {
+    inner: Mutex<Inner>,
+    max_buckets: usize,
+}
 
 #[derive(Debug, Default)]
-pub struct LoginLimiter {
-    failures: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+struct Inner {
+    buckets: HashMap<IpAddr, VecDeque<Instant>>,
+    last_sweep: Option<Instant>,
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        LoginLimiter::with_max_buckets(MAX_BUCKETS)
+    }
+}
+
+fn prune(q: &mut VecDeque<Instant>, now: Instant) {
+    while q
+        .front()
+        .is_some_and(|&t| now.saturating_duration_since(t) >= WINDOW)
+    {
+        q.pop_front();
+    }
+}
+
+impl Inner {
+    fn sweep(&mut self, now: Instant) {
+        self.buckets.retain(|_, q| {
+            prune(q, now);
+            !q.is_empty()
+        });
+        self.last_sweep = Some(now);
+    }
 }
 
 /// Proof of a recorded attempt; pass it to [`LoginLimiter::forgive`].
@@ -45,6 +81,14 @@ impl LoginLimiter {
         LoginLimiter::default()
     }
 
+    /// A limiter tracking at most `max_buckets` clients (at least one).
+    pub fn with_max_buckets(max_buckets: usize) -> LoginLimiter {
+        LoginLimiter {
+            inner: Mutex::new(Inner::default()),
+            max_buckets: max_buckets.max(1),
+        }
+    }
+
     /// Records an attempt from `ip`, or returns how long until the next one
     /// is allowed (at least one second).
     pub fn attempt(&self, ip: IpAddr) -> Result<Attempt, Duration> {
@@ -53,18 +97,28 @@ impl LoginLimiter {
 
     pub fn attempt_at(&self, ip: IpAddr, now: Instant) -> Result<Attempt, Duration> {
         let key = key(ip);
-        let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        // Prune every bucket so memory stays bounded by the window.
-        map.retain(|_, q| {
-            while q
-                .front()
-                .is_some_and(|&t| now.saturating_duration_since(t) >= WINDOW)
-            {
-                q.pop_front();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .last_sweep
+            .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_EVERY)
+        {
+            inner.sweep(now);
+        }
+        if !inner.buckets.contains_key(&key) && inner.buckets.len() >= self.max_buckets {
+            inner.sweep(now);
+            if inner.buckets.len() >= self.max_buckets {
+                let victim = inner
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| *k);
+                if let Some(v) = victim {
+                    inner.buckets.remove(&v);
+                }
             }
-            !q.is_empty()
-        });
-        let q = map.entry(key).or_default();
+        }
+        let q = inner.buckets.entry(key).or_default();
+        prune(q, now);
         if q.len() >= MAX_FAILURES {
             let oldest = q[0];
             let wait = (oldest + WINDOW).saturating_duration_since(now);
@@ -77,20 +131,35 @@ impl LoginLimiter {
 
     /// Removes the failure recorded by `attempt` (it was not a failed guess).
     pub fn forgive(&self, attempt: Attempt) {
-        let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(q) = map.get_mut(&attempt.key) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = inner.buckets.get_mut(&attempt.key) {
             if let Some(i) = q.iter().rposition(|&t| t == attempt.at) {
                 q.remove(i);
             }
             if q.is_empty() {
-                map.remove(&attempt.key);
+                inner.buckets.remove(&attempt.key);
             }
         }
     }
 
     #[cfg(test)]
     fn buckets(&self) -> usize {
-        self.failures.lock().unwrap().len()
+        self.inner.lock().unwrap().buckets.len()
+    }
+
+    #[cfg(test)]
+    fn has(&self, ip: IpAddr) -> bool {
+        self.inner.lock().unwrap().buckets.contains_key(&key(ip))
+    }
+
+    #[cfg(test)]
+    fn len_of(&self, ip: IpAddr) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .buckets
+            .get(&key(ip))
+            .map_or(0, VecDeque::len)
     }
 }
 
@@ -146,15 +215,66 @@ mod tests {
         assert!(l.attempt_at(A, t0 + Duration::from_secs(12)).is_err());
     }
 
+    const C: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 3));
+    const D: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 4));
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
     #[test]
-    fn prunes_stale_buckets() {
+    fn full_sweep_at_most_once_per_minute() {
         let l = LoginLimiter::new();
         let t0 = Instant::now();
         let _ = l.attempt_at(A, t0).unwrap();
-        let _ = l.attempt_at(B, t0).unwrap();
+        // Sweeps (nothing stale yet) and restarts the sweep clock.
+        let _ = l.attempt_at(C, t0 + WINDOW - secs(10)).unwrap();
+        // A is stale now, but the last sweep was only 11 s ago.
+        let _ = l.attempt_at(B, t0 + WINDOW + secs(1)).unwrap();
+        assert!(l.has(A));
+        assert_eq!(l.buckets(), 3);
+        // A minute after the last sweep, the next check sweeps A away.
+        let _ = l.attempt_at(B, t0 + WINDOW + secs(51)).unwrap();
+        assert!(!l.has(A));
         assert_eq!(l.buckets(), 2);
-        let _ = l.attempt_at(B, t0 + WINDOW).unwrap();
-        assert_eq!(l.buckets(), 1);
+    }
+
+    #[test]
+    fn current_bucket_pruned_on_every_check() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let _ = l.attempt_at(A, t0).unwrap();
+        }
+        let _ = l.attempt_at(B, t0 + WINDOW - secs(5)).unwrap();
+        // No full sweep is due, but A's own stale entries are dropped.
+        let _ = l.attempt_at(A, t0 + WINDOW).unwrap();
+        assert_eq!(l.len_of(A), 1);
+    }
+
+    #[test]
+    fn bucket_cap_evicts_oldest_newest_entry() {
+        let l = LoginLimiter::with_max_buckets(3);
+        let t0 = Instant::now();
+        let _ = l.attempt_at(A, t0).unwrap();
+        let _ = l.attempt_at(B, t0 + secs(1)).unwrap();
+        let _ = l.attempt_at(C, t0 + secs(2)).unwrap();
+        // A is refreshed, so B now has the oldest newest entry.
+        let _ = l.attempt_at(A, t0 + secs(3)).unwrap();
+        let _ = l.attempt_at(D, t0 + secs(4)).unwrap();
+        assert_eq!(l.buckets(), 3);
+        assert!(l.has(A) && l.has(C) && l.has(D));
+        assert!(!l.has(B));
+        // Existing keys never trigger eviction.
+        let _ = l.attempt_at(C, t0 + secs(5)).unwrap();
+        assert_eq!(l.buckets(), 3);
+        assert!(l.has(A));
+    }
+
+    #[test]
+    fn default_cap_is_10k() {
+        assert_eq!(LoginLimiter::new().max_buckets, MAX_BUCKETS);
+        assert_eq!(MAX_BUCKETS, 10_000);
     }
 
     #[test]

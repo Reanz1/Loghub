@@ -24,9 +24,9 @@ pub const ABSOLUTE_MS: i64 = 30 * DAY_MS;
 /// Minimum gap between touches, to avoid a DB write on every request.
 const TOUCH_EVERY_MS: i64 = 60_000;
 
-/// An authenticated admin session. Extract it in handlers behind
-/// [`require_session`]; used without that layer it only authenticates and
-/// does not check CSRF.
+/// An authenticated admin session. Only [`require_session`] produces one:
+/// extracting it on a route without that layer always fails closed with
+/// `401 {"error":"unauthorized"}`.
 #[derive(Clone)]
 pub struct Session {
     pub csrf: String,
@@ -39,17 +39,15 @@ impl std::fmt::Debug for Session {
     }
 }
 
-impl FromRequestParts<AppState> for Session {
+impl<S: Send + Sync> FromRequestParts<S> for Session {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Response> {
-        if let Some(s) = parts.extensions.get::<Session>() {
-            return Ok(s.clone());
-        }
-        match lookup(st, &parts.headers).await? {
-            Some(f) => Ok(f.session),
-            None => Err(unauthorized()),
-        }
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        parts
+            .extensions
+            .get::<Session>()
+            .cloned()
+            .ok_or_else(unauthorized)
     }
 }
 

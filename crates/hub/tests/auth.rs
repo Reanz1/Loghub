@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware;
-use axum::routing::post;
+use axum::routing::get;
 use loghub_hub::auth::{self, Session};
 use loghub_hub::crypto::tokens;
 use loghub_hub::state::AppState;
@@ -24,15 +24,18 @@ fn new_state() -> AppState {
     AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()))
 }
 
-/// Auth routes plus one protected test-only route.
+async fn pong(s: Session) -> &'static str {
+    assert!(!s.csrf.is_empty());
+    "pong"
+}
+
+/// Auth routes plus test-only routes: `/api/v1/ping` (all methods) behind
+/// `require_session`, and `/api/v1/unlayered` using `Session` without it.
 fn app(state: &AppState) -> Router {
     let protected = Router::new()
         .route(
             "/api/v1/ping",
-            post(|s: Session| async move {
-                assert!(!s.csrf.is_empty());
-                "pong"
-            }),
+            get(pong).post(pong).put(pong).patch(pong).delete(pong),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -41,6 +44,7 @@ fn app(state: &AppState) -> Router {
     Router::new()
         .merge(auth::router())
         .merge(protected)
+        .route("/api/v1/unlayered", get(pong).post(pong))
         .with_state(state.clone())
 }
 
@@ -654,4 +658,104 @@ async fn malformed_json_400() {
     let b = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v, json!({"error": "bad_request"}));
+}
+
+#[tokio::test]
+async fn csrf_required_only_for_mutating_methods() {
+    let state = new_state();
+    let app = app(&state);
+    let r = setup(&app, &state).await;
+    let cookie = r.cookie();
+    let csrf = r.csrf();
+
+    let g = call(Method::GET, "/api/v1/ping")
+        .cookie(&cookie)
+        .send(&app)
+        .await;
+    assert_eq!(g.status, StatusCode::OK);
+
+    for m in [Method::PUT, Method::PATCH, Method::DELETE, Method::POST] {
+        let r = call(m.clone(), "/api/v1/ping")
+            .cookie(&cookie)
+            .send(&app)
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{m}");
+        assert_eq!(r.json, json!({"error": "csrf"}), "{m}");
+        let ok = call(m.clone(), "/api/v1/ping")
+            .cookie(&cookie)
+            .csrf(&csrf)
+            .send(&app)
+            .await;
+        assert_eq!(ok.status, StatusCode::OK, "{m}");
+    }
+
+    let anon = call(Method::GET, "/api/v1/ping").send(&app).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_extractor_fails_closed_without_layer() {
+    let state = new_state();
+    let app = app(&state);
+    let r = setup(&app, &state).await;
+    let cookie = r.cookie();
+    let csrf = r.csrf();
+    for m in [Method::GET, Method::POST] {
+        let u = call(m.clone(), "/api/v1/unlayered")
+            .cookie(&cookie)
+            .csrf(&csrf)
+            .send(&app)
+            .await;
+        assert_eq!(u.status, StatusCode::UNAUTHORIZED, "{m}");
+        assert_eq!(u.json, json!({"error": "unauthorized"}), "{m}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_setup_one_wins() {
+    let state = new_state();
+    let app = app(&state);
+    let c = code(&state);
+    let req = |user: &str, ip: [u8; 4]| {
+        call(Method::POST, "/api/v1/setup")
+            .ip(ip)
+            .json(json!({"code": c, "username": user, "password": PASSWORD}))
+    };
+    let (a, b) = tokio::join!(
+        req("alice", [10, 1, 0, 1]).send(&app),
+        req("bob", [10, 1, 0, 2]).send(&app)
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    let loser = if a.status == StatusCode::CONFLICT {
+        &a
+    } else {
+        &b
+    };
+    assert_eq!(loser.json, json!({"error": "already_set_up"}));
+    assert!(loser.headers.get(header::SET_COOKIE).is_none());
+    let winner = if a.status == StatusCode::CREATED {
+        "alice"
+    } else {
+        "bob"
+    };
+    assert_eq!(state.store.admin().unwrap().unwrap().username, winner);
+    assert_eq!(state.current_setup_code(), None);
+}
+
+#[tokio::test]
+async fn setup_code_cleared_when_admin_already_exists() {
+    let state = new_state();
+    let app = app(&state);
+    let c = code(&state);
+    // An admin appears behind the hub's back (e.g. a concurrent setup).
+    state.store.create_admin("other", "$argon2id$x").unwrap();
+    let r = call(Method::POST, "/api/v1/setup")
+        .json(json!({"code": c, "username": "admin", "password": PASSWORD}))
+        .send(&app)
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json, json!({"error": "already_set_up"}));
+    assert_eq!(state.current_setup_code(), None);
 }

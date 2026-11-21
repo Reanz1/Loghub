@@ -127,8 +127,24 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let _permit = ARGON2_SLOTS.acquire().await.map_err(internal)?;
-    tokio::task::spawn_blocking(f).await.map_err(internal)
+    job_with_permit(&ARGON2_SLOTS, f).await
+}
+
+/// Runs `f` on the blocking pool while holding a permit of `slots`. The
+/// permit moves into the job, so dropping the request (client disconnect)
+/// cannot free it while Argon2 is still running.
+async fn job_with_permit<R, F>(slots: &'static Semaphore, f: F) -> Result<R, Response>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = slots.acquire().await.map_err(internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(internal)
 }
 
 /// Argon2id PHC string with the crate defaults and a random salt.
@@ -256,6 +272,32 @@ mod tests {
             real.hash.unwrap().as_bytes().len()
         );
         assert!(Argon2::default().verify_password(b"x", DUMMY_HASH).is_err());
+    }
+
+    #[tokio::test]
+    async fn argon2_permit_held_until_job_ends_even_if_request_dropped() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let task = tokio::spawn(job_with_permit(&SLOTS, move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // The client goes away: the handler future is dropped mid-job.
+        task.abort();
+        let _ = task.await;
+        assert_eq!(SLOTS.available_permits(), 0, "permit freed while job runs");
+        release_tx.send(()).unwrap();
+        for _ in 0..500 {
+            if SLOTS.available_permits() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("permit not returned after the job finished");
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub(crate) async fn setup(
     match store::blocking(st.store.clone(), move |s| s.create_admin(&username, &hash)).await {
         Ok(()) => {}
         Err(StoreError::AlreadyExists) => {
+            // Setup is over either way; the code must not stay usable.
+            *st.setup_code.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(error(StatusCode::CONFLICT, "already_set_up"));
         }
         Err(e) => return Err(internal(e)),
