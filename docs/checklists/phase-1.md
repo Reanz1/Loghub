@@ -9,8 +9,11 @@ them with your own.
 - [ ] Run the hub (binary or image, see the README). Note the two lines it
       prints on first start: `loghub: tls fingerprint: sha256:...` and
       `loghub: setup code: XXXX-XXXX`.
-- [ ] Open `https://192.0.2.10:8443`, accept the browser warning once, enter
-      the setup code and choose an admin password.
+- [ ] Open `https://192.0.2.10:8443`. Before entering anything, open the
+      browser's certificate details for the page and compare its SHA-256
+      fingerprint with the printed `loghub: tls fingerprint:` line. Only if
+      they match, accept the warning, enter the setup code and choose an
+      admin password.
 
 ## 2. Proxmox API token (read-only)
 
@@ -44,8 +47,10 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
       Proxmox node.
 - [ ] Compare that fingerprint with the one in the Proxmox web UI (Node ->
       System -> Certificates), then press **Trust this certificate** and
-      **Save**.
-- [ ] The dashboard lists your guests with CPU and RAM within a minute.
+      **Save**. (Save is refused until a fingerprint is pinned.)
+- [ ] Within a minute the form shows "Last poll OK at ..." and the dashboard
+      lists your guests with CPU and RAM. A failure shows "Last poll failed:"
+      with the reason.
 
 ## 4. Enrol one guest in systemd mode
 
@@ -64,8 +69,8 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
 - [ ] Add another collector and copy the Docker Compose snippet.
 - [ ] On the Docker guest, build or load `loghub-collector:dev`
       (`deploy/collector/Dockerfile`), save the snippet as `compose.yaml`, and
-      set `group_add` to the Docker socket's group id:
-      `getent group docker | cut -d: -f3`.
+      replace `<DOCKER_GID>` under `group_add` with the Docker socket's group
+      id: `getent group docker | cut -d: -f3`.
 - [ ] `docker compose up -d`; the collector shows **online** and the
       dashboard lists that guest's containers as sources.
 - [ ] Open a container: its log lines appear live.
@@ -92,10 +97,12 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
 ## 8. Revoke a collector
 
 - [ ] Settings -> Sources -> Collectors -> **Remove** on one collector.
-- [ ] On that guest, `journalctl -u loghub-collector` (systemd) or
-      `docker logs loghub-collector` (Docker) shows the hub rejected it, and
-      the process exits with **code 3** (`systemctl status` shows
-      `status=3`; the unit does not restart it).
+- [ ] systemd mode: `journalctl -u loghub-collector` shows the hub rejected
+      it, and `systemctl status loghub-collector` shows `status=3`; the unit
+      does not restart it.
+- [ ] Docker mode: `docker logs loghub-collector` shows the rejection. With
+      `restart: on-failure:5` the container is retried five times, then
+      `docker ps -a` shows it `Exited (3)` and it stays stopped.
 
 ## 9. Look and security settings
 
@@ -105,6 +112,14 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
 - [ ] Settings -> Appearance -> **Style**: switch between **Papercraft** and
       **Minimal**; the dashboard changes at once and the choice survives a
       reload.
+
+## 10. Storage
+
+- [ ] The hub's data lives in `<data-dir>/loghub.db` (plus `-wal` and
+      `-shm`). Note its size with `du -h <data-dir>`.
+- [ ] The database grows with your logs. Phase 1 deletes log lines older
+      than 7 days, once an hour; there is no size cap yet (it arrives in
+      phase 2). Check `du -h` again after a few days.
 
 ## Done
 
