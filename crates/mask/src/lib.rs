@@ -106,8 +106,7 @@ impl std::error::Error for MaskError {}
 /// Per-source state: whether the previous lines opened a private-key block.
 #[derive(Debug, Default)]
 pub struct BlockState {
-    in_key: bool,
-    body_lines: usize,
+    key_body_lines: Option<usize>,
 }
 
 struct Rule {
@@ -123,7 +122,7 @@ pub struct Masker {
 
 impl Masker {
     pub fn builtin() -> Masker {
-        Self::build(builtin_rules(), usize::MAX).expect("built-in mask rules compile")
+        Self::with_custom(&[]).expect("built-in mask rules compile")
     }
 
     /// Built-in rules plus the given custom rules.
@@ -190,46 +189,33 @@ impl Masker {
         ranges.sort_unstable();
         let mut out = String::with_capacity(line.len());
         let mut pos = 0;
-        let mut cur: Option<(usize, usize)> = None;
         for (s, e) in ranges {
-            match cur {
-                Some((cs, ce)) if s < ce => cur = Some((cs, ce.max(e))),
-                Some((cs, ce)) => {
-                    push_masked(&mut out, line, &mut pos, cs, ce);
-                    cur = Some((s, e));
-                }
-                None => cur = Some((s, e)),
+            if s >= pos {
+                out.push_str(&line[pos..s]);
+                out.push_str(MARKER);
             }
-        }
-        if let Some((cs, ce)) = cur {
-            push_masked(&mut out, line, &mut pos, cs, ce);
+            pos = pos.max(e);
         }
         out.push_str(&line[pos..]);
         Cow::Owned(out)
     }
 }
 
-fn push_masked(out: &mut String, line: &str, pos: &mut usize, start: usize, end: usize) {
-    out.push_str(&line[*pos..start]);
-    out.push_str(MARKER);
-    *pos = end;
-}
-
 /// Track private-key blocks. Pushes ranges to mask; returns true when the
 /// whole line is key body and must become just the marker.
 fn pem_ranges(state: &mut BlockState, line: &str, ranges: &mut Vec<(usize, usize)>) -> bool {
     let mut pos = 0;
-    if state.in_key {
+    if let Some(body_lines) = state.key_body_lines {
         match PEM_END.find(line) {
-            None if state.body_lines < MAX_KEY_BODY_LINES => {
-                state.body_lines += 1;
+            None if body_lines < MAX_KEY_BODY_LINES => {
+                state.key_body_lines = Some(body_lines + 1);
                 return true;
             }
             // Fail-safe bound: give up on a block that never ends.
-            None => state.in_key = false,
+            None => state.key_body_lines = None,
             Some(e) => {
                 ranges.push((0, e.start()));
-                state.in_key = false;
+                state.key_body_lines = None;
                 pos = e.end();
             }
         }
@@ -245,8 +231,7 @@ fn pem_ranges(state: &mut BlockState, line: &str, ranges: &mut Vec<(usize, usize
             }
             None => {
                 ranges.push((b.end(), line.len()));
-                state.in_key = true;
-                state.body_lines = 0;
+                state.key_body_lines = Some(0);
                 break;
             }
         }
@@ -259,14 +244,8 @@ pub fn clamp_len(s: &str) -> Cow<'_, str> {
     if s.len() <= MAX_LINE_BYTES {
         return Cow::Borrowed(s);
     }
-    let mut cut = MAX_LINE_BYTES;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = String::with_capacity(cut + TRUNCATED_SUFFIX.len());
-    out.push_str(&s[..cut]);
-    out.push_str(TRUNCATED_SUFFIX);
-    Cow::Owned(out)
+    let cut = s.floor_char_boundary(MAX_LINE_BYTES);
+    Cow::Owned([&s[..cut], TRUNCATED_SUFFIX].concat())
 }
 
 #[cfg(test)]
