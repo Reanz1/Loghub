@@ -21,7 +21,8 @@ use crate::store::CollectorId;
 
 /// A pending connection still open after this long is promoted.
 pub const PROMOTE_AFTER: Duration = Duration::from_secs(1);
-/// Pending connections kept per collector; the oldest is closed beyond this.
+/// Connections kept per collector; beyond this the oldest pending one is
+/// closed (the promoted one never is).
 const MAX_PER_COLLECTOR: usize = 4;
 
 /// What the hub knows about a live (promoted) connection.
@@ -91,8 +92,12 @@ impl Registry {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut map = self.lock();
         let list = map.entry(id.clone()).or_default();
+        // Evict the oldest pending connection, never the live one.
         while list.len() >= MAX_PER_COLLECTOR {
-            list.remove(0).close("too many connections");
+            let Some(i) = list.iter().position(|c| !c.promoted) else {
+                break;
+            };
+            list.remove(i).close("too many connections");
         }
         list.push(Conn {
             conn_id,
@@ -227,6 +232,23 @@ mod tests {
         // `a` disconnecting late does not remove `b`.
         reg.disconnect(&id("c1"), a.conn_id);
         assert!(reg.online(&id("c1")));
+    }
+
+    #[test]
+    fn cap_never_evicts_the_promoted_connection() {
+        let reg = Registry::new();
+        let mut live = reg.connect(&id("c1"), "v", "c", 1);
+        reg.promote(&id("c1"), live.conn_id);
+        let mut pending: Vec<_> = (0..MAX_PER_COLLECTOR)
+            .map(|_| reg.connect(&id("c1"), "v", "c", 2))
+            .collect();
+        assert!(!closed(&mut live), "promoted connection evicted");
+        assert!(reg.online(&id("c1")));
+        assert_eq!(reg.info(&id("c1")).unwrap().connected_ms, 1);
+        assert!(closed(&mut pending[0]), "oldest pending evicted");
+        for p in &mut pending[1..] {
+            assert!(!closed(p));
+        }
     }
 
     #[test]

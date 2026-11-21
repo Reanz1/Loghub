@@ -252,7 +252,8 @@ impl Running {
 }
 
 fn spawn_run(cfg: LinkConfig) -> Running {
-    let outbox = Arc::new(Mutex::new(Outbox::new(1 << 20)));
+    // Large enough that no test line is dropped by the outbox itself.
+    let outbox = Arc::new(Mutex::new(Outbox::new(64 << 20)));
     let notify = Arc::new(Notify::new());
     let (config_tx, config_rx) = watch::channel(CollectorConfig {
         sample_interval_s: 0,
@@ -325,6 +326,7 @@ async fn source_id(st: &Arc<dyn Store>, host: &HostId, key: &str) -> Option<Sour
 async fn wait_lines(hub: &Hub, host: &HostId, key: &str, n: usize) -> Vec<StoredLine> {
     let st = hub.store();
     let start = Instant::now();
+    let mut have = 0;
     while start.elapsed() < WAIT {
         if let Some(sid) = source_id(&st, host, key).await {
             let got = store::blocking(st.clone(), move |s| s.logs_before(sid, None, 1000))
@@ -333,10 +335,11 @@ async fn wait_lines(hub: &Hub, host: &HostId, key: &str, n: usize) -> Vec<Stored
             if got.len() >= n {
                 return got;
             }
+            have = got.len();
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("timed out waiting for {n} lines on {key}");
+    panic!("timed out waiting for {n} lines on {key} (have {have})");
 }
 
 async fn wait_online(hub: &Hub, id: &CollectorId, online: bool) {
@@ -1102,4 +1105,153 @@ async fn revoke_closes_connection() {
         )
         .await;
     assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backlog_of_500_huge_lines_all_stored() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut live = hub.state.live.subscribe();
+    let run = spawn_run(hub.link_cfg(&e.token));
+    {
+        // ESC grows to `\u001b` in JSON: 500 x 16 KiB is far over 4 MiB.
+        let mut o = run.outbox.lock().unwrap();
+        o.set_sources(vec![source("docker:big")]);
+        for i in 0..500 {
+            let mut text = format!("{i:04} ");
+            while text.len() < 16 * 1024 {
+                text.push_str("\x1b[1m");
+            }
+            text.truncate(16 * 1024);
+            o.push_line(line("docker:big", &text));
+        }
+    }
+    run.notify.notify_one();
+    let lines = wait_lines(&hub, &e.host, "docker:big", 500).await;
+    assert_eq!(lines.len(), 500);
+    for (i, l) in lines.iter().enumerate() {
+        assert!(
+            l.text.starts_with(&format!("{i:04} ")),
+            "line {i} out of order"
+        );
+        assert_eq!(l.text.len(), 16 * 1024);
+    }
+    assert!(!run.task.is_finished(), "connection was closed");
+    assert!(hub.state.registry.online(&e.collector));
+    // Every line was published once, nothing lost.
+    let mut published = 0;
+    while let Ok(ev) = live.try_recv() {
+        if let LiveEvent::Lines { lines, .. } = ev {
+            published += lines.len();
+        }
+    }
+    assert_eq!(published, 500);
+    run.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_subscriber_sees_masked_line_only() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut live = hub.state.live.subscribe();
+    let run = spawn_run(hub.link_cfg(&e.token));
+    run.set_sources(vec![source("docker:db")]);
+    run.push_line("docker:db", "db password=hunter2 ERROR x");
+    let got = tokio::time::timeout(WAIT, async {
+        loop {
+            let ev = live.recv().await.unwrap();
+            assert!(!format!("{ev:?}").contains("hunter2"), "secret published");
+            if let LiveEvent::Lines { lines, .. } = ev {
+                return lines;
+            }
+        }
+    })
+    .await
+    .expect("lines published");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "db password=•••••• ERROR x");
+    run.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pem_block_state_is_per_source() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    send(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: vec![source("docker:a"), source("docker:b")],
+        },
+    )
+    .await;
+    send(
+        &mut ws,
+        &CollectorMsg::Logs {
+            lines: vec![
+                line("docker:a", "-----BEGIN RSA PRIVATE KEY-----"),
+                line("docker:b", "plain line from b"),
+                line("docker:a", "MIIEowIBAAKCAQEAexamplekeybody"),
+            ],
+        },
+    )
+    .await;
+    let b = wait_lines(&hub, &e.host, "docker:b", 1).await;
+    assert_eq!(b[0].text, "plain line from b");
+    let a = wait_lines(&hub, &e.host, "docker:a", 2).await;
+    assert_eq!(a[1].text, "••••••");
+    assert!(!db_contains(&hub.dir, b"MIIEowIBAAKCAQEA"));
+}
+
+async fn sources_sync(hub: &Hub, ws: &mut Ws, host: &HostId, key: &str, n: usize) {
+    // Messages are handled in order: once this line is stored, the
+    // preceding Sources message has been applied.
+    send(
+        ws,
+        &CollectorMsg::Logs {
+            lines: vec![line(key, "sync")],
+        },
+    )
+    .await;
+    wait_lines(hub, host, key, n).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_capped_at_1000_per_host() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut ws = raw_session(&hub, &e.token).await;
+    let keys: Vec<String> = (0..1005).map(|i| format!("docker:s{i:04}")).collect();
+    send(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: keys.iter().map(|k| source(k)).collect(),
+        },
+    )
+    .await;
+    sources_sync(&hub, &mut ws, &e.host, "docker:s0000", 1).await;
+    let stored = hub.store().list_sources(&e.host).unwrap();
+    assert_eq!(stored.len(), 1000);
+    let stored_keys: Vec<&str> = stored.iter().map(|r| r.info.key.as_str()).collect();
+    assert!(stored_keys.contains(&"docker:s0999"));
+    assert!(!stored_keys.contains(&"docker:s1000"));
+
+    // Existing sources still update; new ones stay out.
+    let mut again: Vec<SourceInfo> = keys[..10].iter().map(|k| source(k)).collect();
+    again[0].state = SourceState::Exited;
+    again.push(source("docker:newcomer"));
+    send(&mut ws, &CollectorMsg::Sources { sources: again }).await;
+    sources_sync(&hub, &mut ws, &e.host, "docker:s0000", 2).await;
+    let stored = hub.store().list_sources(&e.host).unwrap();
+    assert_eq!(stored.len(), 1000);
+    assert!(!stored.iter().any(|r| r.info.key == "docker:newcomer"));
+    let s0 = stored
+        .iter()
+        .find(|r| r.info.key == "docker:s0000")
+        .unwrap();
+    assert_eq!(s0.info.state, SourceState::Exited);
+    assert!(hub.state.registry.online(&e.collector));
 }

@@ -9,7 +9,8 @@
 //!
 //! Never log tokens or line text here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -28,7 +29,9 @@ use loghub_proto::{
 use crate::auth::session::now_ms;
 use crate::crypto::tokens;
 use crate::state::AppState;
-use crate::store::{self, CollectorRow, HostId, Origin, SourceId, Store, StoreError, StoredLine};
+use crate::store::{
+    self, CollectorId, CollectorRow, HostId, Origin, SourceId, Store, StoreError, StoredLine,
+};
 
 pub mod registry;
 
@@ -46,22 +49,29 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Bounds the `Hello` strings kept in the store.
 const MAX_HELLO_FIELD: usize = 128;
+/// Sources kept per host; a `Sources` message beyond this is truncated.
+pub const MAX_SOURCES_PER_HOST: usize = 1000;
+/// Minimum gap between source-map refreshes caused by unknown keys.
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
 /// Setting holding the custom mask rules (`[MaskRuleSpec]`).
 pub const MASK_RULES_SETTING: &str = "mask_rules";
 
 /// Events published on [`AppState::live`] for browser sockets and pollers.
+///
+/// Payloads are `Arc<[..]>` so every subscriber shares one copy; cloning an
+/// event is cheap. Line text is already masked and clamped.
 #[derive(Clone, Debug)]
 pub enum LiveEvent {
     /// Newly stored lines of one source, oldest first.
     Lines {
         source: SourceId,
-        lines: Vec<StoredLine>,
+        lines: Arc<[StoredLine]>,
     },
     Metrics {
         host: HostId,
         origin: Origin,
         host_metrics: HostMetrics,
-        sources: Vec<(SourceId, ContainerMetrics)>,
+        sources: Arc<[(SourceId, ContainerMetrics)]>,
     },
     /// Hosts or sources were added, removed or changed.
     InventoryChanged,
@@ -193,7 +203,7 @@ async fn close_with(ws: &mut WebSocket, code: u16, reason: &'static str) {
     .await;
 }
 
-async fn finish(ws: &mut WebSocket, end: End) {
+async fn finish(ws: &mut WebSocket, collector: &CollectorId, end: End) {
     match end {
         End::Gone => {}
         End::Close(reason) => close_with(ws, close_code::NORMAL, reason).await,
@@ -202,7 +212,7 @@ async fn finish(ws: &mut WebSocket, end: End) {
             message,
             close,
         } => {
-            tracing::warn!(code, "ingest: closing collector connection");
+            tracing::warn!(collector = %collector.0, code, "ingest: closing collector connection");
             let _ = send_msg(
                 ws,
                 &HubMsg::Error {
@@ -272,13 +282,17 @@ struct Connection {
     blocks: HashMap<SourceId, BlockState>,
     promoted: bool,
     last_touch: Instant,
+    /// Last refresh of `sources` caused by an unknown key.
+    last_refresh: Option<Instant>,
+    /// The source-cap warning was logged on this connection.
+    cap_warned: bool,
 }
 
 impl Connection {
     async fn run(st: AppState, collector: CollectorRow, mut ws: WebSocket) {
         let hello = match read_hello(&mut ws).await {
             Ok(h) => h,
-            Err(end) => return finish(&mut ws, end).await,
+            Err(end) => return finish(&mut ws, &collector.id, end).await,
         };
         // Register before the store check: a DELETE racing with this
         // handshake either kicks the registration or makes the touch fail.
@@ -297,13 +311,15 @@ impl Connection {
             blocks: HashMap::new(),
             promoted: false,
             last_touch: Instant::now(),
+            last_refresh: None,
+            cap_warned: false,
         };
         let end = match conn.start(&mut ws).await {
             Ok(()) => conn.serve(&mut ws, &mut reg.rx).await,
             Err(end) => end,
         };
         st.registry.disconnect(&id, reg.conn_id);
-        finish(&mut ws, end).await;
+        finish(&mut ws, &id, end).await;
     }
 
     /// Touch, Welcome, Config, initial source map.
@@ -467,18 +483,56 @@ impl Connection {
         Ok(())
     }
 
-    /// Source ids for `keys`; refreshes the map once if any key is unknown.
+    /// Refreshes the source map if any of `keys` is unknown, at most once
+    /// per [`REFRESH_EVERY`].
     async fn resolve<'k>(
         &mut self,
         keys: impl Iterator<Item = &'k str> + Clone,
     ) -> Result<(), End> {
-        if keys.clone().any(|k| !self.sources.contains_key(k)) {
+        let due = self
+            .last_refresh
+            .is_none_or(|t| t.elapsed() >= REFRESH_EVERY);
+        if due && keys.clone().any(|k| !self.sources.contains_key(k)) {
+            self.last_refresh = Some(Instant::now());
             self.refresh_sources().await?;
         }
         Ok(())
     }
 
+    /// Keeps known sources and new ones up to [`MAX_SOURCES_PER_HOST`].
+    fn cap_sources(&mut self, sources: Vec<SourceInfo>) -> Vec<SourceInfo> {
+        let mut room = MAX_SOURCES_PER_HOST.saturating_sub(self.sources.len());
+        let mut new_keys = HashSet::new();
+        let mut ignored = 0usize;
+        let kept: Vec<SourceInfo> = sources
+            .into_iter()
+            .filter(|s| {
+                if self.sources.contains_key(&s.key) || new_keys.contains(&s.key) {
+                    return true;
+                }
+                if room == 0 {
+                    ignored += 1;
+                    return false;
+                }
+                room -= 1;
+                new_keys.insert(s.key.clone());
+                true
+            })
+            .collect();
+        if ignored > 0 && !self.cap_warned {
+            self.cap_warned = true;
+            tracing::warn!(
+                collector = %self.collector.id.0,
+                ignored,
+                max = MAX_SOURCES_PER_HOST,
+                "ingest: host source limit reached; ignoring new sources"
+            );
+        }
+        kept
+    }
+
     async fn on_sources(&mut self, sources: Vec<SourceInfo>) -> Result<(), End> {
+        let sources = self.cap_sources(sources);
         let host = self.collector.host_id.clone();
         let input = sources.clone();
         let ids = store::blocking(self.st.store.clone(), move |s| {
@@ -551,7 +605,10 @@ impl Connection {
             });
         }
         for (source, lines) in groups {
-            self.publish(LiveEvent::Lines { source, lines });
+            self.publish(LiveEvent::Lines {
+                source,
+                lines: lines.into(),
+            });
         }
         Ok(())
     }
@@ -563,12 +620,12 @@ impl Connection {
     ) -> Result<(), End> {
         self.resolve(containers.iter().map(|c| c.source.as_str()))
             .await?;
-        let sources: Vec<(SourceId, ContainerMetrics)> = containers
+        let sources: Arc<[(SourceId, ContainerMetrics)]> = containers
             .into_iter()
             .filter_map(|c| self.sources.get(&c.source).map(|&sid| (sid, c)))
             .collect();
         let host = self.collector.host_id.clone();
-        let (hm, srcs) = (host_metrics.clone(), sources.clone());
+        let (hm, srcs) = (host_metrics.clone(), Arc::clone(&sources));
         store::blocking(self.st.store.clone(), move |s| {
             s.record_metrics(&host, Origin::Collector, &hm, &srcs)
         })
