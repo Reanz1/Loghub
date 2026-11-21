@@ -13,16 +13,20 @@
 //! - `{"type":"resync"}`: messages were lost (broadcast lag or a full
 //!   outgoing queue); the client should reload over REST.
 //!
-//! The session is checked again every 30 s; the socket closes once it has
-//! ended (logout or expiry).
+//! The session is checked again every 30 s; once it has ended (logout or
+//! expiry) the socket is dropped at once, queued messages included.
 //!
 //! Each connection is one task reading [`AppState::live`] plus a writer task
-//! fed through a bounded queue. Nothing here ever waits on a slow browser:
-//! when the queue is full messages are dropped and a resync is owed.
+//! fed through a queue bounded to [`OUT_QUEUE`] messages and
+//! [`OUT_QUEUE_BYTES`] serialised bytes. Nothing here ever waits on a slow
+//! browser: when either bound is hit messages are dropped and a resync is
+//! owed.
 //!
 //! Never log line text here.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -54,6 +58,8 @@ pub const LINES_PER_SEC: f64 = 20.0;
 pub const MAX_SUBSCRIPTIONS: usize = 500;
 /// Outgoing messages queued per connection before messages are dropped.
 pub const OUT_QUEUE: usize = 256;
+/// Serialised bytes queued per connection before messages are dropped.
+pub const OUT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,8 +74,10 @@ pub fn router() -> Router<AppState> {
         .layer(middleware::map_response(crate::api::no_store))
 }
 
-/// True if `Origin` names the same host and port as `Host` (default ports
-/// from the Origin's scheme). A missing or opaque Origin is not same-origin.
+/// True if `Origin` is an `https://` origin naming the same host and port as
+/// `Host` (443 when either omits the port). The hub is only ever served over
+/// HTTPS, so a plain-HTTP page (another vhost, or injected by a MITM) never
+/// passes. A missing or opaque Origin is not same-origin.
 pub fn same_origin(headers: &HeaderMap) -> bool {
     let get = |k| headers.get(k).and_then(|v| v.to_str().ok());
     let (Some(origin), Some(host)) = (get(header::ORIGIN), get(header::HOST)) else {
@@ -78,10 +86,10 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
     let Ok(o) = Url::parse(origin) else {
         return false;
     };
-    if !matches!(o.scheme(), "https" | "http") || o.host_str().is_none() {
+    if o.scheme() != "https" || o.host_str().is_none() {
         return false;
     }
-    let Ok(h) = Url::parse(&format!("{}://{host}", o.scheme())) else {
+    let Ok(h) = Url::parse(&format!("https://{host}")) else {
         return false;
     };
     // `Host` must be a bare authority.
@@ -300,16 +308,70 @@ impl Subscriber {
     }
 }
 
+/// Bytes a queued message counts against [`OUT_QUEUE_BYTES`].
+fn msg_bytes(m: &Message) -> usize {
+    match m {
+        Message::Text(t) => t.len(),
+        Message::Binary(b) => b.len(),
+        _ => 0,
+    }
+}
+
+/// Called by the writer once a message of `n` bytes ([`msg_bytes`]) has left
+/// the queue and been sent (or failed).
+fn sent(bytes: &AtomicUsize, n: usize) {
+    bytes.fetch_sub(n, AtomicOrdering::SeqCst);
+}
+
+/// The outgoing queue: bounded both in messages and in queued bytes.
+struct Queue {
+    tx: mpsc::Sender<Message>,
+    bytes: Arc<AtomicUsize>,
+    budget: usize,
+}
+
+impl Queue {
+    fn new(capacity: usize, budget: usize) -> (Queue, mpsc::Receiver<Message>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let q = Queue {
+            tx,
+            bytes: bytes.clone(),
+            budget,
+        };
+        (q, rx, bytes)
+    }
+
+    /// Queues `msg` without waiting; `false` if the queue is full or the
+    /// byte budget would be exceeded (a closed queue counts as sent).
+    fn try_push(&self, msg: Message) -> bool {
+        let n = msg_bytes(&msg);
+        let before = self.bytes.fetch_add(n, AtomicOrdering::SeqCst);
+        if before.saturating_add(n) > self.budget {
+            self.bytes.fetch_sub(n, AtomicOrdering::SeqCst);
+            return false;
+        }
+        match self.tx.try_send(msg) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.bytes.fetch_sub(n, AtomicOrdering::SeqCst);
+                false
+            }
+            Err(TrySendError::Closed(_)) => true,
+        }
+    }
+}
+
 /// The subscriber plus its outgoing queue.
 struct Conn {
     sub: Subscriber,
-    tx: mpsc::Sender<Message>,
+    queue: Queue,
     resync_owed: bool,
 }
 
 impl Conn {
-    /// Queues `msg` without waiting. A full queue drops it and owes a resync,
-    /// which goes out first as soon as there is room again.
+    /// Queues `msg` without waiting. A full queue (messages or bytes) drops
+    /// it and owes a resync, which goes out first as soon as there is room.
     fn push(&mut self, msg: Message) {
         if self.resync_owed {
             if !self.try_send(Message::text(RESYNC)) {
@@ -323,9 +385,8 @@ impl Conn {
         }
     }
 
-    /// `false` only when the queue is full.
     fn try_send(&self, msg: Message) -> bool {
-        !matches!(self.tx.try_send(msg), Err(TrySendError::Full(_)))
+        self.queue.try_push(msg)
     }
 
     fn on_event(&mut self, ev: LiveEvent) {
@@ -397,11 +458,14 @@ async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
     // Subscribe before anything else so no event is missed.
     let mut rx = st.live.subscribe();
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
+    let (queue, mut out_rx, bytes) = Queue::new(OUT_QUEUE, OUT_QUEUE_BYTES);
     let mut writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
             let close = matches!(m, Message::Close(_));
-            match tokio::time::timeout(SEND_TIMEOUT, sink.send(m)).await {
+            let n = msg_bytes(&m);
+            let res = tokio::time::timeout(SEND_TIMEOUT, sink.send(m)).await;
+            sent(&bytes, n);
+            match res {
                 Ok(Ok(())) if !close => {}
                 _ => return,
             }
@@ -412,7 +476,7 @@ async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
             collector_ts: collector_times(&st).await,
             ..Subscriber::default()
         },
-        tx,
+        queue,
         resync_owed: false,
     };
     let mut flush = tokio::time::interval(FLUSH_EVERY);
@@ -441,7 +505,12 @@ async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
             },
             _ = flush.tick() => conn.flush(),
             _ = ping.tick() => {
-                if last_rx.elapsed() >= IDLE_TIMEOUT || !session_alive(&st, &cookies).await {
+                if !session_alive(&st, &cookies).await {
+                    // Logged out or expired: stop now, queued data included.
+                    writer.abort();
+                    return;
+                }
+                if last_rx.elapsed() >= IDLE_TIMEOUT {
                     break;
                 }
                 conn.push(Message::Ping(Default::default()));
@@ -455,7 +524,7 @@ async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
     if !writer_done {
         // The writer drains what is queued, sends the close frame and stops;
         // each send is bounded by SEND_TIMEOUT.
-        let _ = conn.tx.try_send(Message::Close(None));
+        let _ = conn.queue.tx.try_send(Message::Close(None));
     }
 }
 
@@ -590,10 +659,10 @@ mod tests {
 
     #[test]
     fn full_queue_drops_and_owes_resync() {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (queue, mut rx, _) = Queue::new(2, usize::MAX);
         let mut c = Conn {
             sub: Subscriber::default(),
-            tx,
+            queue,
             resync_owed: false,
         };
         c.sub.subscribe(&[1], Instant::now());
@@ -617,6 +686,35 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[test]
+    fn byte_budget_drops_and_owes_resync() {
+        let (queue, mut rx, bytes) = Queue::new(100, 20);
+        let mut c = Conn {
+            sub: Subscriber::default(),
+            queue,
+            resync_owed: false,
+        };
+        c.push(Message::text("12345678901234")); // 14 bytes queued
+        assert_eq!(bytes.load(AtomicOrdering::SeqCst), 14);
+        c.push(Message::text("abcdefgh")); // 22 > 20: dropped
+        assert!(c.resync_owed);
+        assert_eq!(bytes.load(AtomicOrdering::SeqCst), 14);
+        // The writer sends the first message and releases its bytes.
+        let m = rx.try_recv().unwrap();
+        sent(&bytes, msg_bytes(&m));
+        assert_eq!(bytes.load(AtomicOrdering::SeqCst), 0);
+        c.flush();
+        assert!(!c.resync_owed);
+        match rx.try_recv().unwrap() {
+            Message::Text(t) => assert_eq!(t.as_str(), RESYNC),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(bytes.load(AtomicOrdering::SeqCst), RESYNC.len());
+        // Pings and close frames cost nothing against the budget.
+        assert_eq!(msg_bytes(&Message::Ping(Default::default())), 0);
+        assert_eq!(msg_bytes(&Message::Close(None)), 0);
+    }
+
     fn headers(origin: Option<&str>, host: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();
         if let Some(o) = origin {
@@ -632,6 +730,14 @@ mod tests {
     fn origin_rules() {
         let ok = |o, h| same_origin(&headers(Some(o), Some(h)));
         assert!(ok("https://192.0.2.10:8443", "192.0.2.10:8443"));
+        // Plain-HTTP pages never pass, whatever the Host.
+        assert!(!ok("http://logs.example.org", "logs.example.org"));
+        assert!(!ok("http://logs.example.org:80", "logs.example.org:80"));
+        assert!(!ok("http://192.0.2.10:8443", "192.0.2.10:8443"));
+        assert!(ok("https://logs.example.org", "logs.example.org"));
+        assert!(ok("https://logs.example.org:443", "logs.example.org"));
+        assert!(!ok("https://logs.example.org:8443", "logs.example.org"));
+        assert!(!ok("null", "x"));
         assert!(ok("https://Logs.Example.org", "logs.example.org"));
         assert!(ok("https://logs.example.org", "logs.example.org:443"));
         assert!(ok("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"));

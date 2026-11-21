@@ -104,6 +104,15 @@ fn logs_before_paginates_oldest_first() {
 }
 
 #[test]
+fn source_exists_only_for_stored_ids() {
+    let s = SqliteStore::memory().unwrap();
+    let host = s.create_standalone_host("h").unwrap();
+    let sid = s.upsert_sources(&host, &[src("docker:a", "a")]).unwrap()[0].1;
+    assert!(s.source_exists(sid).unwrap());
+    assert!(!s.source_exists(SourceId(sid.0 + 1000)).unwrap());
+}
+
+#[test]
 fn second_admin_rejected() {
     let s = SqliteStore::memory().unwrap();
     assert!(s.admin().unwrap().is_none());

@@ -195,6 +195,7 @@ pub trait Store: Send + Sync {
         sources: &[SourceInfo],
     ) -> Result<Vec<(String, SourceId)>>;
     fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>>;
+    fn source_exists(&self, id: SourceId) -> Result<bool>;
 
     // Logs
     /// One transaction; returns row ids in input order.

@@ -19,6 +19,7 @@ use loghub_hub::crypto::tls::{self, ServerTls};
 use loghub_hub::proxmox::{self, CONFIG_SETTING};
 use loghub_hub::state::AppState;
 use loghub_hub::store::{SqliteStore, Store};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 const SECRET_KEY_ENV: &str = "LOGHUB_SECRET_KEY";
@@ -26,6 +27,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Everything the hub creates (database, WAL, keys) is owner-only.
+    // SAFETY: umask(2) only swaps the process file-mode mask; it cannot fail.
+    unsafe { libc::umask(0o077) };
     let cli = Cli::parse(); // usage errors exit 2
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -108,6 +112,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         .map_err(|e| format!("cannot listen on {}: {e}", cli.listen))?;
     let server = axum_server::from_tcp_rustls(listener, server_tls.rustls_config())
         .map_err(|e| format!("cannot listen on {}: {e}", cli.listen))?;
+    // Handlers are installed now, before the hub reports itself ready, so an
+    // early SIGINT/SIGTERM is a clean stop rather than the default kill.
+    let int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT handler: {e}"))?;
+    let term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM handler: {e}"))?;
 
     eprintln!("loghub: tls fingerprint: {}", cert.fingerprint);
     if let Some(code) = state.current_setup_code() {
@@ -117,7 +125,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     let poller = proxmox::poller::spawn(state.clone());
     let handle = axum_server::Handle::new();
-    tokio::spawn(shutdown_on_signal(handle.clone(), state.clone()));
+    tokio::spawn(shutdown_on_signal(int, term, handle.clone(), state.clone()));
     let app = api::router(state);
     let res = server
         .handle(handle)
@@ -129,21 +137,15 @@ async fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-async fn shutdown_on_signal(handle: axum_server::Handle<SocketAddr>, state: AppState) {
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot listen for SIGTERM");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+async fn shutdown_on_signal(
+    mut int: Signal,
+    mut term: Signal,
+    handle: axum_server::Handle<SocketAddr>,
+    state: AppState,
+) {
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term => {}
+        _ = int.recv() => {}
+        _ = term.recv() => {}
     }
     tracing::info!("shutting down");
     state.registry.kick_all();

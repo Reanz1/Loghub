@@ -139,14 +139,28 @@ impl Hub {
 
     /// A request through the router (no TLS).
     async fn api_with(&self, method: Method, uri: &str, body: Option<Value>, authed: bool) -> Resp {
+        self.api_auth(method, uri, body, authed, authed).await
+    }
+
+    /// A request through the router (no TLS), with the session cookie and
+    /// the CSRF header each optional.
+    async fn api_auth(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        cookie: bool,
+        csrf: bool,
+    ) -> Resp {
         let mut b = Request::builder()
             .method(method)
             .uri(uri)
             .header(header::HOST, "192.0.2.10:8443");
-        if authed {
-            b = b
-                .header(header::COOKIE, &self.cookie)
-                .header("x-csrf-token", &self.csrf);
+        if cookie {
+            b = b.header(header::COOKIE, &self.cookie);
+        }
+        if csrf {
+            b = b.header("x-csrf-token", &self.csrf);
         }
         let mut req = match body {
             Some(v) => b
@@ -612,6 +626,36 @@ async fn logs_limit_capped_at_1000() {
     assert_eq!(r.json, json!({"error": "bad_request"}));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_unknown_source_404() {
+    let hub = start_hub().await;
+    for uri in [
+        "/api/v1/sources/999999/logs",
+        "/api/v1/sources/999999/logs?limit=10",
+        "/api/v1/sources/abc/logs",
+    ] {
+        let r = hub.api(Method::GET, uri, None).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(r.json, json!({"error": "not_found"}), "{uri}");
+    }
+    // A known source without lines is an empty list, not a 404.
+    let (host, _, _) = hub.enrol("docker-main");
+    let sid = hub
+        .store()
+        .upsert_sources(&host, &[source("docker:quiet")])
+        .unwrap()[0]
+        .1;
+    let r = hub
+        .api(
+            Method::GET,
+            &format!("/api/v1/sources/{}/logs", sid.0),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json, json!({"lines": []}));
+}
+
 // ---------------------------------------------------------------------------
 // Settings
 
@@ -712,7 +756,7 @@ async fn strength_change_kicks_collectors() {
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.json, json!({"error": "bad_request"}));
-    // CSRF is required.
+    // A session is required.
     let r = hub
         .api_with(
             Method::PUT,
@@ -722,6 +766,42 @@ async fn strength_change_kicks_collectors() {
         )
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_puts_require_csrf() {
+    let hub = start_hub().await;
+    let cases = [
+        (
+            "/api/v1/settings/appearance",
+            json!({"style": "minimal", "reduce_motion": true}),
+        ),
+        (
+            "/api/v1/settings/security/strength",
+            json!({"strength": "aes128"}),
+        ),
+    ];
+    for (uri, body) in cases {
+        // Valid session cookie, no X-CSRF-Token.
+        let r = hub
+            .api_auth(Method::PUT, uri, Some(body), true, false)
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(r.json, json!({"error": "csrf"}), "{uri}");
+    }
+    // Nothing changed.
+    let r = hub
+        .api(Method::GET, "/api/v1/settings/appearance", None)
+        .await;
+    assert_eq!(
+        r.json,
+        json!({"style": "papercraft", "reduce_motion": false})
+    );
+    let r = hub
+        .api(Method::GET, "/api/v1/settings/security/strength", None)
+        .await;
+    assert_eq!(r.json, json!({"strength": "auto"}));
+    assert!(hub.store().get_setting("tls_strength").unwrap().is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,4 +1240,64 @@ fn binary_usage_errors_exit_2() {
     for flag in ["--listen", "--data-dir", "--public-url"] {
         assert!(help.contains(flag), "{help}");
     }
+}
+
+#[test]
+fn binary_creates_private_files_and_stops_on_sigint() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir();
+    let data = dir.join("data");
+    /// Kills the hub if the test fails before the clean stop.
+    struct Guard(Option<std::process::Child>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(c) = self.0.as_mut() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_loghub-hub"))
+        .args(["--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(&data)
+        .env_remove("LOGHUB_SECRET_KEY")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut guard = Guard(Some(child));
+    let mut seen = String::new();
+    let start = Instant::now();
+    while !seen.contains("loghub: setup code: ") {
+        assert!(start.elapsed() < WAIT, "hub did not start: {seen}");
+        let mut l = String::new();
+        if stderr.read_line(&mut l).unwrap() == 0 {
+            panic!("hub exited early: {seen}");
+        }
+        seen.push_str(&l);
+    }
+    assert!(seen.contains("loghub: tls fingerprint: sha256:"), "{seen}");
+
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&data), 0o700);
+    for f in ["loghub.db", "loghub.db-wal", "loghub.db-shm", "secret.key"] {
+        let p = data.join(f);
+        if p.exists() {
+            assert_eq!(mode(&p), 0o600, "{f}");
+        } else {
+            assert_ne!(f, "loghub.db", "database missing");
+        }
+    }
+
+    // SIGINT: graceful stop, exit 0.
+    let mut child = guard.0.take().unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: plain kill(2) on our own, still running child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
 }

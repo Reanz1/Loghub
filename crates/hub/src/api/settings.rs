@@ -336,8 +336,12 @@ async fn get_strength(State(st): State<AppState>) -> Result<Response, Response> 
     Ok(Json(StrengthBody { strength }).into_response())
 }
 
-/// Saves the strength, reloads the server's TLS config for new handshakes and
-/// closes every collector connection so they reconnect with it.
+/// Serialises strength changes: build, store, reload and kick run as one.
+static STRENGTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Builds the TLS config for the new strength first; only if that works the
+/// strength is stored, the server's config reloaded for new handshakes and
+/// every collector connection closed so they reconnect with it.
 async fn put_strength(
     State(st): State<AppState>,
     JsonBody(raw): JsonBody<serde_json::Value>,
@@ -345,15 +349,50 @@ async fn put_strength(
     let StrengthBody { strength } =
         serde_json::from_value(raw).map_err(|_| unprocessable("bad_request"))?;
     let value = serde_json::to_value(strength).map_err(internal)?;
+    let _guard = STRENGTH_LOCK.lock().await;
+    let config = match &st.server_tls {
+        Some(tls) => Some(tls.build(strength).map_err(internal)?),
+        None => None,
+    };
     store::blocking(st.store.clone(), move |s| {
         s.set_setting(STRENGTH_SETTING, &value)
     })
     .await
     .map_err(internal)?;
-    if let Some(tls) = &st.server_tls {
-        tls.apply(strength).map_err(internal)?;
+    if let (Some(tls), Some(config)) = (&st.server_tls, config) {
+        tls.reload(config);
     }
     st.registry.kick_all();
     tracing::info!(?strength, "collector encryption strength changed");
     Ok(Json(StrengthBody { strength }).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::crypto::tls::{ServerTls, load_or_create};
+    use crate::store::SqliteStore;
+
+    #[tokio::test]
+    async fn strength_not_stored_when_tls_config_cannot_be_built() {
+        let dir = crate::crypto::test_dir("strength");
+        let cert = load_or_create(&dir).unwrap();
+        let mut st = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+        st.server_tls = Some(Arc::new(ServerTls::with_broken_key_for_tests(&cert)));
+        let app = router().with_state(st.clone());
+        let req = Request::put("/api/v1/settings/security/strength")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"strength":"aes128"}"#))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(st.store.get_setting(STRENGTH_SETTING).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

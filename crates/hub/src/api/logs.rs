@@ -1,5 +1,6 @@
 //! `GET /api/v1/sources/{id}/logs?before=<id>&limit=<n>`: stored lines of one
-//! source, oldest first, for the initial fill and scroll-back.
+//! source, oldest first, for the initial fill and scroll-back. An unknown
+//! source is `404 {"error":"not_found"}`.
 
 // Handlers return `Result<_, Response>` so `?` yields the JSON error body.
 #![allow(clippy::result_large_err)]
@@ -69,14 +70,19 @@ async fn logs(
     let limit = q
         .limit
         .map_or(DEFAULT_LIMIT, |l| l.clamp(1, i64::from(MAX_LIMIT)) as u32);
+    let sid = SourceId(id);
     let lines = store::blocking(st.store.clone(), move |s| {
-        s.logs_before(SourceId(id), q.before, limit)
+        if !s.source_exists(sid)? {
+            return Ok(None);
+        }
+        s.logs_before(sid, q.before, limit).map(Some)
     })
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "logs api: internal error");
         error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
-    })?;
+    })?
+    .ok_or_else(|| error(StatusCode::NOT_FOUND, "not_found"))?;
     let view: Vec<LineView<'_>> = lines.iter().map(LineView::from).collect();
     Ok(Json(json!({ "lines": view })).into_response())
 }

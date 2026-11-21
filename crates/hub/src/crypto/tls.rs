@@ -2,6 +2,7 @@
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum_server::tls_rustls::RustlsConfig;
 use loghub_tls::{Fingerprint, Strength};
@@ -51,19 +52,34 @@ impl ServerTls {
         })
     }
 
-    /// The live config handed to the server; [`apply`](Self::apply) swaps
+    /// The live config handed to the server; [`reload`](Self::reload) swaps
     /// its contents for new handshakes.
     pub fn rustls_config(&self) -> RustlsConfig {
         self.config.clone()
     }
 
-    /// Rebuilds the config for `strength` and reloads it. Existing
-    /// connections keep their negotiated suite.
-    pub fn apply(&self, strength: Strength) -> std::result::Result<(), rustls::Error> {
-        let config =
-            loghub_tls::server_config(self.cert_der.clone(), self.key_der.clone(), strength)?;
+    /// A server config for `strength` with this certificate. Nothing changes
+    /// until it is passed to [`reload`](Self::reload).
+    pub fn build(
+        &self,
+        strength: Strength,
+    ) -> std::result::Result<Arc<rustls::ServerConfig>, rustls::Error> {
+        loghub_tls::server_config(self.cert_der.clone(), self.key_der.clone(), strength)
+    }
+
+    /// Serves new handshakes with `config`. Existing connections keep their
+    /// negotiated suite.
+    pub fn reload(&self, config: Arc<rustls::ServerConfig>) {
         self.config.reload_from_config(config);
-        Ok(())
+    }
+
+    /// Serves with `cert` but keeps a corrupt key, so [`build`](Self::build)
+    /// fails.
+    #[cfg(test)]
+    pub(crate) fn with_broken_key_for_tests(cert: &CertBundle) -> ServerTls {
+        let mut s = ServerTls::new(cert, Strength::Auto).expect("valid cert");
+        s.key_der = b"not a key".to_vec();
+        s
     }
 }
 

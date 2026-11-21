@@ -363,6 +363,14 @@ impl Store for SqliteStore {
         Ok(out)
     }
 
+    fn source_exists(&self, id: SourceId) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM sources WHERE id = ?1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
+    }
+
     fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
