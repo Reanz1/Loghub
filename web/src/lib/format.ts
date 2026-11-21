@@ -1,4 +1,5 @@
 import { ApiError } from './api';
+import type { ProxmoxStatus } from './types';
 
 export function pct(v: number | null | undefined): string {
   return v == null || !Number.isFinite(v) ? '–' : `${v.toFixed(0)}%`;
@@ -34,8 +35,29 @@ export function errorText(code: string): string {
     token_secret_required: 'Enter the token secret.',
     unauthorized: 'Your session expired.',
     csrf: 'Request rejected. Reload the page.',
+    host_has_collector: 'This host already has a collector — revoke it first.',
   };
   return map[code] ?? `Request failed (${code}).`;
+}
+
+/** Hours and minutes, for "last poll" lines. */
+function hm(ts_ms: number): string {
+  return new Date(ts_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+/** One line about the Proxmox poller's last run. */
+export function pollStatusText(s: ProxmoxStatus | null): string {
+  if (!s) return 'Not polled yet.';
+  if (s.ok && s.last_ok_ms != null) return `Last poll OK at ${hm(s.last_ok_ms)}.`;
+  const okPart = s.last_ok_ms != null ? ` Last OK at ${hm(s.last_ok_ms)}.` : '';
+  return `Last poll failed: ${s.last_error ?? 'unknown error'}.${okPart}`;
+}
+
+/** Why the Proxmox settings cannot be saved yet, or null. */
+export function proxmoxSaveError(fingerprint: string): string | null {
+  return fingerprint.trim()
+    ? null
+    : 'Press Test first, then trust the certificate it shows. Loghub only connects to a pinned certificate.';
 }
 
 /** Text for any failure of an API call: the code's text, or a network fallback. */

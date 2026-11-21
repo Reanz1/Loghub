@@ -6,7 +6,7 @@
    */
   import FoldedBox from './FoldedBox.svelte';
   import Gauge from './Gauge.svelte';
-  import { collectorLabel, isRunning, kindLabel } from '../lib/board';
+  import { collectorLabel, hostStale, isRemoved, isRunning, kindLabel, sourceStale } from '../lib/board';
   import type { Host, LogRow, Source } from '../lib/types';
 
   let {
@@ -25,11 +25,13 @@
 
   let collapsed = $state(false);
   const running = $derived(isRunning(host));
+  const removed = $derived(isRemoved(host));
+  const stale = $derived(hostStale(host));
   const collector = $derived(collectorLabel(host));
   const collectorState = $derived(!host.collector ? 'none' : host.collector.online ? 'online' : 'offline');
 </script>
 
-<section class="tray" class:is-stopped={!running} class:is-collapsed={collapsed} class:is-small={sources.length === 0} aria-labelledby="tray-{host.id}">
+<section class="tray" class:is-stopped={!running} class:is-removed={removed} class:is-collapsed={collapsed} class:is-small={sources.length === 0} aria-labelledby="tray-{host.id}">
   <header class="tray-head">
     <h2 class="tray-title" id="tray-{host.id}">
       <button
@@ -46,8 +48,8 @@
     <span class="tray-kind">{kindLabel(host)}{host.node ? ` on ${host.node}` : ''}</span>
     {#if running}
       <span class="tray-meters">
-        <Gauge label="CPU" value={host.metrics?.cpu_pct} />
-        <Gauge label="RAM" value={host.metrics?.mem_pct} />
+        <Gauge label="CPU" value={host.metrics?.cpu_pct} {stale} />
+        <Gauge label="RAM" value={host.metrics?.mem_pct} {stale} />
       </span>
     {:else}
       <span class="stamp tray-stamp">{host.status}</span>
@@ -63,10 +65,13 @@
               source={s}
               lines={linesOf(s.id)}
               skipped={skippedOf(s.id)}
+              stale={sourceStale(host, s)}
               onopen={(el) => onopen(s, el)}
             />
           {/each}
         </div>
+      {:else if removed}
+        <p class="tray-note">Removed from Proxmox. Its stored logs stay until they age out.</p>
       {:else if !running}
         <p class="tray-note">Stopped. Its figures and logs come back when it starts.</p>
       {:else if host.sources.length > 0}

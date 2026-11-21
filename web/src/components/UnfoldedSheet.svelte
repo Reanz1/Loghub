@@ -9,7 +9,7 @@
   import Gauge from './Gauge.svelte';
   import LogList from './LogList.svelte';
   import { apiFetch } from '../lib/api';
-  import { kindLabel, stockFor } from '../lib/board';
+  import { kindLabel, sourceStale, stockFor } from '../lib/board';
   import { done, fold, release, unfold, PANEL_ORDER } from '../lib/fold';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import { mergeRows } from '../lib/virtual';
@@ -30,6 +30,7 @@
   let older = $state<'idle' | 'loading' | 'done' | 'error'>('idle');
   const skipped = $derived(dashboard.skippedBySource.get(source.id) ?? 0);
   const stock = $derived(stockFor(source.stack));
+  const stale = $derived(sourceStale(host, source));
   const titleId = $derived(`sheet-title-${source.id}`);
 
   // Live lines from the store join the sheet's own, longer buffer.
@@ -47,6 +48,18 @@
     const r = await apiFetch<{ lines: LogRow[] }>(`/api/v1/sources/${source.id}/logs?limit=${PAGE}${q}`);
     return r.lines;
   }
+
+  // After a reconnect or resync, lines may have been missed: refetch the
+  // newest page (merge drops duplicates).
+  const resyncsAtOpen = untrack(() => dashboard.resyncs);
+  $effect(() => {
+    if (dashboard.resyncs === resyncsAtOpen) return;
+    void fetchLines()
+      .then((got) => (rows = mergeRows(untrack(() => rows), got, CAP)))
+      .catch(() => {
+        /* best effort; live lines still arrive */
+      });
+  });
 
   async function loadOlder() {
     older = 'loading';
@@ -153,7 +166,7 @@
     <div class="sheet-cast" data-cast aria-hidden="true"></div>
     <div class="sheet-panels" aria-hidden="true">
       <div class="panel panel-mid" data-panel="mid">
-        <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} /></span>
+        <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} {stale} /></span>
       </div>
       {#each PANEL_ORDER as p (p)}
         <div class="panel panel-{p}" data-panel={p}>
@@ -177,8 +190,8 @@
           </p>
         </div>
         <div class="sheet-meters">
-          <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" />
-          <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" />
+          <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" {stale} />
+          <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" {stale} />
         </div>
         <div class="sheet-actions">
           {#if source.logs_available}

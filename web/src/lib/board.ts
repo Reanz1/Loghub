@@ -28,9 +28,31 @@ export function kindLabel(h: Pick<Host, 'kind' | 'vmid'>): string {
   return 'Host';
 }
 
-/** True unless Proxmox says the guest is not running. */
-export function isRunning(h: Pick<Host, 'status'>): boolean {
-  return h.status == null || h.status === 'running';
+/**
+ * True unless Proxmox says the guest is not running. A standalone host has
+ * no inventory (status null); older hubs sent "unknown", which counts as
+ * running while its collector is online.
+ */
+export function isRunning(h: Pick<Host, 'status' | 'kind' | 'collector'>): boolean {
+  if (h.status == null || h.status === 'running') return true;
+  return h.kind === 'standalone' && h.collector?.online === true;
+}
+
+/** The guest was deleted in Proxmox: the last poll no longer lists it. */
+export const isRemoved = (h: Pick<Host, 'status'>): boolean => h.status === 'removed';
+
+/** Host figures to dim: flagged old by the hub, or from a collector that is offline. */
+export function hostStale(h: Pick<Host, 'metrics' | 'collector'>): boolean {
+  const m = h.metrics;
+  if (!m) return false;
+  return m.stale === true || (m.origin === 'collector' && h.collector?.online !== true);
+}
+
+/** Container figures always come from the collector. */
+export function sourceStale(h: Pick<Host, 'collector'>, s: Pick<Source, 'metrics'>): boolean {
+  const m = s.metrics;
+  if (!m) return false;
+  return m.stale === true || h.collector?.online !== true;
 }
 
 export function collectorLabel(h: Pick<Host, 'collector'>): string {
@@ -113,7 +135,7 @@ export function summary(hosts: Host[], linesOf: LinesOf, now = Date.now()): stri
   };
   for (const h of hosts) {
     if (!isRunning(h)) {
-      found.push({ rank: 2, text: `${h.name} is ${h.status}` });
+      found.push({ rank: 2, text: isRemoved(h) ? `${h.name} was removed from Proxmox` : `${h.name} is ${h.status}` });
       continue;
     }
     usage(h.name, h.metrics?.cpu_pct, h.metrics?.mem_pct);

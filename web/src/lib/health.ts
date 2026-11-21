@@ -22,3 +22,16 @@ export function worst(...hs: Health[]): Health {
   const order: Health[] = ['none', 'ok', 'high', 'critical'];
   return hs.reduce<Health>((a, b) => (order.indexOf(b) > order.indexOf(a) ? b : a), 'none');
 }
+
+/** The word printed next to a gauge: `stale` wins over the health word. */
+export function gaugeWord(h: Health, stale: boolean): string {
+  if (h === 'none') return '';
+  return stale ? 'stale' : healthLabel(h);
+}
+
+/** What a screen reader hears for a gauge showing `text`. */
+export function gaugeValueText(text: string, h: Health, stale: boolean): string {
+  if (h === 'none') return 'no figure';
+  const word = gaugeWord(h, stale);
+  return word ? `${text}, ${word}` : text;
+}

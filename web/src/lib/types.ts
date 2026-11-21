@@ -11,12 +11,16 @@ export interface HostMetrics {
   mem_pct: number;
   origin: 'collector' | 'proxmox';
   ts_ms: number;
+  /** Set by the dashboard API when the sample is 30 s old or more. */
+  stale?: boolean;
 }
 export interface SourceMetrics {
   cpu_pct: number;
   cpu_docker_pct: number;
   mem_pct: number;
   ts_ms: number;
+  /** Set by the dashboard API when the sample is 30 s old or more. */
+  stale?: boolean;
 }
 export interface Source {
   id: number;
@@ -78,11 +82,18 @@ export interface EnrolResponse {
   hub_url: string;
   commands: { systemd: string; docker_compose: string };
 }
+export interface ProxmoxStatus {
+  ok: boolean;
+  last_error: string | null;
+  last_ok_ms: number | null;
+}
 export interface ProxmoxSettings {
   base_url: string | null;
   token_id: string | null;
   token_secret_set: boolean;
   fingerprint: string | null;
+  /** Outcome of the last poll; null before the first one. */
+  status: ProxmoxStatus | null;
 }
 export interface ProxmoxTestResult {
   ok: boolean;

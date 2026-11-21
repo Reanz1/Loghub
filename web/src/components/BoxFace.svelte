@@ -9,7 +9,12 @@
   import { time } from '../lib/format';
   import type { LogRow, Source } from '../lib/types';
 
-  let { source, lines, skipped = 0 }: { source: Source; lines: LogRow[]; skipped?: number } = $props();
+  let {
+    source,
+    lines,
+    skipped = 0,
+    stale = false,
+  }: { source: Source; lines: LogRow[]; skipped?: number; stale?: boolean } = $props();
   const last = $derived(lines.slice(-4));
   const running = $derived(source.state === 'running');
 </script>
@@ -22,8 +27,8 @@
 </span>
 <span class="face-body">
   <span class="fbox-meters">
-    <Gauge label="CPU" value={source.metrics?.cpu_pct} />
-    <Gauge label="RAM" value={source.metrics?.mem_pct} />
+    <Gauge label="CPU" value={source.metrics?.cpu_pct} {stale} />
+    <Gauge label="RAM" value={source.metrics?.mem_pct} {stale} />
   </span>
   {#if !source.logs_available}
     <span class="fbox-note">logs unavailable: {source.unavailable_reason ?? 'unknown reason'}</span>

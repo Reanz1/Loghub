@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { kindLabel, stockFor, STOCKS, summary, visibleHosts } from './board';
+import { hostStale, isRemoved, isRunning, kindLabel, sourceStale, stockFor, STOCKS, summary, visibleHosts } from './board';
 import type { Host, LogRow, Source } from './types';
 
 const src = (id: number, name: string, extra: Partial<Source> = {}): Source => ({
@@ -91,5 +91,72 @@ describe('summary', () => {
   it('says when all is well', () => {
     expect(summary([host('a')], () => [])).toBe('1 guest, all running, no recent errors.');
     expect(summary([], () => [])).toBe('No guests yet.');
+  });
+});
+
+describe('standalone hosts', () => {
+  // Shaped like GET /api/v1/dashboard for a host added with "Add collector".
+  const standalone = (status: string | null, online: boolean): Host =>
+    JSON.parse(
+      JSON.stringify({
+        id: 'h1',
+        name: 'nas',
+        kind: 'standalone',
+        node: null,
+        vmid: null,
+        status,
+        color_tag: null,
+        metrics: { cpu_pct: 12, mem_pct: 34, origin: 'collector', ts_ms: 1, stale: false },
+        collector: { id: 'c1', online, version: '0.1.0', cipher: 'TLS13_AES_256_GCM_SHA384' },
+        sources: [],
+      }),
+    );
+  it('show gauges, not a stopped tray', () => {
+    expect(isRunning(standalone(null, true))).toBe(true);
+    expect(isRunning(standalone(null, false))).toBe(true);
+    // Older hubs sent "unknown": running while the collector is online.
+    expect(isRunning(standalone('unknown', true))).toBe(true);
+    expect(summary([standalone('unknown', true)], () => [])).toBe('1 guest, all running, no recent errors.');
+    expect(summary([standalone(null, true)], () => [])).toBe('1 guest, all running, no recent errors.');
+  });
+  it('a Proxmox guest still follows its status', () => {
+    expect(isRunning(host('vm', { status: 'stopped' }))).toBe(false);
+    expect(isRunning(host('vm', { status: 'unknown' }))).toBe(false);
+  });
+});
+
+describe('removed guests', () => {
+  it('are not running, are marked removed, and say so', () => {
+    const h = host('old-vm', { status: 'removed', metrics: null, collector: null });
+    expect(isRunning(h)).toBe(false);
+    expect(isRemoved(h)).toBe(true);
+    expect(isRemoved(host('vm'))).toBe(false);
+    expect(summary([h], () => [])).toBe('old-vm was removed from Proxmox.');
+  });
+});
+
+describe('stale figures', () => {
+  const m = (stale: boolean, origin: 'collector' | 'proxmox' = 'collector') => ({
+    cpu_pct: 5,
+    mem_pct: 6,
+    origin,
+    ts_ms: 1,
+    stale,
+  });
+  const online = { id: 'c', online: true, version: null, cipher: null };
+  const offline = { ...online, online: false };
+  it('follow the hub flag', () => {
+    expect(hostStale(host('a', { metrics: m(true), collector: online }))).toBe(true);
+    expect(hostStale(host('a', { metrics: m(false), collector: online }))).toBe(false);
+  });
+  it('collector figures are stale once the collector is offline', () => {
+    expect(hostStale(host('a', { metrics: m(false), collector: offline }))).toBe(true);
+    // Proxmox figures do not depend on the collector.
+    expect(hostStale(host('a', { metrics: m(false, 'proxmox'), collector: offline }))).toBe(false);
+    const s = src(1, 'web');
+    expect(sourceStale(host('a', { collector: online }), s)).toBe(false);
+    expect(sourceStale(host('a', { collector: offline }), s)).toBe(true);
+    expect(sourceStale(host('a', { collector: online }), { metrics: { ...s.metrics!, stale: true } })).toBe(true);
+    expect(sourceStale(host('a', { collector: offline }), { metrics: null })).toBe(false);
   });
 });

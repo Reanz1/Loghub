@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { health, healthLabel, worst } from './health';
+import { gaugeValueText, gaugeWord, health, healthLabel, worst } from './health';
 
 describe('health', () => {
   it('uses the 80 and 90 percent thresholds', () => {
@@ -20,5 +20,18 @@ describe('health', () => {
   it('takes the worst band', () => {
     expect(worst('ok', 'critical', 'high')).toBe('critical');
     expect(worst()).toBe('none');
+  });
+});
+
+describe('gauge text', () => {
+  it('says stale instead of the health word, in text and for screen readers', () => {
+    expect(gaugeWord('critical', false)).toBe('critical');
+    expect(gaugeWord('ok', false)).toBe('');
+    expect(gaugeWord('critical', true)).toBe('stale');
+    expect(gaugeWord('none', true)).toBe('');
+    expect(gaugeValueText('42%', 'ok', false)).toBe('42%');
+    expect(gaugeValueText('95%', 'critical', false)).toBe('95%, critical');
+    expect(gaugeValueText('42%', 'ok', true)).toBe('42%, stale');
+    expect(gaugeValueText('–', 'none', true)).toBe('no figure');
   });
 });

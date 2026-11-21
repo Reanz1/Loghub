@@ -15,11 +15,14 @@ export class Dashboard {
   linesBySource = new SvelteMap<number, LogRow[]>();
   /** Lines the hub stored but did not send live (rate limit), per source. */
   skippedBySource = new SvelteMap<number, number>();
+  /** Bumped on every resync after the first open; open sheets refetch their page. */
+  resyncs = $state(0);
 
   private live: LiveClient | null = null;
   private historyLoaded = new Set<number>();
   private refreshing: Promise<void> | null = null;
   private again = false;
+  private synced = false;
 
   /** Appends new lines (ids above the newest held), keeping the newest 200. */
   applyLines(msg: LinesMsg): void {
@@ -105,13 +108,28 @@ export class Dashboard {
     );
   }
 
+  /**
+   * Socket (re)opened or the hub asked for a resync. After the first time,
+   * lines may have been missed: refetch the recent history of every source
+   * (merge drops duplicates) and tell open sheets to refetch theirs.
+   */
+  private resync(): void {
+    if (this.synced) {
+      this.historyLoaded.clear();
+      this.resyncs++;
+    }
+    this.synced = true;
+    void this.refresh();
+  }
+
   start(url: string = liveUrl(), opts: LiveOptions = {}): void {
     this.stop();
+    this.synced = false;
     this.live = new LiveClient(url, {
       onLines: (m) => this.applyLines(m),
       onMetrics: (m) => this.applyMetrics(m),
       onInventoryChanged: () => void this.refresh(),
-      onResync: () => void this.refresh(),
+      onResync: () => this.resync(),
       onStatus: (c) => (this.connected = c),
     }, opts);
   }

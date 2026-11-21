@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch, postJson } from '../lib/api';
-  import { ago, apiErrorText } from '../lib/format';
+  import { ago, apiErrorText, pollStatusText, proxmoxSaveError } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
-  import type { CollectorRow, ProxmoxSettings, ProxmoxTestResult } from '../lib/types';
+  import type { CollectorRow, ProxmoxSettings, ProxmoxStatus, ProxmoxTestResult } from '../lib/types';
   import AddCollectorDialog from './AddCollectorDialog.svelte';
 
   // Proxmox form. The stored secret is never shown or prefilled.
@@ -13,6 +13,7 @@
   let secretSet = $state(false);
   let fingerprint = $state('');
   let pinned = $state<string | null>(null);
+  let pollStatus = $state<ProxmoxStatus | null>(null);
   let seen = $state<string | null>(null);
   let testResult = $state<ProxmoxTestResult | null>(null);
   let pmMsg = $state<string | null>(null);
@@ -31,6 +32,7 @@
       secretSet = p.token_secret_set;
       fingerprint = p.fingerprint ?? '';
       pinned = p.fingerprint;
+      pollStatus = p.status;
     } catch (e) {
       pmFailed = true;
       pmMsg = apiErrorText(e);
@@ -46,11 +48,22 @@
     }
   }
 
+  async function loadPollStatus() {
+    try {
+      pollStatus = (await apiFetch<ProxmoxSettings>('/api/v1/settings/proxmox')).status;
+    } catch {
+      /* the form's own load reports errors */
+    }
+  }
+
   onMount(() => {
     void loadProxmox();
     void loadCollectors();
     if (!dashboard.loaded) void dashboard.refresh();
-    const t = setInterval(loadCollectors, 10_000);
+    const t = setInterval(() => {
+      void loadCollectors();
+      void loadPollStatus();
+    }, 10_000);
     return () => clearInterval(t);
   });
 
@@ -89,8 +102,16 @@
     seen = null;
   }
 
-  const save = () =>
-    runPm(async () => {
+  function save() {
+    // The hub never connects to an unpinned certificate; saving one would
+    // look done while nothing is polled.
+    const blocked = proxmoxSaveError(fingerprint);
+    if (blocked) {
+      pmFailed = true;
+      pmMsg = blocked;
+      return;
+    }
+    return runPm(async () => {
       const p = await postJson<ProxmoxSettings>(
         '/api/v1/settings/proxmox',
         { ...payload(), fingerprint: fingerprint.trim() || null },
@@ -98,9 +119,11 @@
       );
       secretSet = p.token_secret_set;
       pinned = p.fingerprint;
+      pollStatus = p.status;
       tokenSecret = '';
       pmMsg = 'Saved.';
     });
+  }
 
   async function remove(c: CollectorRow) {
     if (!confirm(`Remove collector for ${c.host_name ?? c.host_id}?`)) return;
@@ -137,6 +160,9 @@
     <label for="pm-fp">Pinned certificate fingerprint</label>
     <input id="pm-fp" type="text" bind:value={fingerprint} autocomplete="off" />
     {#if pinned}<p class="muted">Pinned: <code>{pinned}</code></p>{/if}
+    {#if pinned || pollStatus}
+      <p role="status" class:error={pollStatus?.ok === false}>{pollStatusText(pollStatus)}</p>
+    {/if}
     <p>
       <button type="submit" class="btn" disabled={busy}>Test</button>
       <button type="button" class="btn btn-primary" disabled={busy} onclick={save}>Save</button>

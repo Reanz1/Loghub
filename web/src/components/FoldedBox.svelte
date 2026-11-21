@@ -7,18 +7,20 @@
   import BoxFace from './BoxFace.svelte';
   import { errorCount, stockFor } from '../lib/board';
   import { pct } from '../lib/format';
-  import { health, healthLabel, worst } from '../lib/health';
+  import { gaugeWord, health, worst } from '../lib/health';
   import type { LogRow, Source } from '../lib/types';
 
   let {
     source,
     lines,
     skipped = 0,
+    stale = false,
     onopen,
   }: {
     source: Source;
     lines: LogRow[];
     skipped?: number;
+    stale?: boolean;
     onopen: (el: HTMLElement) => void;
   } = $props();
 
@@ -29,7 +31,7 @@
   // A short name for screen readers; the full log is one press away.
   const label = $derived.by(() => {
     const usage = (what: string, v: number | undefined) => {
-      const w = healthLabel(health(v));
+      const w = gaugeWord(health(v), stale);
       return `${what} ${pct(v)}${w ? ` ${w}` : ''}`;
     };
     const parts = [source.name];
@@ -62,6 +64,6 @@
   <span class="fbox-lid" aria-hidden="true"><span class="fbox-notch"></span></span>
   <span class="fbox-side" aria-hidden="true"></span>
   <span class="fbox-front" data-front>
-    <BoxFace {source} {lines} {skipped} />
+    <BoxFace {source} {lines} {skipped} {stale} />
   </span>
 </button>

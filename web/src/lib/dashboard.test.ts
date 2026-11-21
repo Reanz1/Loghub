@@ -98,6 +98,41 @@ describe('Dashboard store', () => {
     expect(logCalls()).toBe(3);
   });
 
+  it('refills history for every subscribed source after a reopen', async () => {
+    vi.useFakeTimers();
+    try {
+      // The hub has stored lines 1-3 of source 1 and 7 of source 2.
+      calls = installFakeFetch((url) => {
+        if (url.startsWith('/api/v1/dashboard')) return [200, { hosts }];
+        if (url.startsWith('/api/v1/sources/1/')) return [200, { lines: [row(1), row(2), row(3)] }];
+        return [200, { lines: [row(7)] }];
+      });
+      const logCalls = () => calls.filter((c) => c.url.includes('/logs')).length;
+      const d = new Dashboard();
+      d.start('wss://x/api/v1/live');
+      FakeWebSocket.instances[0].open();
+      await vi.waitFor(() => expect(logCalls()).toBe(2));
+      const before = d.resyncs;
+      // A line arrives live, then the socket drops and comes back.
+      d.applyLines({ type: 'lines', source: 1, lines: [row(4)], skipped: 0 });
+      FakeWebSocket.instances[0].drop();
+      await vi.advanceTimersByTimeAsync(1000);
+      FakeWebSocket.instances[1].open();
+      await vi.waitFor(() => expect(logCalls()).toBe(4));
+      await vi.waitFor(() => expect(d.linesBySource.get(1)!.map((l) => l.id)).toEqual([1, 2, 3, 4]));
+      expect(d.linesBySource.get(2)!.map((l) => l.id)).toEqual([7]);
+      // Open sheets are told to refetch their page.
+      expect(d.resyncs).toBe(before + 1);
+      // A resync message refills too.
+      FakeWebSocket.instances[1].receive({ type: 'resync' });
+      await vi.waitFor(() => expect(logCalls()).toBe(6));
+      expect(d.linesBySource.get(1)!.map((l) => l.id)).toEqual([1, 2, 3, 4]);
+      d.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('load error uses errorText', async () => {
     calls = installFakeFetch(() => [500, { error: 'boom' }]);
     const d = new Dashboard();

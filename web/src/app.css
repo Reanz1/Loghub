@@ -431,6 +431,19 @@ th {
   line-height: 1.2;
   padding: 0 4px;
 }
+/* An old figure: the bar fades and the word "stale" is printed; the number
+   keeps full contrast. */
+.gauge.is-stale .g-track {
+  opacity: 0.4;
+}
+.gauge.is-stale .g-word {
+  border: 1px dashed currentColor;
+  border-radius: 2px;
+}
+/* A guest deleted in Proxmox stays on the board, drained of colour. */
+.tray.is-removed {
+  filter: grayscale(1);
+}
 .gauge-large {
   font-size: var(--fs-body);
   width: 200px;
