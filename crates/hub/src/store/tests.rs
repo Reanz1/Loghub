@@ -118,7 +118,11 @@ fn second_admin_rejected() {
 #[test]
 fn proxmox_upsert_updates_not_duplicates() {
     let s = SqliteStore::memory().unwrap();
-    s.upsert_proxmox_guests(&[guest(101, "old")]).unwrap();
+    let mut g = guest(101, "old");
+    g.cpu_pct = Some(5.0);
+    g.mem_pct = Some(6.0);
+    s.upsert_proxmox_guests(&[g]).unwrap();
+    assert_eq!(s.latest_metrics().unwrap(), LatestMetrics::default());
     let id1 = s.list_hosts().unwrap()[0].id.clone();
     s.upsert_proxmox_guests(&[guest(101, "new")]).unwrap();
     let hosts = s.list_hosts().unwrap();

@@ -228,24 +228,18 @@ impl Store for SqliteStore {
     fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let ts = now_ms();
         for g in guests {
             let kind = match g.kind {
                 GuestKind::Qemu => "qemu",
                 GuestKind::Lxc => "lxc",
             };
-            let id: String = tx.query_row(
+            tx.execute(
                 "INSERT INTO hosts (id, name, kind, proxmox_node, proxmox_vmid, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (proxmox_node, proxmox_vmid) DO UPDATE SET
-                   name = excluded.name, kind = excluded.kind, status = excluded.status
-                 RETURNING id",
+                   name = excluded.name, kind = excluded.kind, status = excluded.status",
                 params![new_id(), g.name, kind, g.node, g.vmid, g.status],
-                |r| r.get(0),
             )?;
-            if let (Some(cpu), Some(mem)) = (g.cpu_pct, g.mem_pct) {
-                upsert_latest(&tx, "host", &id, Origin::Proxmox, ts, cpu, mem, None)?;
-            }
         }
         tx.commit()?;
         Ok(())
