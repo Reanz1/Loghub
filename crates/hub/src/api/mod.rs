@@ -10,16 +10,17 @@ use crate::ingest;
 use crate::state::AppState;
 
 pub mod collectors;
+pub mod settings;
 
 /// Every hub route: auth, ingest and the session-protected API.
 pub fn router(state: AppState) -> Router {
-    let protected =
-        Router::new()
-            .merge(collectors::router())
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                require_session,
-            ));
+    let protected = Router::new()
+        .merge(collectors::router())
+        .merge(settings::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
     Router::new()
         .merge(auth::router())
         .merge(ingest::router())

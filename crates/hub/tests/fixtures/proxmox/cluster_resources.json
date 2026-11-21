@@ -1,0 +1,71 @@
+{
+  "data": [
+    {
+      "id": "node/pve1",
+      "type": "node",
+      "node": "pve1",
+      "status": "online",
+      "cpu": 0.12,
+      "maxcpu": 8,
+      "mem": 8589934592,
+      "maxmem": 34359738368
+    },
+    {
+      "id": "qemu/101",
+      "type": "qemu",
+      "node": "pve1",
+      "vmid": 101,
+      "name": "docker-main",
+      "status": "running",
+      "cpu": 0.34,
+      "maxcpu": 4,
+      "mem": 2147483648,
+      "maxmem": 4294967296,
+      "template": 0
+    },
+    {
+      "id": "lxc/203",
+      "type": "lxc",
+      "node": "pve1",
+      "vmid": 203,
+      "name": "nginx-proxy",
+      "status": "running",
+      "cpu": 0.02,
+      "maxcpu": 2,
+      "mem": 134217728,
+      "maxmem": 536870912,
+      "template": 0
+    },
+    {
+      "id": "qemu/110",
+      "type": "qemu",
+      "node": "pve1",
+      "vmid": 110,
+      "name": "win-test",
+      "status": "stopped",
+      "cpu": 0,
+      "maxcpu": 4,
+      "mem": 0,
+      "maxmem": 8589934592,
+      "template": 0
+    },
+    {
+      "id": "qemu/9000",
+      "type": "qemu",
+      "node": "pve1",
+      "vmid": 9000,
+      "name": "tmpl-base",
+      "status": "stopped",
+      "maxcpu": 2,
+      "maxmem": 2147483648,
+      "template": 1
+    },
+    {
+      "id": "storage/pve1/local",
+      "type": "storage",
+      "node": "pve1",
+      "storage": "local",
+      "status": "available"
+    }
+  ]
+}
