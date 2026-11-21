@@ -325,6 +325,10 @@ impl Connection {
             Err(end) => end,
         };
         st.registry.disconnect(&id, reg.conn_id);
+        if conn.promoted {
+            // The collector went offline: boards must re-read the inventory.
+            conn.publish(LiveEvent::InventoryChanged);
+        }
         finish(&mut ws, &id, end).await;
     }
 
@@ -425,6 +429,8 @@ impl Connection {
     fn promote(&mut self) {
         self.promoted = true;
         self.st.registry.promote(&self.collector.id, self.conn_id);
+        // The collector is now online: boards must re-read the inventory.
+        self.publish(LiveEvent::InventoryChanged);
     }
 
     /// What `touch_collector` needs: `(id, version, cipher, now)`.
@@ -622,14 +628,22 @@ impl Connection {
 
     async fn on_metrics(
         &mut self,
-        host_metrics: HostMetrics,
+        mut host_metrics: HostMetrics,
         containers: Vec<ContainerMetrics>,
     ) -> Result<(), End> {
         self.resolve(containers.iter().map(|c| c.source.as_str()))
             .await?;
+        // Freshness is judged against hub time, so stamp samples with the
+        // hub's receive time: a guest clock that is off cannot make a dead
+        // collector look current, or a live one look stale.
+        let received = now_ms();
+        host_metrics.ts_ms = received;
         let sources: Arc<[(SourceId, ContainerMetrics)]> = containers
             .into_iter()
-            .filter_map(|c| self.sources.get(&c.source).map(|&sid| (sid, c)))
+            .filter_map(|mut c| {
+                c.ts_ms = received;
+                self.sources.get(&c.source).map(|&sid| (sid, c))
+            })
             .collect();
         let host = self.collector.host_id.clone();
         let (hm, srcs) = (host_metrics.clone(), Arc::clone(&sources));

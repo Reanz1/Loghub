@@ -46,11 +46,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 1);
+        assert_eq!(s.user_version().unwrap(), 2);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 1);
+        assert_eq!(s.user_version().unwrap(), 2);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -216,6 +216,62 @@ fn metrics_latest_per_origin() {
     let so = &l.sources[&sid];
     assert_eq!(so.collector.as_ref().unwrap().cpu_docker_pct, 3.0);
     assert!(so.proxmox.is_none());
+    // Phase 1 keeps only the latest sample: nothing reads history yet, and
+    // an unread, unpruned table would only grow.
+    assert_eq!(s.count_rows("metric_samples"), 0);
+}
+
+#[test]
+fn prune_logs_deletes_only_older_lines() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
+    let rows: Vec<_> = [100, 199, 200, 300]
+        .into_iter()
+        .map(|ts| (sid, line(&format!("at {ts}"), ts)))
+        .collect();
+    s.insert_lines(&rows).unwrap();
+    assert_eq!(s.prune_logs_before(200).unwrap(), 2);
+    let left: Vec<_> = s
+        .logs_before(sid, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|l| l.ts_ms)
+        .collect();
+    assert_eq!(left, [200, 300]);
+    assert_eq!(s.prune_logs_before(200).unwrap(), 0);
+}
+
+#[test]
+fn guests_missing_from_a_poll_are_marked_removed() {
+    let s = SqliteStore::memory().unwrap();
+    s.upsert_proxmox_guests(&[guest(101, "a"), guest(102, "b")])
+        .unwrap();
+    let solo = s.create_standalone_host("solo").unwrap();
+    let n = s
+        .mark_missing_guests_removed(&[("pve1".to_string(), 101)])
+        .unwrap();
+    assert_eq!(n, 1);
+    let status = |name: &str| {
+        s.list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.name == name)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status("a"), "running");
+    assert_eq!(status("b"), "removed");
+    // Standalone hosts are not Proxmox inventory.
+    assert!(
+        s.list_hosts()
+            .unwrap()
+            .iter()
+            .any(|h| h.id == solo && h.status == "unknown")
+    );
+    // A guest that comes back is restored by the next upsert.
+    s.upsert_proxmox_guests(&[guest(102, "b")]).unwrap();
+    assert_eq!(status("b"), "running");
 }
 
 #[test]

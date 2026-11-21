@@ -448,6 +448,75 @@ async fn poller_error_status_keeps_last_ok() {
 }
 
 #[tokio::test]
+async fn poller_marks_vanished_guest_removed() {
+    let pve = start_pve().await;
+    let hub = start_hub();
+    hub.configure(&pve, SECRET).await;
+    let mut last = None;
+    poller::poll_once(&hub.state, &mut last).await;
+    let status = |name: &str| {
+        hub.state
+            .store
+            .list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.name == name)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status("nginx-proxy"), "running");
+
+    // Guest 203 is deleted in Proxmox: it is gone from the next result.
+    let mut body: Value = serde_json::from_str(FIXTURE).unwrap();
+    body["data"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|g| g["vmid"] != 203);
+    *pve.st.body.lock().unwrap() = body.to_string();
+    let mut rx = hub.state.live.subscribe();
+    poller::poll_once(&hub.state, &mut last).await;
+    assert_eq!(status("nginx-proxy"), "removed");
+    assert_eq!(status("docker-main"), "running");
+    let mut inventory = 0;
+    while let Ok(ev) = rx.try_recv() {
+        inventory += usize::from(matches!(ev, LiveEvent::InventoryChanged));
+    }
+    assert_eq!(inventory, 1);
+
+    // A failed poll proves nothing: no further change.
+    *pve.st.status.lock().unwrap() = 500;
+    poller::poll_once(&hub.state, &mut last).await;
+    assert_eq!(status("docker-main"), "running");
+}
+
+#[tokio::test]
+async fn settings_get_includes_poll_status() {
+    let pve = start_pve().await;
+    let hub = start_hub();
+    let r = hub.api(Method::GET, "/api/v1/settings/proxmox", None).await;
+    assert_eq!(r.json["status"], Value::Null, "{}", r.text);
+
+    hub.configure(&pve, SECRET).await;
+    let mut last = None;
+    poller::poll_once(&hub.state, &mut last).await;
+    let r = hub.api(Method::GET, "/api/v1/settings/proxmox", None).await;
+    let s = &r.json["status"];
+    assert_eq!(s["ok"], true, "{}", r.text);
+    assert_eq!(s["last_error"], Value::Null);
+    let ok_ms = s["last_ok_ms"].as_i64().unwrap();
+    assert!(ok_ms > 0);
+
+    *pve.st.status.lock().unwrap() = 500;
+    poller::poll_once(&hub.state, &mut last).await;
+    let r = hub.api(Method::GET, "/api/v1/settings/proxmox", None).await;
+    let s = &r.json["status"];
+    assert_eq!(s["ok"], false, "{}", r.text);
+    assert_eq!(s["last_error"], "HTTP status 500");
+    assert_eq!(s["last_ok_ms"], ok_ms);
+    assert!(!r.text.contains(SECRET));
+}
+
+#[tokio::test]
 async fn poller_idle_without_pin_or_config() {
     let pve = start_pve().await;
     let hub = start_hub();

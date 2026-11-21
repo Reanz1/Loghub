@@ -170,6 +170,10 @@ impl std::fmt::Debug for AdminRow {
 pub trait Store: Send + Sync {
     // Hosts
     fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<()>;
+    /// Sets status `removed` on Proxmox-linked hosts whose `(node, vmid)` is
+    /// not in `present` (the result of a successful poll). Returns how many
+    /// hosts changed.
+    fn mark_missing_guests_removed(&self, present: &[(String, u32)]) -> Result<u64>;
     fn create_standalone_host(&self, name: &str) -> Result<HostId>;
     fn list_hosts(&self) -> Result<Vec<HostRow>>;
 
@@ -207,8 +211,12 @@ pub trait Store: Send + Sync {
         before: Option<i64>,
         limit: u32,
     ) -> Result<Vec<StoredLine>>;
+    /// Deletes lines with `ts_ms < cutoff_ms`; returns how many.
+    fn prune_logs_before(&self, cutoff_ms: i64) -> Result<u64>;
 
     // Metrics
+    /// Updates the latest sample per (owner, origin). History is not kept
+    /// in phase 1.
     fn record_metrics(
         &self,
         host: &HostId,

@@ -16,11 +16,11 @@ use loghub_hub::api::{self, settings};
 use loghub_hub::cli::Cli;
 use loghub_hub::crypto::secretbox::SecretBox;
 use loghub_hub::crypto::tls::{self, ServerTls};
+use loghub_hub::logging::log_filter;
 use loghub_hub::proxmox::{self, CONFIG_SETTING};
 use loghub_hub::state::AppState;
 use loghub_hub::store::{SqliteStore, Store};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing_subscriber::EnvFilter;
 
 const SECRET_KEY_ENV: &str = "LOGHUB_SECRET_KEY";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -34,9 +34,7 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
         .init();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -124,6 +122,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     tracing::info!(listen = %cli.listen, ?strength, "loghub hub listening");
 
     let poller = proxmox::poller::spawn(state.clone());
+    let retention = loghub_hub::retention::spawn(state.store.clone());
     let handle = axum_server::Handle::new();
     tokio::spawn(shutdown_on_signal(int, term, handle.clone(), state.clone()));
     let app = api::router(state);
@@ -132,6 +131,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await;
     poller.abort();
+    retention.abort();
     res.map_err(|e| format!("server: {e}"))?;
     tracing::info!("loghub hub stopped");
     Ok(())

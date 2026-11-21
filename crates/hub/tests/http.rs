@@ -297,12 +297,15 @@ async fn dashboard_shape() {
     assert_eq!(h["kind"], "standalone");
     assert_eq!(h["node"], Value::Null);
     assert_eq!(h["vmid"], Value::Null);
-    assert!(h["status"].is_string());
+    // A standalone host has no inventory status: running-ness comes from
+    // its collector.
+    assert_eq!(h["status"], Value::Null);
     assert_eq!(h["color_tag"], Value::Null);
     assert_eq!(h["metrics"]["cpu_pct"], 10.0);
     assert_eq!(h["metrics"]["mem_pct"], 20.0);
     assert_eq!(h["metrics"]["origin"], "collector");
     assert_eq!(h["metrics"]["ts_ms"], now);
+    assert_eq!(h["metrics"]["stale"], false);
     assert_eq!(
         h["collector"],
         json!({"id": collector.0, "online": false, "version": null, "cipher": null})
@@ -318,7 +321,7 @@ async fn dashboard_shape() {
     assert_eq!(s["state"], "running");
     assert_eq!(
         s["metrics"],
-        json!({"cpu_pct": 12.5, "cpu_docker_pct": 50.0, "mem_pct": 40.0, "ts_ms": now})
+        json!({"cpu_pct": 12.5, "cpu_docker_pct": 50.0, "mem_pct": 40.0, "ts_ms": now, "stale": false})
     );
 
     let vm = host_json(&r.json, "vm-a");
@@ -392,6 +395,75 @@ async fn proxmox_metrics_when_collector_stale() {
     let m = &host_json(&r.json, "lonely")["metrics"];
     assert_eq!(m["origin"], "collector", "{m}");
     assert_eq!(m["cpu_pct"], 1.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_older_than_30_s_are_flagged_stale() {
+    let hub = start_hub().await;
+    let st = hub.store();
+    let (host, _, _) = hub.enrol("docker-main");
+    let ids = st
+        .upsert_sources(&host, &[source("docker:old"), source("docker:new")])
+        .unwrap();
+    let now = now_ms();
+    st.record_metrics(
+        &host,
+        Origin::Collector,
+        &host_metrics(now - 31_000, 1.0, 2.0),
+        &[
+            (ids[0].1, container_metrics("docker:old", now - 31_000)),
+            (ids[1].1, container_metrics("docker:new", now - 1_000)),
+        ],
+    )
+    .unwrap();
+    let r = hub.api(Method::GET, "/api/v1/dashboard", None).await;
+    let h = host_json(&r.json, "docker-main");
+    // Values are kept, only flagged.
+    assert_eq!(h["metrics"]["stale"], true, "{h}");
+    assert_eq!(h["metrics"]["cpu_pct"], 1.0);
+    let old = &h["sources"][0]["metrics"];
+    assert_eq!(old["stale"], true, "{old}");
+    assert_eq!(old["cpu_pct"], 12.5);
+    assert_eq!(h["sources"][1]["metrics"]["stale"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collector_metrics_freshness_uses_hub_receive_time() {
+    let hub = start_hub().await;
+    let (host, _, token) = hub.enrol("docker-main");
+    let mut ws = collector_session(&hub, &token).await;
+    send_collector(
+        &mut ws,
+        &CollectorMsg::Sources {
+            sources: vec![source("docker:api")],
+        },
+    )
+    .await;
+    wait_source(&hub, &host, "docker:api").await;
+    // The guest clock is an hour behind.
+    let guest = now_ms() - 3_600_000;
+    let before = now_ms();
+    send_collector(
+        &mut ws,
+        &CollectorMsg::Metrics {
+            host: host_metrics(guest, 10.0, 20.0),
+            containers: vec![container_metrics("docker:api", guest)],
+        },
+    )
+    .await;
+    wait_until("metrics stored", || async {
+        let dash = hub.api(Method::GET, "/api/v1/dashboard", None).await.json;
+        !host_json(&dash, "docker-main")["sources"][0]["metrics"].is_null()
+    })
+    .await;
+    let dash = hub.api(Method::GET, "/api/v1/dashboard", None).await.json;
+    let h = host_json(&dash, "docker-main");
+    assert_eq!(h["metrics"]["origin"], "collector", "{h}");
+    assert_eq!(h["metrics"]["stale"], false, "{h}");
+    assert!(h["metrics"]["ts_ms"].as_i64().unwrap() >= before, "{h}");
+    let m = &h["sources"][0]["metrics"];
+    assert_eq!(m["stale"], false, "{m}");
+    assert!(m["ts_ms"].as_i64().unwrap() >= before, "{m}");
 }
 
 // ---------------------------------------------------------------------------

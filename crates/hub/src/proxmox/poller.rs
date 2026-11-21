@@ -77,6 +77,10 @@ async fn apply(
     let samples = store::blocking(st.store.clone(), move |s| {
         let list: Vec<_> = guests.iter().map(|g| g.guest.clone()).collect();
         s.upsert_proxmox_guests(&list)?;
+        // A successful poll is the whole inventory: linked hosts missing
+        // from it were deleted in Proxmox and are shown as removed.
+        let present: Vec<(String, u32)> = list.iter().map(|g| (g.node.clone(), g.vmid)).collect();
+        s.mark_missing_guests_removed(&present)?;
         let ids: HashMap<(String, u32), HostId> = s
             .list_hosts()?
             .into_iter()

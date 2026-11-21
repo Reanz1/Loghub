@@ -21,8 +21,15 @@ use crate::store::{
     self, CollectorRow, HostId, HostSample, LatestMetrics, Origin, PerOrigin, SourceRow, StoreError,
 };
 
-/// A collector sample younger than this wins over a Proxmox one.
+/// A collector sample younger than this wins over a Proxmox one; any sample
+/// at least this old is shown with `stale: true`. Sample times are hub
+/// receive times (see `ingest`), so a guest clock cannot skew this.
 pub const COLLECTOR_FRESH_MS: i64 = 30_000;
+
+/// True when a sample taken at `ts_ms` is too old to present as current.
+pub fn is_stale(ts_ms: i64, now: i64) -> bool {
+    now - ts_ms >= COLLECTOR_FRESH_MS
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -53,12 +60,19 @@ pub(crate) fn origin_str(o: Origin) -> &'static str {
 }
 
 /// Host CPU/RAM figures as shown in the dashboard and live socket.
-pub(crate) fn host_metrics_json(cpu_pct: f32, mem_pct: f32, origin: Origin, ts_ms: i64) -> Value {
+pub(crate) fn host_metrics_json(
+    cpu_pct: f32,
+    mem_pct: f32,
+    origin: Origin,
+    ts_ms: i64,
+    stale: bool,
+) -> Value {
     json!({
         "cpu_pct": cpu_pct,
         "mem_pct": mem_pct,
         "origin": origin_str(origin),
         "ts_ms": ts_ms,
+        "stale": stale,
     })
 }
 
@@ -68,12 +82,14 @@ pub(crate) fn source_metrics_json(
     cpu_docker_pct: f32,
     mem_pct: f32,
     ts_ms: i64,
+    stale: bool,
 ) -> Value {
     json!({
         "cpu_pct": cpu_pct,
         "cpu_docker_pct": cpu_docker_pct,
         "mem_pct": mem_pct,
         "ts_ms": ts_ms,
+        "stale": stale,
     })
 }
 
@@ -107,13 +123,16 @@ fn collector_json(st: &AppState, c: &CollectorRow) -> Value {
     })
 }
 
-fn source_json(r: &SourceRow, metrics: &LatestMetrics) -> Value {
+fn source_json(r: &SourceRow, metrics: &LatestMetrics, now: i64) -> Value {
     let i = &r.info;
     let m = metrics
         .sources
         .get(&r.id)
         .and_then(|m| m.collector.as_ref())
-        .map(|s| source_metrics_json(s.cpu_pct, s.cpu_docker_pct, s.mem_pct, s.ts_ms));
+        .map(|s| {
+            let stale = is_stale(s.ts_ms, now);
+            source_metrics_json(s.cpu_pct, s.cpu_docker_pct, s.mem_pct, s.ts_ms, stale)
+        });
     json!({
         "id": r.id.0,
         "key": i.key,
@@ -152,22 +171,27 @@ async fn dashboard(State(st): State<AppState>) -> Result<Response, Response> {
                 .hosts
                 .get(&h.id)
                 .and_then(|m| pick_host_sample(m, now))
-                .map(|(s, o)| host_metrics_json(s.cpu_pct, s.mem_pct, o, s.ts_ms));
+                .map(|(s, o)| {
+                    host_metrics_json(s.cpu_pct, s.mem_pct, o, s.ts_ms, is_stale(s.ts_ms, now))
+                });
             let collector = by_host
                 .get(&h.id)
                 .and_then(|l| pick_collector(&st, l))
                 .map(|c| collector_json(&st, c));
             let srcs: Vec<Value> = sources
                 .get(&h.id)
-                .map(|l| l.iter().map(|r| source_json(r, &metrics)).collect())
+                .map(|l| l.iter().map(|r| source_json(r, &metrics, now)).collect())
                 .unwrap_or_default();
+            // A standalone host has no inventory: whether it runs is
+            // known only from its collector, so no status is claimed.
+            let status = (h.kind != "standalone").then_some(&h.status);
             json!({
                 "id": h.id.0,
                 "name": h.name,
                 "kind": h.kind,
                 "node": h.proxmox_node,
                 "vmid": h.proxmox_vmid,
-                "status": h.status,
+                "status": status,
                 "color_tag": h.color_tag,
                 "metrics": m,
                 "collector": collector,

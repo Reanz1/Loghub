@@ -133,20 +133,48 @@ async fn hub_url(st: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<String
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "bad_host"))
 }
 
+/// The Docker-mode snippet: the same service as `deploy/collector/compose.yaml`
+/// with this enrolment's values filled in.
 fn compose_snippet(hub_url: &str, token: &str, fingerprint: &str) -> String {
     format!(
         "services:
   loghub-collector:
     image: loghub-collector:dev
-    restart: unless-stopped
+    container_name: loghub-collector
+    # A rejected token exits 3; stop retrying after five attempts.
+    restart: on-failure:5
     environment:
       LOGHUB_HUB_URL: \"{hub_url}\"
       LOGHUB_TOKEN: \"{token}\"
       LOGHUB_FINGERPRINT: \"{fingerprint}\"
     volumes:
+      # `:ro` does not make the Docker API read-only: anything that reaches
+      # the socket can control Docker. The read-only guarantee is the
+      # collector's code, which only lists containers and reads logs and
+      # stats. For defence in depth, put a socket proxy that allows only
+      # read endpoints in front and set DOCKER_HOST (tcp://...) to it.
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - collector-state:/var/lib/loghub-collector
+    # The collector runs as UID 10001 and needs the group of the Docker socket.
+    group_add:
+      # replace with: getent group docker | cut -d: -f3
+      - \"<DOCKER_GID>\"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  collector-state:
 "
     )
+}
+
+/// Enrolment outcome inside the store call.
+enum Enrolled {
+    Created(CollectorId, HostId),
+    NoHost,
+    HostHasCollector,
 }
 
 async fn enrol(
@@ -163,19 +191,28 @@ async fn enrol(
         let host = match target {
             Target::Existing(id) => {
                 if !s.list_hosts()?.iter().any(|h| h.id == id) {
-                    return Ok(None);
+                    return Ok(Enrolled::NoHost);
+                }
+                // One collector per host: a second one would mix two guests'
+                // sources under one box.
+                if s.list_collectors()?.iter().any(|c| c.host_id == id) {
+                    return Ok(Enrolled::HostHasCollector);
                 }
                 id
             }
             Target::New(name) => s.create_standalone_host(&name)?,
         };
         let collector = s.create_collector(&host, &hash)?;
-        Ok::<_, StoreError>(Some((collector, host)))
+        Ok::<_, StoreError>(Enrolled::Created(collector, host))
     })
     .await
     .map_err(internal)?;
-    let Some((collector, host)) = created else {
-        return Err(error(StatusCode::NOT_FOUND, "not_found"));
+    let (collector, host) = match created {
+        Enrolled::Created(c, h) => (c, h),
+        Enrolled::NoHost => return Err(error(StatusCode::NOT_FOUND, "not_found")),
+        Enrolled::HostHasCollector => {
+            return Err(error(StatusCode::CONFLICT, "host_has_collector"));
+        }
     };
     tracing::info!(collector = %collector.0, host = %host.0, "collector enrolled");
     let fingerprint = st.tls_fingerprint.to_string();
@@ -274,6 +311,20 @@ mod tests {
         ] {
             assert_eq!(hub_url_from_host(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn compose_snippet_matches_the_deploy_file() {
+        let file = include_str!("../../../../deploy/collector/compose.yaml");
+        let file = &file[file.find("services:").unwrap()..];
+        let filled = file
+            .replace("wss://192.0.2.10:8443", "wss://192.0.2.20:8443")
+            .replace("lhc_replace_me", "lhc_tok")
+            .replace("sha256:replace-with-64-hex-characters", "sha256:ab");
+        assert_eq!(
+            compose_snippet("wss://192.0.2.20:8443", "lhc_tok", "sha256:ab"),
+            filled
+        );
     }
 
     #[test]

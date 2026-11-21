@@ -29,8 +29,9 @@ const MAX_BODY: usize = 8 << 20;
 /// Text carried by the pinned verifier's mismatch error.
 const MISMATCH_TEXT: &str = "certificate fingerprint mismatch";
 
-/// Why a Proxmox call failed. `Display` is short, secret-free text that is
-/// stored in `proxmox_status` and shown in the UI.
+/// Why a Proxmox call failed. `Display` is short, fixed, secret-free text:
+/// the poller stores it in `proxmox_status`, `GET /api/v1/settings/proxmox`
+/// returns it as `status.last_error`, and Settings -> Sources shows it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProxmoxError {
     #[error("unauthorized: check token id and secret")]

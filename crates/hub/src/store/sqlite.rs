@@ -17,7 +17,13 @@ use super::{
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
-const MIGRATIONS: &[&str] = &[include_str!("migrations/001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_init.sql"),
+    include_str!("migrations/002_log_retention.sql"),
+];
+/// Rows deleted per statement by `prune_logs_before`, so the connection
+/// lock is released between batches and ingest keeps flowing.
+const PRUNE_BATCH: i64 = 5000;
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -48,6 +54,14 @@ impl SqliteStore {
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
+    /// Row count of `table` (a fixed name from a test).
+    #[cfg(test)]
+    pub(crate) fn count_rows(&self, table: &str) -> i64 {
+        self.conn()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -72,10 +86,6 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
-}
-
-fn to_i64(v: u64) -> i64 {
-    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 /// Map unique/primary-key violations to `AlreadyExists`.
@@ -468,6 +478,49 @@ impl Store for SqliteStore {
         Ok(out)
     }
 
+    fn prune_logs_before(&self, cutoff_ms: i64) -> Result<u64> {
+        let mut total = 0u64;
+        loop {
+            let n = self.conn().execute(
+                "DELETE FROM log_lines WHERE id IN
+                   (SELECT id FROM log_lines WHERE ts_ms < ?1 LIMIT ?2)",
+                params![cutoff_ms, PRUNE_BATCH],
+            )?;
+            total += n as u64;
+            if (n as i64) < PRUNE_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
+    fn mark_missing_guests_removed(&self, present: &[(String, u32)]) -> Result<u64> {
+        let present: std::collections::HashSet<(&str, u32)> =
+            present.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let linked: Vec<(String, String, u32)> = {
+            let mut st = tx.prepare(
+                "SELECT id, proxmox_node, proxmox_vmid FROM hosts
+                 WHERE proxmox_node IS NOT NULL AND proxmox_vmid IS NOT NULL
+                   AND status <> 'removed'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut n = 0u64;
+        for (id, node, vmid) in linked {
+            if !present.contains(&(node.as_str(), vmid)) {
+                tx.execute(
+                    "UPDATE hosts SET status = 'removed' WHERE id = ?1",
+                    params![id],
+                )?;
+                n += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     fn record_metrics(
         &self,
         host: &HostId,
@@ -477,47 +530,8 @@ impl Store for SqliteStore {
     ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let o = origin_to_int(origin);
-        let insert_sample = |owner_kind: &str,
-                             owner_id: &str,
-                             ts: i64,
-                             cpu: f32,
-                             mem: f32,
-                             cpu_docker: Option<f32>,
-                             used: u64,
-                             total: u64|
-         -> rusqlite::Result<()> {
-            tx.execute(
-                "INSERT INTO metric_samples
-                   (owner_kind, owner_id, origin, ts_ms, cpu_pct, mem_pct, cpu_docker_pct,
-                    mem_used_bytes, mem_total_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    owner_kind,
-                    owner_id,
-                    o,
-                    ts,
-                    f64::from(cpu),
-                    f64::from(mem),
-                    cpu_docker.map(f64::from),
-                    to_i64(used),
-                    to_i64(total)
-                ],
-            )?;
-            Ok(())
-        };
         upsert_latest(
             &tx, "host", &host.0, origin, m.ts_ms, m.cpu_pct, m.mem_pct, None,
-        )?;
-        insert_sample(
-            "host",
-            &host.0,
-            m.ts_ms,
-            m.cpu_pct,
-            m.mem_pct,
-            None,
-            m.mem_used_bytes,
-            m.mem_total_bytes,
         )?;
         for (sid, c) in containers {
             let owner = sid.0.to_string();
@@ -530,16 +544,6 @@ impl Store for SqliteStore {
                 c.cpu_pct,
                 c.mem_pct,
                 Some(c.cpu_docker_pct),
-            )?;
-            insert_sample(
-                "source",
-                &owner,
-                c.ts_ms,
-                c.cpu_pct,
-                c.mem_pct,
-                Some(c.cpu_docker_pct),
-                c.mem_used_bytes,
-                c.mem_limit_bytes,
             )?;
         }
         tx.commit()?;

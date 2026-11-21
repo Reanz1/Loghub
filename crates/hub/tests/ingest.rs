@@ -22,7 +22,7 @@ use loghub_proto::{
     CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, Level, LogLine,
     PROTOCOL_VERSION, SourceInfo, SourceState,
 };
-use loghub_tls::Fingerprint;
+use loghub_tls::{Fingerprint, Strength};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -667,6 +667,29 @@ async fn config_pushed_to_connected_collector() {
     assert!(run.finished().await.is_ok());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn inventory_changed_on_promote_and_disconnect() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut live = hub.state.live.subscribe();
+    async fn next_inventory(live: &mut tokio::sync::broadcast::Receiver<LiveEvent>) {
+        tokio::time::timeout(WAIT, async {
+            while !matches!(live.recv().await.unwrap(), LiveEvent::InventoryChanged) {}
+        })
+        .await
+        .expect("InventoryChanged");
+    }
+    // No data sent: promotion after the 1 s window must still be announced.
+    let mut ws = raw_session(&hub, &e.token).await;
+    next_inventory(&mut live).await;
+    assert!(hub.state.registry.online(&e.collector));
+    // Going offline is announced too.
+    ws.close(None).await.unwrap();
+    drop(ws);
+    next_inventory(&mut live).await;
+    wait_online(&hub, &e.collector, false).await;
+}
+
 // ---------------------------------------------------------------------------
 // One connection per collector
 
@@ -744,14 +767,23 @@ async fn enrol_returns_token_once() {
     for want in [
         "loghub-collector:",
         "image: loghub-collector:dev",
-        "restart: unless-stopped",
+        "restart: on-failure:5",
         "LOGHUB_HUB_URL: \"wss://192.0.2.10:8443\"",
         &format!("LOGHUB_TOKEN: \"{token}\""),
         &format!("LOGHUB_FINGERPRINT: \"{fp}\""),
         "- /var/run/docker.sock:/var/run/docker.sock:ro",
+        "- collector-state:/var/lib/loghub-collector",
+        "group_add:",
+        "- \"<DOCKER_GID>\"",
+        "# replace with: getent group docker | cut -d: -f3",
+        "read_only: true",
+        "cap_drop: [ALL]",
+        "- no-new-privileges:true",
+        "\nvolumes:\n  collector-state:\n",
     ] {
         assert!(compose.contains(want), "missing {want:?} in\n{compose}");
     }
+    assert!(!compose.contains("unless-stopped"), "{compose}");
     let host_id = r.json["host_id"].as_str().unwrap().to_string();
     let collector_id = r.json["collector_id"].as_str().unwrap().to_string();
     let hosts = hub.store().list_hosts().unwrap();
@@ -796,6 +828,18 @@ async fn enrol_existing_host_and_validation() {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     assert_eq!(r.json["host_id"], host.0.as_str());
+
+    // One collector per host: a second enrolment is refused.
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"host_id": host.0})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "host_has_collector"}));
+    assert_eq!(hub.store().list_collectors().unwrap().len(), 1);
 
     let bad = [
         json!({}),
@@ -1124,4 +1168,117 @@ async fn sources_capped_at_1000_per_host() {
         .unwrap();
     assert_eq!(s0.info.state, SourceState::Exited);
     assert!(hub.state.registry.online(&e.collector));
+}
+
+// ---------------------------------------------------------------------------
+// Hub restart
+
+/// A hub served on a fixed listener with a handle that drops every
+/// connection on shutdown, like a stopped process.
+fn serve_hub_on(
+    listener: std::net::TcpListener,
+    dir: &std::path::Path,
+) -> (AppState, axum_server::Handle<SocketAddr>) {
+    let store = Arc::new(SqliteStore::open(dir.join("loghub.db")).unwrap());
+    let cert = tls::load_or_create(dir).unwrap();
+    let mut state = AppState::for_tests(store);
+    state.tls_fingerprint = cert.fingerprint;
+    let rustls =
+        loghub_tls::server_config(cert.cert_der.clone(), cert.key_der.clone(), Strength::Auto)
+            .unwrap();
+    let server = axum_server::from_tcp_rustls(
+        listener,
+        axum_server::tls_rustls::RustlsConfig::from_config(rustls),
+    )
+    .unwrap();
+    let handle = axum_server::Handle::new();
+    let app = loghub_hub::api::router(state.clone());
+    let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+    let h = handle.clone();
+    tokio::spawn(async move {
+        let _ = server.handle(h).serve(svc).await;
+    });
+    (state, handle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_restart_loses_no_buffered_lines_and_duplicates_none() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let cfg_dir = hub.dir.clone();
+    // Run our own hub on a fixed port, over the enrolled database.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (state, handle) = serve_hub_on(listener, &cfg_dir);
+    let mut lcfg = hub.link_cfg(&e.token);
+    lcfg.hub_url = Url::parse(&format!("wss://{addr}")).unwrap();
+
+    // The collector side: link::run in a reconnect loop over one outbox.
+    let outbox = Arc::new(Mutex::new(Outbox::new(64 << 20)));
+    let notify = Arc::new(Notify::new());
+    let ends = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let collector = tokio::spawn({
+        let (o, n, ends) = (outbox.clone(), notify.clone(), ends.clone());
+        async move {
+            loop {
+                let (config_tx, _rx) = watch::channel(CollectorConfig::default());
+                let _ = link::run(&lcfg, o.clone(), n.clone(), config_tx).await;
+                ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
+    let push = |text: String| {
+        outbox.lock().unwrap().push_line(line("docker:app", &text));
+        notify.notify_one();
+    };
+    outbox
+        .lock()
+        .unwrap()
+        .set_sources(vec![source("docker:app")]);
+    for i in 0..20 {
+        push(format!("before {i}"));
+    }
+    wait_lines(&hub, &e.host, "docker:app", 20).await;
+
+    // Stop the hub the way SIGTERM does: collectors are closed, then the
+    // server stops and the port closes.
+    state.registry.kick_all();
+    handle.shutdown();
+    drop(state);
+    wait_until("collector saw the hub go away", || async {
+        ends.load(std::sync::atomic::Ordering::SeqCst) >= 1
+    })
+    .await;
+    for i in 0..300 {
+        push(format!("during {i}"));
+    }
+    // Let a few reconnect attempts fail against the closed port.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(outbox.lock().unwrap().dropped(), 0);
+
+    // Start it again on the same port with the same certificate.
+    let listener = std::net::TcpListener::bind(addr).unwrap();
+    let (_state2, handle2) = serve_hub_on(listener, &cfg_dir);
+    for i in 0..20 {
+        push(format!("after {i}"));
+    }
+    wait_lines(&hub, &e.host, "docker:app", 340).await;
+    // Give any duplicate a chance to arrive before counting.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stored: Vec<String> = wait_lines(&hub, &e.host, "docker:app", 340)
+        .await
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    let mut want: Vec<String> = (0..20).map(|i| format!("before {i}")).collect();
+    want.extend((0..300).map(|i| format!("during {i}")));
+    want.extend((0..20).map(|i| format!("after {i}")));
+    let mut got = stored.clone();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "every line exactly once");
+    assert_eq!(outbox.lock().unwrap().dropped(), 0);
+    collector.abort();
+    handle2.shutdown();
 }

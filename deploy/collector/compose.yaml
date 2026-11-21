@@ -1,23 +1,28 @@
 # Loghub collector in Docker mode. Configuration is environment only; the
-# hub's "Add a collector" dialog prints values for the three LOGHUB_* lines.
+# hub's "Add a collector" dialog prints this file with the three LOGHUB_*
+# values filled in.
 services:
   loghub-collector:
     image: loghub-collector:dev
     container_name: loghub-collector
-    restart: unless-stopped
+    # A rejected token exits 3; stop retrying after five attempts.
+    restart: on-failure:5
     environment:
       LOGHUB_HUB_URL: "wss://192.0.2.10:8443"
       LOGHUB_TOKEN: "lhc_replace_me"
       LOGHUB_FINGERPRINT: "sha256:replace-with-64-hex-characters"
     volumes:
-      # Read-only: the collector only lists containers and reads their logs.
+      # `:ro` does not make the Docker API read-only: anything that reaches
+      # the socket can control Docker. The read-only guarantee is the
+      # collector's code, which only lists containers and reads logs and
+      # stats. For defence in depth, put a socket proxy that allows only
+      # read endpoints in front and set DOCKER_HOST (tcp://...) to it.
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - collector-state:/var/lib/loghub-collector
-    # The collector runs as UID 10001. Give it the group that owns the Docker
-    # socket on THIS host: replace 999 with the output of
-    #   getent group docker | cut -d: -f3
+    # The collector runs as UID 10001 and needs the group of the Docker socket.
     group_add:
-      - "999"
+      # replace with: getent group docker | cut -d: -f3
+      - "<DOCKER_GID>"
     read_only: true
     cap_drop: [ALL]
     security_opt:

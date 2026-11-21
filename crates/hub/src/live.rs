@@ -252,14 +252,15 @@ impl Subscriber {
         if show_host {
             self.hosts.insert(
                 host.0.clone(),
-                host_metrics_json(m.cpu_pct, m.mem_pct, origin, m.ts_ms),
+                // Just received, so never stale.
+                host_metrics_json(m.cpu_pct, m.mem_pct, origin, m.ts_ms, false),
             );
         }
         for (sid, c) in sources {
             if self.subs.contains_key(sid) {
                 self.sources.insert(
                     sid.0.to_string(),
-                    source_metrics_json(c.cpu_pct, c.cpu_docker_pct, c.mem_pct, c.ts_ms),
+                    source_metrics_json(c.cpu_pct, c.cpu_docker_pct, c.mem_pct, c.ts_ms, false),
                 );
             }
         }

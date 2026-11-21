@@ -20,7 +20,7 @@ use serde_json::json;
 use url::Url;
 
 use crate::auth::{JsonBody, error, internal_in};
-use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, client::ProxmoxClient};
+use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING, client::ProxmoxClient};
 use crate::state::AppState;
 use crate::store;
 
@@ -151,9 +151,23 @@ fn view(cfg: Option<&ProxmoxConfig>) -> serde_json::Value {
     }
 }
 
+/// `view` plus `status`: the last poll outcome (`{ok, last_error,
+/// last_ok_ms}`), or `null` before the first poll.
+async fn view_with_status(
+    st: &AppState,
+    cfg: Option<&ProxmoxConfig>,
+) -> Result<serde_json::Value, Response> {
+    let status = store::blocking(st.store.clone(), |s| s.get_setting(STATUS_SETTING))
+        .await
+        .map_err(internal)?;
+    let mut v = view(cfg);
+    v["status"] = status.unwrap_or(serde_json::Value::Null);
+    Ok(v)
+}
+
 async fn get_proxmox(State(st): State<AppState>) -> Result<Response, Response> {
     let cfg = load(&st).await?;
-    Ok(Json(view(cfg.as_ref())).into_response())
+    Ok(Json(view_with_status(&st, cfg.as_ref()).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -206,7 +220,7 @@ async fn put_proxmox(
         pinned = cfg.fingerprint.is_some(),
         "proxmox settings saved"
     );
-    Ok(Json(view(Some(&cfg))).into_response())
+    Ok(Json(view_with_status(&st, Some(&cfg)).await?).into_response())
 }
 
 #[derive(Deserialize)]
