@@ -1,0 +1,121 @@
+import { SvelteMap } from 'svelte/reactivity';
+import { apiFetch } from '../api';
+import { LiveClient, liveUrl } from '../live';
+import type { DashboardResponse, Host, LinesMsg, LogRow, MetricsMsg } from '../types';
+
+export const LINE_CAP = 200;
+const HISTORY_LIMIT = 50;
+
+export class Dashboard {
+  hosts = $state<Host[]>([]);
+  loaded = $state(false);
+  error = $state<string | null>(null);
+  connected = $state(false);
+  linesBySource = new SvelteMap<number, LogRow[]>();
+
+  private live: LiveClient | null = null;
+  private refreshing: Promise<void> | null = null;
+  private again = false;
+
+  /** Appends new lines (ids above the newest held), keeping the newest 200. */
+  applyLines(msg: LinesMsg): void {
+    this.merge(msg.source, msg.lines);
+  }
+
+  private merge(source: number, incoming: LogRow[]): void {
+    const cur = this.linesBySource.get(source) ?? [];
+    const seen = new Set(cur.map((l) => l.id));
+    const add = incoming.filter((l) => !seen.has(l.id));
+    if (add.length === 0) return;
+    const next = [...cur, ...add].sort((a, b) => a.id - b.id);
+    this.linesBySource.set(source, next.length > LINE_CAP ? next.slice(-LINE_CAP) : next);
+  }
+
+  /** Merges pushed figures into the hosts they name; others stay as they are. */
+  applyMetrics(msg: MetricsMsg): void {
+    const sourceMetrics = msg.sources ?? {};
+    const hostMetrics = msg.hosts ?? {};
+    for (const h of this.hosts) {
+      const hm = hostMetrics[h.id];
+      if (hm) h.metrics = hm;
+      for (const s of h.sources) {
+        const sm = sourceMetrics[String(s.id)];
+        if (sm) s.metrics = sm;
+      }
+    }
+  }
+
+  /** Reloads the inventory; calls arriving mid-flight trigger one more run. */
+  refresh(): Promise<void> {
+    if (this.refreshing) {
+      this.again = true;
+      return this.refreshing;
+    }
+    this.refreshing = (async () => {
+      try {
+        do {
+          this.again = false;
+          await this.load();
+        } while (this.again);
+      } finally {
+        this.refreshing = null;
+      }
+    })();
+    return this.refreshing;
+  }
+
+  private async load(): Promise<void> {
+    try {
+      const res = await apiFetch<DashboardResponse>('/api/v1/dashboard');
+      this.hosts = res.hosts;
+      this.loaded = true;
+      this.error = null;
+    } catch (e) {
+      this.error = e instanceof Error ? e.message : 'load failed';
+      return;
+    }
+    const ids = this.hosts.flatMap((h) => h.sources.map((s) => s.id));
+    this.live?.subscribe(ids);
+    await Promise.all(
+      this.hosts
+        .flatMap((h) => h.sources)
+        .filter((s) => s.logs_available)
+        .map(async (s) => {
+          try {
+            const r = await apiFetch<{ lines: LogRow[] }>(
+              `/api/v1/sources/${s.id}/logs?limit=${HISTORY_LIMIT}`,
+            );
+            this.merge(s.id, r.lines);
+          } catch {
+            /* history is best effort; live lines still arrive */
+          }
+        }),
+    );
+  }
+
+  start(url: string = liveUrl()): void {
+    this.stop();
+    this.live = new LiveClient(url, {
+      onLines: (m) => this.applyLines(m),
+      onMetrics: (m) => this.applyMetrics(m),
+      onInventoryChanged: () => void this.refresh(),
+      onResync: () => void this.refresh(),
+      onStatus: (c) => (this.connected = c),
+    });
+  }
+
+  stop(): void {
+    this.live?.close();
+    this.live = null;
+    this.connected = false;
+  }
+
+  reset(): void {
+    this.stop();
+    this.hosts = [];
+    this.loaded = false;
+    this.linesBySource.clear();
+  }
+}
+
+export const dashboard = new Dashboard();

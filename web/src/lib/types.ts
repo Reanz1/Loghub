@@ -1,0 +1,93 @@
+export type Level = 'error' | 'warn' | 'info' | 'debug' | 'unknown';
+export interface LogRow {
+  id: number;
+  ts_ms: number;
+  level: Level;
+  stream: string;
+  text: string;
+}
+export interface HostMetrics {
+  cpu_pct: number;
+  mem_pct: number;
+  origin: 'collector' | 'proxmox';
+  ts_ms: number;
+}
+export interface SourceMetrics {
+  cpu_pct: number;
+  cpu_docker_pct: number;
+  mem_pct: number;
+  ts_ms: number;
+}
+export interface Source {
+  id: number;
+  key: string;
+  name: string;
+  kind: 'container' | 'journal' | 'file';
+  stack: string | null;
+  logs_available: boolean;
+  unavailable_reason: string | null;
+  state: 'running' | 'exited' | 'restarting' | 'paused' | 'created' | 'unknown';
+  metrics: SourceMetrics | null;
+}
+export interface CollectorSummary {
+  id: string;
+  online: boolean;
+  version: string | null;
+  cipher: string | null;
+}
+export interface Host {
+  id: string;
+  name: string;
+  kind: 'qemu' | 'lxc' | 'standalone';
+  node: string | null;
+  vmid: number | null;
+  status: string | null;
+  color_tag: string | null;
+  metrics: HostMetrics | null;
+  collector: CollectorSummary | null;
+  sources: Source[];
+}
+export interface DashboardResponse {
+  hosts: Host[];
+}
+export interface LinesMsg {
+  type: 'lines';
+  source: number;
+  lines: LogRow[];
+  skipped: number;
+}
+export interface MetricsMsg {
+  type: 'metrics';
+  hosts: Record<string, HostMetrics>;
+  sources: Record<string, SourceMetrics>;
+}
+export interface CollectorRow {
+  id: string;
+  host_id: string;
+  host_name: string | null;
+  online: boolean;
+  version: string | null;
+  cipher: string | null;
+  last_seen_ms: number | null;
+}
+export interface EnrolResponse {
+  collector_id: string;
+  host_id: string;
+  token: string;
+  fingerprint: string;
+  hub_url: string;
+  commands: { systemd: string; docker_compose: string };
+}
+export interface ProxmoxSettings {
+  base_url: string | null;
+  token_id: string | null;
+  token_secret_set: boolean;
+  fingerprint: string | null;
+}
+export interface ProxmoxTestResult {
+  ok: boolean;
+  fingerprint_seen: string | null;
+  guests_found: number | null;
+  error: string | null;
+}
+export type Strength = 'auto' | 'aes256' | 'chacha20' | 'aes128';
