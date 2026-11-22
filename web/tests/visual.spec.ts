@@ -297,6 +297,168 @@ test('phone 390px', async ({ page }) => {
   await page.screenshot({ path: join(SHOTS, 'phone-390px.png') });
 });
 
+test('page slide: camera dolly between pages, back, interrupt, focus', async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page);
+  await setStyle(page, 'papercraft');
+  await demoBox(page);
+  await page.mouse.move(120, 860);
+  await settle(page);
+  const side = page.getByRole('navigation', { name: 'Main' });
+  const link = (name: string) => side.getByRole('link', { name, exact: true });
+  const pages = page.locator('main .felt');
+
+  /** Pauses every animation at `t` ms and waits until that frame is on screen. */
+  const freeze = (t: number) =>
+    page.evaluate(
+      (t) =>
+        new Promise<void>((r) => {
+          for (const a of document.getAnimations()) {
+            a.pause();
+            a.currentTime = t;
+          }
+          requestAnimationFrame(() => requestAnimationFrame(() => r()));
+        }),
+      t,
+    );
+  /** Freezes every animation at each time in turn and takes a picture. */
+  async function scrub(name: string, times: number[]) {
+    for (const t of times) {
+      await freeze(t);
+      await page.screenshot({ path: join(SHOTS, `slide-${name}-${t}.png`) });
+    }
+  }
+  const play = () => page.evaluate(() => document.getAnimations().forEach((a) => a.play()));
+  /** Mid-slide: the old page is still there, but inert and hidden from assistive tech. */
+  async function bothThere(from: string, to: string) {
+    await expect(pages).toHaveCount(2);
+    const old = page.locator(`main .felt[data-page="${from}"]`);
+    await expect(old).toHaveAttribute('aria-hidden', 'true');
+    await expect(old).toHaveAttribute('inert', '');
+    await expect(page.locator(`main .felt[data-page="${to}"]`)).not.toHaveAttribute('aria-hidden', 'true');
+  }
+  async function landed(path: string, heading: string) {
+    await expect(pages).toHaveCount(1);
+    await expect(pages).toHaveAttribute('data-page', path);
+    await expect(pages).toBeInViewport({ ratio: 0.5 });
+    expect(await pages.evaluate((el) => getComputedStyle(el).transform)).toBe('none');
+    await expect(page.getByRole('heading', { level: 1, name: heading })).toBeFocused();
+    expect(new URL(page.url()).pathname).toBe(path);
+    await expect(side.locator('a[aria-current="page"]')).toHaveAttribute('href', path);
+  }
+  /** Where the desk is, px (the parallax layer). */
+  const deskX = () =>
+    page.evaluate(() => {
+      const v = getComputedStyle(document.querySelector('[data-camera]')!).translate;
+      return v === 'none' ? 0 : parseFloat(v);
+    });
+
+  // Dashboard → Sources: down the list, so the boards travel left and the
+  // desk follows by about a tenth.
+  const desk0 = await deskX();
+  await link('Sources').click();
+  await bothThere('/', '/settings/sources');
+  await scrub('1-dashboard-sources', [0, 140, 250, 330, 420, 560]);
+  const [oldX, newX] = await page.evaluate(() =>
+    [...document.querySelectorAll('main .felt')].map((el) => new DOMMatrix(getComputedStyle(el).transform).m41),
+  );
+  expect(oldX).toBeLessThan(-200);
+  expect(newX).toBeLessThan(5);
+  await play();
+  await landed('/settings/sources', 'Sources');
+  const desk1 = await deskX();
+  expect(desk1).toBeLessThan(desk0 - 100);
+
+  // Sources → Security, then up the list to Appearance (the other way).
+  await link('Security').click();
+  await scrub('2-sources-security', [250]);
+  await play();
+  await landed('/settings/security', 'Security');
+  await link('Appearance').click();
+  await bothThere('/settings/security', '/settings/appearance');
+  await freeze(250);
+  const [secX, appX] = await page.evaluate(() =>
+    ['/settings/security', '/settings/appearance'].map(
+      (p) => new DOMMatrix(getComputedStyle(document.querySelector(`main .felt[data-page="${p}"]`)!).transform).m41,
+    ),
+  );
+  expect(secX).toBeGreaterThan(200);
+  expect(appX).toBeLessThan(-200);
+  await scrub('3-security-appearance', [250]);
+  await play();
+  await landed('/settings/appearance', 'Appearance');
+
+  // Browser back slides too, in the right direction (Security is further down).
+  await page.evaluate(
+    () =>
+      new Promise<void>((r) => {
+        addEventListener('popstate', () => setTimeout(r, 0), { once: true });
+        history.back();
+      }),
+  );
+  await bothThere('/settings/appearance', '/settings/security');
+  await scrub('4-back-to-security', [280]);
+  expect(await page.locator('main .felt[data-page="/settings/appearance"]').evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).m41)).toBeLessThan(-200);
+  await play();
+  await landed('/settings/security', 'Security');
+
+  // A second click mid-slide: freeze the first slide part way, click again;
+  // the camera carries on from where it was to the latest page.
+  await link('Dashboard').click();
+  await freeze(220);
+  await page.screenshot({ path: join(SHOTS, 'slide-5-interrupt-0.png') });
+  await link('Sources').click();
+  await scrub('5-interrupt', [120, 280, 560]);
+  await play();
+  await landed('/settings/sources', 'Sources');
+
+  // The same in real time, clicking fast through three pages.
+  await link('Appearance').click();
+  await page.waitForTimeout(150);
+  await link('Dashboard').click();
+  await page.waitForTimeout(120);
+  await link('Security').click();
+  await landed('/settings/security', 'Security');
+
+  // Back while a sheet is open: the sheet folds into its box first, then the
+  // page slides.
+  await link('Dashboard').click();
+  await expect(pages).toHaveCount(1);
+  const box = await demoBox(page);
+  await box.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await page.evaluate(() => history.back());
+  await expect(dialog).toHaveAttribute('data-phase', 'folding');
+  await expect(pages).toHaveCount(1);
+  await expect(dialog).toBeHidden();
+  await landed('/settings/security', 'Security');
+
+  // Minimal: a short nudge and crossfade. Reduced motion: a 150 ms crossfade.
+  await link('Dashboard').click();
+  await expect(pages).toHaveCount(1);
+  await setStyle(page, 'minimal');
+  await link('Sources').click();
+  const longest = () =>
+    page.evaluate(() =>
+      Math.max(0, ...document.getAnimations().map((a) => Number(a.effect?.getComputedTiming().endTime ?? 0))),
+    );
+  expect(await longest()).toBeLessThanOrEqual(220);
+  await scrub('6-minimal', [100]);
+  await play();
+  await landed('/settings/sources', 'Sources');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(page.locator('html')).toHaveAttribute('data-motion', 'reduce');
+  await link('Dashboard').click();
+  expect(await longest()).toBeLessThanOrEqual(150);
+  await scrub('7-reduced', [75]);
+  await play();
+  await expect(pages).toHaveCount(1);
+  await landed('/', (await page.locator('main h1').textContent()) ?? '');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await setStyle(page, 'papercraft');
+});
+
 test('sheet: close during unfold, live lines, load older, skipped lines', async ({ page }) => {
   test.setTimeout(150_000);
   await login(page);
