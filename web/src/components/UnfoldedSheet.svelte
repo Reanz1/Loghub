@@ -37,7 +37,7 @@
   // own across the inside, continuous over the panels.
   const crinkle = $derived(crinkleUrl(source.id, { w: 340, h: 210, count: 5, strength: 1.3 }));
   const crinkleIn = $derived(crinkleUrl(source.id + 7919, { w: 1040, h: 840, count: 15, strength: 0.9 }));
-  const crinkleOut = $derived(crinkleUrl(source.id + 104729, { w: 520, h: 280, count: 4 }));
+  const crinkleOut = $derived(crinkleUrl(source.id + 104729, { w: 1040, h: 840, count: 16, strength: 1.35 }));
 
   // Live lines from the store join the sheet's own, longer buffer.
   $effect(() => {
