@@ -7,7 +7,7 @@
 
 use std::fmt::Display;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -18,9 +18,10 @@ use serde::Serialize;
 use super::dashboard::{HostView, MetricsView, SourceView, spawn_blocking_resume, spawn_snapshot};
 use crate::auth::scope::Scope;
 use crate::auth::{error, internal_in, need};
+use crate::history::{Point, SeriesKey};
 use crate::now_ms;
 use crate::state::AppState;
-use crate::store::StoreError;
+use crate::store::{HostId, Origin, SourceId, StoreError};
 
 /// Public routes. Mount behind [`require_api`](crate::auth::require_api).
 pub fn router() -> Router<AppState> {
@@ -29,6 +30,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/guests", get(guests))
         .route("/api/v1/guests/{id}", get(guest))
         .route("/api/v1/containers", get(containers))
+        .route("/api/v1/metrics/history", get(history))
         .route_layer(need(Scope::ReadMetrics))
 }
 
@@ -209,4 +211,48 @@ async fn containers(State(st): State<AppState>) -> Result<Response, Response> {
         })
         .collect();
     Ok(Json(serde_json::json!({ "containers": list })).into_response())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HistoryQuery {
+    guest: Option<String>,
+    source: Option<String>,
+    minutes: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoryView {
+    points: Vec<Point>,
+    origin: &'static str,
+}
+
+/// Up to one hour of CPU/RAM points for one guest or one source.
+async fn history(
+    State(st): State<AppState>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Response, Response> {
+    let bad = || error(StatusCode::BAD_REQUEST, "bad_request");
+    let minutes = match q.minutes.as_deref() {
+        None => 60,
+        Some(m) => m
+            .parse::<i64>()
+            .ok()
+            .filter(|m| (1..=60).contains(m))
+            .ok_or_else(bad)?,
+    };
+    let key = match (q.guest, q.source) {
+        (Some(g), None) => SeriesKey::Host(HostId(g)),
+        (None, Some(s)) => SeriesKey::Source(SourceId(s.parse().map_err(|_| bad())?)),
+        _ => return Err(bad()),
+    };
+    let now = now_ms();
+    let found = st
+        .history
+        .series_with_origin(&key, now - minutes * 60_000, now);
+    let (origin, points) = found.unwrap_or((Origin::Collector, Vec::new()));
+    Ok(Json(HistoryView {
+        points,
+        origin: super::dashboard::origin_str(origin),
+    })
+    .into_response())
 }

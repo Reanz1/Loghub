@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod cli;
 pub mod crypto;
+pub mod history;
 pub mod ingest;
 pub mod live;
 pub mod logging;

@@ -450,3 +450,95 @@ async fn ui_before_limit_still_works() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn history_requires_exactly_one_target() {
+    let c = ctx();
+    for uri in [
+        "/api/v1/metrics/history",
+        "/api/v1/metrics/history?guest=h&source=1",
+        "/api/v1/metrics/history?source=x",
+        "/api/v1/metrics/history?guest=h&minutes=0",
+        "/api/v1/metrics/history?guest=h&minutes=61",
+        "/api/v1/metrics/history?guest=h&minutes=abc",
+    ] {
+        assert_eq!(c.get(uri).await.status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let r = c.get("/api/v1/metrics/history?guest=h").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let logs_only = c.token(&[Scope::ReadLogs]);
+    let r = Req::new(Method::GET, "/api/v1/metrics/history?guest=h")
+        .bearer(&logs_only)
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn history_minutes_window() {
+    use loghub_hub::history::SeriesKey;
+    use loghub_hub::store::{HostId, SourceId};
+    let c = ctx();
+    let now = now_ms();
+    for i in 0..30 {
+        c.state.history.record(
+            SeriesKey::Host(HostId("h".into())),
+            Origin::Collector,
+            now - i * 10 * 1000 * 6,
+            i as f32,
+            2.0,
+        );
+    }
+    c.state.history.record(
+        SeriesKey::Source(SourceId(5)),
+        Origin::Collector,
+        now,
+        7.0,
+        8.0,
+    );
+    let all = c.get("/api/v1/metrics/history?guest=h").await.json;
+    assert_eq!(all["origin"], "collector");
+    assert_eq!(all["points"].as_array().unwrap().len(), 30);
+    let five = c
+        .get("/api/v1/metrics/history?guest=h&minutes=5")
+        .await
+        .json;
+    let pts = five["points"].as_array().unwrap();
+    assert!(pts.len() >= 5 && pts.len() <= 6, "{}", pts.len());
+    assert!(pts[0]["ts_ms"].as_i64().unwrap() < pts[1]["ts_ms"].as_i64().unwrap());
+    let s = c.get("/api/v1/metrics/history?source=5").await.json;
+    assert_eq!(s["points"][0]["cpu_pct"], 7.0);
+    assert_eq!(s["points"][0]["mem_pct"], 8.0);
+}
+
+#[tokio::test]
+async fn history_task_records_live_metrics() {
+    use loghub_hub::ingest::LiveEvent;
+    use loghub_hub::store::HostId;
+    let c = ctx();
+    let _task = loghub_hub::history::spawn(&c.state);
+    let hm = HostMetrics {
+        ts_ms: now_ms(),
+        cpu_pct: 3.0,
+        mem_pct: 4.0,
+        mem_used_bytes: 1,
+        mem_total_bytes: 2,
+    };
+    c.state
+        .live
+        .send(LiveEvent::Metrics {
+            host: HostId("h".into()),
+            origin: Origin::Collector,
+            host_metrics: hm,
+            sources: Vec::new().into(),
+        })
+        .unwrap();
+    for _ in 0..100 {
+        let r = c.get("/api/v1/metrics/history?guest=h").await.json;
+        if r["points"].as_array().is_some_and(|p| p.len() == 1) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("point never recorded");
+}

@@ -11,6 +11,7 @@ use crate::auth::ratelimit::LoginLimiter;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
 use crate::crypto::tls::ServerTls;
+use crate::history::History;
 use crate::ingest::{LiveEvent, Registry};
 use crate::store::{self, Store};
 
@@ -30,6 +31,8 @@ pub struct AppState {
     /// Stored lines, metrics and inventory changes. Publishers never block;
     /// lagging subscribers see `RecvError::Lagged`.
     pub live: broadcast::Sender<LiveEvent>,
+    /// One hour of CPU/RAM samples, fed by [`crate::history::spawn`].
+    pub history: Arc<History>,
     /// Live collector connections.
     pub registry: Arc<Registry>,
     /// The serving TLS config, reloaded when the strength setting changes.
@@ -63,6 +66,7 @@ impl AppState {
             tls_fingerprint,
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,
+            history: Arc::new(History::new()),
             registry: Arc::new(Registry::new()),
             server_tls: None,
         })
