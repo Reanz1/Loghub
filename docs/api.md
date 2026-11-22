@@ -137,15 +137,25 @@ A `metrics` event, exactly as sent (`origin` is `collector` or `proxmox`; a Prox
 
 Prometheus text exposition, version 0.0.4. Stale samples are omitted. Returns `404` when switched off (setting `prometheus_enabled`, default on).
 
-Families, all gauges: `loghub_guest_up`, `loghub_guest_cpu_percent`, `loghub_guest_memory_percent` (labels `guest`, `kind`, `node`); `loghub_container_up` (`guest`, `container`, `stack`); `loghub_container_cpu_percent`, `loghub_container_memory_percent`, `loghub_collector_online`, `loghub_container_log_errors_last_hour`.
+Families, all gauges, with their labels:
+
+| Family | Labels |
+| --- | --- |
+| `loghub_guest_up` (Proxmox guests only), `loghub_guest_cpu_percent`, `loghub_guest_memory_percent` | `guest`, `kind`, `node`, `vmid` |
+| `loghub_container_up`, `loghub_container_cpu_percent`, `loghub_container_memory_percent` | `guest`, `node`, `container`, `stack` |
+| `loghub_container_log_errors_last_hour` | `guest`, `node`, `container` |
+| `loghub_collector_online` | `guest`, `node` |
+
+`kind` is `qemu`, `lxc` or `standalone`. `node`, `vmid` and `stack` are empty strings when unknown (standalone hosts have no node or vmid). Values are escaped as the text format requires (`\\`, `\"`, `\n`).
 
 ```
 # HELP loghub_guest_up 1 when the guest is running, else 0.
 # TYPE loghub_guest_up gauge
-loghub_guest_up{guest="vm-a",kind="qemu",node="pve1"} 1
-loghub_guest_cpu_percent{guest="vm-a",kind="qemu",node="pve1"} 5
-loghub_container_up{guest="docker-main",container="api",stack="web"} 1
-loghub_container_log_errors_last_hour{guest="docker-main",container="api"} 1
+loghub_guest_up{guest="vm-a",kind="qemu",node="pve1",vmid="101"} 1
+loghub_guest_cpu_percent{guest="vm-a",kind="qemu",node="pve1",vmid="101"} 5
+loghub_container_up{guest="docker-main",node="",container="api",stack="web"} 1
+loghub_container_log_errors_last_hour{guest="docker-main",node="",container="api"} 1
+loghub_collector_online{guest="docker-main",node=""} 1
 ```
 
 ### `GET /api/v1/openapi.json`

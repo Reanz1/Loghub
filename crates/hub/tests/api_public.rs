@@ -684,22 +684,56 @@ async fn prometheus_text_parses() {
     }
     assert!(
         r.text
-            .contains(r#"loghub_guest_up{guest="vm-a",kind="qemu",node="pve1"} 1"#),
+            .contains(r#"loghub_guest_up{guest="vm-a",kind="qemu",node="pve1",vmid="101"} 1"#),
         "{}",
         r.text
     );
     assert!(
         r.text
-            .contains(r#"loghub_guest_up{guest="vm-b",kind="qemu",node="pve1"} 0"#)
+            .contains(r#"loghub_guest_up{guest="vm-b",kind="qemu",node="pve1",vmid="102"} 0"#)
     );
     assert!(
         r.text.contains(
-            r#"loghub_container_log_errors_last_hour{guest="docker-main",container="api"} 1"#
+            r#"loghub_container_log_errors_last_hour{guest="docker-main",node="",container="api"} 1"#
         ),
         "{}",
         r.text
     );
     assert!(r.text.contains(r#"guest="we\"ird\\name""#), "{}", r.text);
+    assert!(
+        r.text.contains(
+            r#"loghub_container_up{guest="docker-main",node="",container="api",stack="web"} 1"#
+        ),
+        "{}",
+        r.text
+    );
+}
+
+#[tokio::test]
+async fn prometheus_keeps_same_named_guests_on_two_nodes_apart() {
+    let c = ctx();
+    let a = guest(101, GuestKind::Lxc, "web", "running", Some(1.0), Some(2.0));
+    let mut b = a.clone();
+    b.node = "pve2".into();
+    b.vmid = 201;
+    c.state.store.upsert_proxmox_guests(&[a, b]).unwrap();
+    let r = c.get("/api/v1/metrics").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut up: Vec<&str> = r
+        .text
+        .lines()
+        .filter(|l| l.starts_with("loghub_guest_up{"))
+        .collect();
+    up.sort_unstable();
+    assert_eq!(
+        up,
+        [
+            r#"loghub_guest_up{guest="web",kind="lxc",node="pve1",vmid="101"} 1"#,
+            r#"loghub_guest_up{guest="web",kind="lxc",node="pve2",vmid="201"} 1"#,
+        ],
+        "{}",
+        r.text
+    );
 }
 
 #[tokio::test]

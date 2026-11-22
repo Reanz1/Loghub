@@ -3,6 +3,12 @@
 //! Same data as the summary: [`dashboard::snapshot`](super::dashboard).
 //! Stale samples and missing figures are omitted, so Prometheus marks the
 //! series stale instead of graphing an old value.
+//!
+//! Labels are API surface: guest families carry `guest`, `kind`, `node`,
+//! `vmid`; container families `guest`, `node`, `container`, `stack` (the
+//! error count: `guest`, `node`, `container`); the collector family
+//! `guest`, `node`. `node` and `vmid` are empty for standalone hosts, so
+//! same-named guests on two nodes stay distinct series.
 
 // Handlers return `Result<_, Response>` so `?` yields the JSON error body.
 #![allow(clippy::result_large_err)]
@@ -37,7 +43,7 @@ pub fn router() -> Router<AppState> {
     get,
     path = "/api/v1/metrics",
     tag = "prometheus",
-    description = "Prometheus text exposition (version 0.0.4) of host and container CPU/RAM. Stale samples are omitted. Required scope: read:metrics. Can be switched off in the API settings.",
+    description = "Prometheus text exposition (version 0.0.4) of host and container CPU/RAM. Stale samples are omitted. Required scope: read:metrics. Can be switched off in the API settings. Families (all gauges) and labels: `loghub_guest_up` (Proxmox guests only), `loghub_guest_cpu_percent`, `loghub_guest_memory_percent`: `guest`, `kind`, `node`, `vmid`; `loghub_container_up`, `loghub_container_cpu_percent`, `loghub_container_memory_percent`: `guest`, `node`, `container`, `stack`; `loghub_container_log_errors_last_hour`: `guest`, `node`, `container`; `loghub_collector_online`: `guest`, `node`. `node`, `vmid` and `stack` are empty when unknown.",
     responses(
         (status = 200, description = "Text exposition.", content_type = "text/plain; version=0.0.4", body = String),
         (status = 404, description = "Endpoint disabled in the API settings.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
@@ -140,10 +146,12 @@ fn render(hosts: &[HostView]) -> String {
     );
     for h in hosts {
         let node = h.node.as_deref().unwrap_or("");
+        let vmid = h.vmid.map(|v| v.to_string()).unwrap_or_default();
         let g = [
             ("guest", h.name.as_str()),
             ("kind", h.kind.as_str()),
             ("node", node),
+            ("vmid", vmid.as_str()),
         ];
         if let Some(status) = &h.status {
             guest_up.sample(&g, u8::from(status == "running" && !h.removed));
@@ -157,12 +165,16 @@ fn render(hosts: &[HostView]) -> String {
             }
         }
         if let Some(c) = &h.collector {
-            online.sample(&[("guest", h.name.as_str())], u8::from(c.online));
+            online.sample(
+                &[("guest", h.name.as_str()), ("node", node)],
+                u8::from(c.online),
+            );
         }
         for s in &h.sources {
             let stack = s.stack.as_deref().unwrap_or("");
             let l = [
                 ("guest", h.name.as_str()),
+                ("node", node),
                 ("container", s.name.as_str()),
                 ("stack", stack),
             ];
@@ -175,10 +187,7 @@ fn render(hosts: &[HostView]) -> String {
                     c_mem.sample(&l, v);
                 }
             }
-            errors.sample(
-                &[("guest", h.name.as_str()), ("container", s.name.as_str())],
-                s.errors_1h,
-            );
+            errors.sample(&l[..3], s.errors_1h);
         }
     }
     let mut out = String::new();
