@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, apiFetch, setCsrf } from './api';
+import { ApiError, apiFetch, apiResponse, setCsrf } from './api';
 import { router } from './router.svelte';
 import { installFakeFetch } from './testutil';
 
@@ -33,5 +33,23 @@ describe('apiFetch', () => {
     expect(err.code).toBe('rate_limited');
     expect(err.retryAfter).toBe(42);
     expect(router.path).toBe('/');
+  });
+});
+
+describe('apiResponse', () => {
+  it('returns any status as it came, with the session', async () => {
+    const calls = installFakeFetch(() => [400, { error: 'bad_query' }]);
+    const res = await apiResponse('/api/v1/metrics/history');
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'bad_query' });
+    expect(calls[0].init.credentials).toBe('same-origin');
+    expect(router.path).toBe('/');
+  });
+
+  it('sends the router to /login on 401', async () => {
+    installFakeFetch(() => [401, { error: 'unauthorized' }]);
+    const res = await apiResponse('/api/v1/summary');
+    expect(res.status).toBe(401);
+    expect(router.path).toBe('/login');
   });
 });

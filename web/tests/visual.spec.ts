@@ -728,3 +728,191 @@ test('tray: fold a guest tray shut and open it again', async ({ page }) => {
   await play();
   await isOpen('docker-main');
 });
+
+test('api page: tokens, docs, try it, examples', async ({ page, context, playwright, baseURL }) => {
+  test.setTimeout(150_000);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  // A bare client with no session cookie: only the token speaks for it.
+  const bare = await playwright.request.newContext({ baseURL, ignoreHTTPSErrors: true });
+  const asToken = (path: string, token: string) => bare.get(path, { headers: { Authorization: `Bearer ${token}` } });
+  const pages = page.locator('main .felt');
+  const side = page.getByRole('navigation', { name: 'Main' });
+  const h1 = page.getByRole('heading', { level: 1, name: 'API' });
+  /**
+   * The whole page and some of its parts. A capture taller than the window
+   * draws the fixed layers (vignette, grain) over the first screen only, so
+   * the window is made as tall as the page first.
+   */
+  async function shootPage(name: string, parts: [Locator, string][]) {
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ width: size.width, height: await page.evaluate(() => document.documentElement.scrollHeight) });
+    await settle(page);
+    await page.screenshot({ path: join(SHOTS, `${name}.png`) });
+    for (const [el, part] of parts) await el.screenshot({ path: join(SHOTS, `${name}-${part}.png`) });
+    await page.setViewportSize(size);
+  }
+
+  await login(page);
+  await setStyle(page, 'papercraft');
+  await demoBox(page);
+
+  // The sidebar slides to the API page.
+  await side.getByRole('link', { name: 'API', exact: true }).click();
+  await expect(pages).toHaveCount(2);
+  await expect(pages).toHaveCount(1);
+  await expect(h1).toBeFocused();
+  expect(new URL(page.url()).pathname).toBe('/connect');
+
+  // A read:metrics token: its secret shows once, on the ticket, and copies.
+  await page.getByRole('button', { name: 'New token' }).click();
+  const dlg = page.getByRole('dialog');
+  const name = `Widget ${Date.now()}`;
+  await dlg.getByLabel('Name').fill(name);
+  await expect(dlg.getByRole('checkbox', { name: /read:metrics/ })).toBeChecked();
+  for (const s of ['read:logs', 'read:integrations', 'admin']) await expect(dlg.getByRole('checkbox', { name: new RegExp(s) })).not.toBeChecked();
+  await dlg.getByRole('button', { name: 'Make token' }).click();
+  const secret = ((await dlg.locator('#nt-secret').textContent()) ?? '').trim();
+  expect(secret).toMatch(/^lht_[A-Za-z0-9_-]{43}$/);
+  await dlg.getByRole('button', { name: 'Copy' }).click();
+  await expect(dlg.getByRole('button', { name: 'Copied' })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(secret);
+  await dlg.getByRole('button', { name: 'Done' }).click();
+  await expect(dlg).toBeHidden();
+  await expect(page.locator('.api-tokens')).toContainText(name);
+  await expect(page.locator('.api-tokens')).not.toContainText(secret);
+
+  // The token reads metrics, and nothing it was not given.
+  const ok = await asToken('/api/v1/summary', secret);
+  expect(ok.status()).toBe(200);
+  expect(await ok.json()).toMatchObject({ guests: expect.any(Object), containers: expect.any(Object), errors_1h: expect.any(Number) });
+  expect((await asToken('/api/v1/logs/search', secret)).status()).toBe(403);
+  expect((await bare.get('/api/v1/summary')).status()).toBe(401);
+
+  // Examples: six tabs, each with the scope, the certificate note and the
+  // token just made in place of the placeholder.
+  const ex = page.locator('.api-examples');
+  const tabs = ex.getByRole('tab');
+  await expect(tabs).toHaveText(['Home Assistant', 'Homepage', 'Glance', 'Homarr / Dashy', 'Prometheus / Grafana', 'KDE Plasma / scripts']);
+  await expect(ex.locator('.ex-intro')).toContainText(name);
+  const certNote: Record<string, string> = {
+    'Home Assistant': 'verify_ssl: false',
+    Homepage: 'does not check certificates',
+    Glance: 'allow-insecure: true',
+    'Homarr / Dashy': 'allowInsecure: true',
+    'Prometheus / Grafana': 'insecure_skip_verify: true',
+    'KDE Plasma / scripts': 'curl -N',
+  };
+  for (const [label, needle] of Object.entries(certNote)) {
+    await ex.getByRole('tab', { name: label }).click();
+    await expect(ex.getByRole('tab', { name: label })).toHaveAttribute('aria-selected', 'true');
+    const panel = ex.getByRole('tabpanel', { name: label });
+    await expect(panel).toBeVisible();
+    await expect(ex.getByRole('tabpanel')).toHaveCount(1);
+    await expect(panel.locator('.ex-stamp')).toHaveText('read:metrics');
+    await expect(panel.locator('.ex-tls')).toContainText(/certificate/i);
+    await expect(panel.locator('.ex-code').first()).toBeVisible();
+    await expect(panel).toContainText(needle);
+    await expect(panel).toContainText(secret);
+    await expect(panel).not.toContainText('YOUR_TOKEN');
+  }
+  // Arrow keys move along the tabs.
+  await ex.getByRole('tab', { name: 'KDE Plasma / scripts' }).press('ArrowRight');
+  await expect(ex.getByRole('tab', { name: 'Home Assistant' })).toBeFocused();
+  await expect(ex.getByRole('tab', { name: 'Home Assistant' })).toHaveAttribute('aria-selected', 'true');
+  await ex.getByRole('button', { name: 'Copy secrets.yaml' }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`# secrets.yaml, next to configuration.yaml. Token scope: read:metrics.\nloghub_auth: "Bearer ${secret}"\n`);
+
+  // The reference: grouped by tag, Try it on the summary prints its JSON.
+  const docs = page.locator('.api-docs');
+  const card = (path: string) => docs.locator('details.op', { has: page.locator('code.op-path', { hasText: new RegExp(`^${path.replace(/[{}]/g, '\\$&')}$`) }) });
+  await expect(docs.locator('.docs-tab-name')).toHaveText(['summary', 'guests', 'logs', 'history', 'stream', 'prometheus', 'tokens', 'settings', 'schemas']);
+  const summary = card('/api/v1/summary');
+  await summary.locator('summary').click();
+  await expect(summary.locator('.op-scope')).toHaveText('read:metrics');
+  await summary.getByRole('button', { name: 'Try it' }).click();
+  const receipt = summary.locator('[data-try-result]');
+  await expect(receipt).toContainText('HTTP 200 OK');
+  await expect(receipt).toContainText('application/json');
+  const shown = JSON.parse((await receipt.locator('.receipt-body').textContent()) ?? '');
+  expect(shown).toMatchObject({ guests: expect.any(Object), containers: expect.any(Object), collectors: expect.any(Object) });
+
+  // History without its guest/source: the hub's 400 comes back as it is. The
+  // browser logs that 400 as a console error; it is expected here.
+  const history = card('/api/v1/metrics/history');
+  await history.locator('summary').click();
+  await history.getByRole('button', { name: 'Try it' }).click();
+  await expect(history.locator('[data-try-result]')).toContainText('HTTP 400 Bad Request');
+  await expect(history.locator('.receipt-body')).toContainText('"error"');
+  const bad400 = errors.findIndex((e) => /Failed to load resource: the server responded with a status of 400/.test(e));
+  expect(bad400).toBeGreaterThanOrEqual(0);
+  errors.splice(bad400, 1);
+  await history.locator('summary').click();
+
+  // A path parameter left empty is asked for, not sent.
+  const guest = card('/api/v1/guests/{id}');
+  await guest.locator('summary').click();
+  await guest.getByRole('button', { name: 'Try it' }).click();
+  await expect(guest.locator('.op-out')).toContainText('Fill in id first.');
+  await guest.locator('summary').click();
+
+  // The stream shows its first three events, then stops.
+  const stream = card('/api/v1/stream');
+  await stream.locator('summary').click();
+  await stream.getByRole('button', { name: 'Try it' }).click();
+  await expect(stream.locator('.receipt-note')).toHaveText('Stopped after 3 events.', { timeout: 25_000 });
+  await expect(stream.locator('.receipt-events > li')).toHaveCount(3);
+  await expect(stream.locator('.receipt-ev').first()).toHaveText('event: summary');
+  await stream.locator('summary').click();
+
+  // A schema link opens that schema's card.
+  await summary.getByRole('link', { name: 'SummaryView' }).click();
+  await expect(docs.locator('#schema-SummaryView')).toHaveAttribute('open', '');
+  await expect(docs.locator('#schema-SummaryView')).toContainText('errors_1h');
+  await docs.locator('#schema-SummaryView summary').click();
+
+  // Pictures and contrast, Papercraft.
+  await page.mouse.move(120, 860);
+  await shootPage('api-papercraft', [
+    [ex, 'examples'],
+    [summary, 'try'],
+  ]);
+  await contrast(page, '.api-examples');
+  await contrast(page, '.api-docs');
+  // The textured check measures what is on screen: one part at a time.
+  await ex.locator('.folder-body:not([hidden])').scrollIntoViewIfNeeded();
+  await texturedContrast(page, '.folder');
+  await docs.locator('.docs-intro').scrollIntoViewIfNeeded();
+  await texturedContrast(page, '.docs-intro');
+  await summary.scrollIntoViewIfNeeded();
+  await texturedContrast(page, '#op-summary_handler');
+
+  // Minimal: the same page, plain.
+  await side.getByRole('link', { name: 'Dashboard', exact: true }).click();
+  await expect(pages).toHaveCount(1);
+  await setStyle(page, 'minimal');
+  await side.getByRole('link', { name: 'API', exact: true }).click();
+  await expect(h1).toBeFocused();
+  await expect(ex.locator('.ex-intro')).toContainText('YOUR_TOKEN');
+  await ex.getByRole('tab', { name: 'Prometheus / Grafana' }).click();
+  await expect(ex.getByRole('tabpanel', { name: 'Prometheus / Grafana' })).toContainText('credentials: "YOUR_TOKEN"');
+  await summary.locator('summary').click();
+  await summary.getByRole('button', { name: 'Try it' }).click();
+  await expect(summary.locator('[data-try-result]')).toContainText('HTTP 200 OK');
+  await shootPage('api-minimal', [
+    [ex, 'examples'],
+    [summary, 'try'],
+  ]);
+  await contrast(page, '.api-examples');
+  await contrast(page, '.api-docs');
+
+  // Revoked, the token is refused at once.
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('button', { name: `Revoke ${name}` }).click();
+  await expect(page.getByRole('button', { name: `Revoke ${name}` })).toHaveCount(0);
+  expect((await asToken('/api/v1/summary', secret)).status()).toBe(401);
+  await bare.dispose();
+
+  await side.getByRole('link', { name: 'Dashboard', exact: true }).click();
+  await expect(pages).toHaveCount(1);
+  await setStyle(page, 'papercraft');
+});

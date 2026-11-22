@@ -1,0 +1,224 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`buildExamples > matches the snapshots > glance · glance.yml 1`] = `
+"# glance.yml: a Loghub widget for a column (custom-api widget).
+# Token scope: read:metrics. To keep it out of this file, set LOGHUB_TOKEN in Glance's
+# environment and write the header as: Bearer \\\${LOGHUB_TOKEN} (no backslash).
+# allow-insecure: true accepts the hub's self-signed certificate. Better: reach
+# the hub through a reverse proxy with a trusted certificate and drop it.
+- type: custom-api
+  title: Loghub
+  title-url: https://192.0.2.10:8443
+  cache: 1m
+  url: https://192.0.2.10:8443/api/v1/summary
+  allow-insecure: true
+  headers:
+    Authorization: Bearer YOUR_TOKEN
+    Accept: application/json
+  template: |
+    <div class="flex justify-between text-center">
+      <div>
+        <div class="color-highlight size-h3">{{ .JSON.Int "guests.running" }}</div>
+        <div class="size-h6">RUNNING</div>
+      </div>
+      <div>
+        <div class="{{ if gt (.JSON.Int "containers.down") 0 }}color-negative {{ end }}size-h3">{{ .JSON.Int "containers.down" }}</div>
+        <div class="size-h6">DOWN</div>
+      </div>
+      <div>
+        <div class="color-highlight size-h3">{{ if .JSON.Exists "cpu_max.pct" }}{{ .JSON.Float "cpu_max.pct" | printf "%.0f" }}%{{ else }}-{{ end }}</div>
+        <div class="size-h6">TOP CPU</div>
+      </div>
+      <div>
+        <div class="color-highlight size-h3">{{ if .JSON.Exists "mem_max.pct" }}{{ .JSON.Float "mem_max.pct" | printf "%.0f" }}%{{ else }}-{{ end }}</div>
+        <div class="size-h6">TOP RAM</div>
+      </div>
+      <div>
+        <div class="size-h3">{{ .JSON.Int "errors_1h" }}</div>
+        <div class="size-h6">ERRORS 1H</div>
+      </div>
+    </div>
+"
+`;
+
+exports[`buildExamples > matches the snapshots > homarr-dashy · Browser fetch 1`] = `
+"// From a web page of your own, e.g. one shown in a Homarr iFrame widget.
+// Token scope: read:metrics. Anyone who can open the page can read the token.
+// 1. Add the page's origin (such as https://dash.example:3000) under
+//    "Allowed widget origins" on this page.
+// 2. The browser must trust the hub's certificate: install loghub.crt, or open
+//    https://192.0.2.10:8443 once and accept the warning.
+const res = await fetch('https://192.0.2.10:8443/api/v1/summary', {
+  headers: { Authorization: 'Bearer YOUR_TOKEN' },
+});
+if (!res.ok) throw new Error(\`Loghub: \${res.status}\`);
+const summary = await res.json();
+console.log(summary.guests.running, summary.containers.down, summary.errors_1h);
+"
+`;
+
+exports[`buildExamples > matches the snapshots > homarr-dashy · Dashy conf.yml 1`] = `
+"# conf.yml: a Loghub widget in Dashy (customapi widget).
+# Token scope: read:metrics.
+# useProxy: Dashy's server makes the call, so no allowed origin is needed.
+# allowInsecure: true accepts the hub's self-signed certificate (only with
+# useProxy). Better: give Dashy the hub's certificate with NODE_EXTRA_CA_CERTS
+# and drop allowInsecure.
+sections:
+  - name: Loghub
+    widgets:
+      - type: customapi
+        useProxy: true
+        allowInsecure: true
+        options:
+          url: https://192.0.2.10:8443/api/v1/summary
+          refreshInterval: 30000
+          headers:
+            Authorization: Bearer YOUR_TOKEN
+          mappings:
+            - field: guests.running
+              label: Running guests
+              format: number
+            - field: containers.down
+              label: Containers down
+              format: number
+            - field: cpu_max.pct
+              label: Highest CPU
+              format: percent
+            - field: mem_max.pct
+              label: Highest RAM
+              format: percent
+            - field: errors_1h
+              label: Errors last hour
+              format: number
+"
+`;
+
+exports[`buildExamples > matches the snapshots > home-assistant · configuration.yaml 1`] = `
+"# configuration.yaml: Loghub sensors (RESTful integration).
+# Token scope: read:metrics. The Authorization value comes from secrets.yaml.
+# verify_ssl: false accepts the hub's self-signed certificate. Better: reach
+# the hub through a reverse proxy with a trusted certificate and drop it.
+rest:
+  - resource: "https://192.0.2.10:8443/api/v1/summary"
+    headers:
+      Authorization: !secret loghub_auth
+    verify_ssl: false
+    scan_interval: 30
+    timeout: 10
+    sensor:
+      - name: "Loghub running guests"
+        unique_id: loghub_guests_running
+        value_template: "{{ value_json.guests.running }}"
+        state_class: measurement
+      - name: "Loghub containers down"
+        unique_id: loghub_containers_down
+        value_template: "{{ value_json.containers.down }}"
+        state_class: measurement
+      - name: "Loghub highest CPU"
+        unique_id: loghub_cpu_max
+        value_template: "{{ value_json.cpu_max.pct if value_json.cpu_max else 0 }}"
+        unit_of_measurement: "%"
+        state_class: measurement
+      - name: "Loghub highest RAM"
+        unique_id: loghub_mem_max
+        value_template: "{{ value_json.mem_max.pct if value_json.mem_max else 0 }}"
+        unit_of_measurement: "%"
+        state_class: measurement
+      - name: "Loghub errors last hour"
+        unique_id: loghub_errors_1h
+        value_template: "{{ value_json.errors_1h }}"
+        state_class: measurement
+"
+`;
+
+exports[`buildExamples > matches the snapshots > home-assistant · secrets.yaml 1`] = `
+"# secrets.yaml, next to configuration.yaml. Token scope: read:metrics.
+loghub_auth: "Bearer YOUR_TOKEN"
+"
+`;
+
+exports[`buildExamples > matches the snapshots > homepage · services.yaml 1`] = `
+"# services.yaml: a Loghub tile with five figures (customapi widget).
+# Token scope: read:metrics. To keep it out of this file, set HOMEPAGE_VAR_LOGHUB_TOKEN
+# and write the header as: Bearer {{HOMEPAGE_VAR_LOGHUB_TOKEN}}
+# Homepage calls the hub from its server and does not check certificates, so
+# the hub's self-signed one works as is: keep both on a network you trust.
+# display: list shows all five; the default block view shows only four.
+- Monitoring:
+    - Loghub:
+        href: https://192.0.2.10:8443
+        description: Logs, guests and containers
+        widget:
+          type: customapi
+          url: https://192.0.2.10:8443/api/v1/summary
+          refreshInterval: 30000
+          headers:
+            Authorization: Bearer YOUR_TOKEN
+          display: list
+          mappings:
+            - field: guests.running
+              label: Running guests
+              format: number
+            - field: containers.down
+              label: Containers down
+              format: number
+            - field: cpu_max.pct
+              label: Highest CPU
+              format: percent
+            - field: mem_max.pct
+              label: Highest RAM
+              format: percent
+            - field: errors_1h
+              label: Errors last hour
+              format: number
+"
+`;
+
+exports[`buildExamples > matches the snapshots > prometheus · prometheus.yml 1`] = `
+"# prometheus.yml: scrape Loghub (add the job under scrape_configs).
+# Token scope: read:metrics. Needs the Prometheus endpoint switched on (above).
+# Or keep the token in a file: credentials_file: /etc/prometheus/loghub.token
+# insecure_skip_verify: true accepts the hub's self-signed certificate.
+# Better: save the hub's certificate and trust that file instead:
+#   openssl s_client -connect 192.0.2.10:8443 </dev/null 2>/dev/null | openssl x509 > loghub.crt
+#   tls_config: { ca_file: loghub.crt, server_name: <a name in it> }
+# (the certificate names localhost and the hub's host name, not its IP).
+scrape_configs:
+  - job_name: loghub
+    scheme: https
+    metrics_path: /api/v1/metrics
+    scrape_interval: 30s
+    authorization:
+      type: Bearer
+      credentials: "YOUR_TOKEN"
+    tls_config:
+      insecure_skip_verify: true
+    static_configs:
+      - targets: ["192.0.2.10:8443"]
+"
+`;
+
+exports[`buildExamples > matches the snapshots > scripts · shell 1`] = `
+"# Loghub from a shell, a cron job or a Plasma widget that shows a
+# command's output. Token scope: read:metrics.
+# -k accepts the hub's self-signed certificate. Better: pin its key. Print
+# the pin once, then add --pinnedpubkey "sha256//<pin>" next to -k:
+#   openssl s_client -connect 192.0.2.10:8443 </dev/null 2>/dev/null | openssl x509 -pubkey -noout |
+#     openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+HUB='https://192.0.2.10:8443'
+TOKEN='YOUR_TOKEN'
+
+# Counts, highest CPU and RAM, errors in the last hour (JSON).
+curl -fsS -k -H "Authorization: Bearer $TOKEN" "$HUB/api/v1/summary"
+
+# One number for a panel (needs jq): running guests.
+curl -fsS -k -H "Authorization: Bearer $TOKEN" "$HUB/api/v1/summary" | jq '.guests.running'
+
+# A guest's CPU and RAM over the last 30 minutes (ids from /api/v1/guests).
+curl -fsS -k -H "Authorization: Bearer $TOKEN" "$HUB/api/v1/metrics/history?guest=GUEST_ID&minutes=30"
+
+# Live events (server-sent events) until Ctrl+C.
+curl -N -sS -k -H "Authorization: Bearer $TOKEN" "$HUB/api/v1/stream?events=summary,inventory"
+"
+`;

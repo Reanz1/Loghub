@@ -355,3 +355,112 @@
 [data-style='minimal'] .pile-label {
   font-size: var(--fs-body);
 }
+
+/* API page: plain tabs, code blocks and rows */
+[data-style='minimal'] .folder-tabs {
+  gap: 0;
+  padding: 0;
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+[data-style='minimal'] .folder-tab {
+  padding: 10px 14px;
+  color: var(--muted);
+  font-weight: 600;
+}
+[data-style='minimal'] .folder-tab:hover {
+  color: var(--text);
+}
+[data-style='minimal'] .folder-tab[aria-selected='true'] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--focus);
+}
+[data-style='minimal'] .folder-body {
+  padding: 22px 0 0;
+}
+[data-style='minimal'] .ex-clip {
+  display: none;
+}
+[data-style='minimal'] .ex-needs-label {
+  color: var(--muted);
+}
+[data-style='minimal'] .scope-stamp {
+  padding: 1px 6px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--control);
+}
+[data-style='minimal'] .ex-tls {
+  border-radius: 8px;
+  background: #fbf6e9;
+  box-shadow: inset 3px 0 0 var(--fill-high);
+}
+[data-style='minimal'] .ex-sheet,
+[data-style='minimal'] .receipt {
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+[data-style='minimal'] .ex-code,
+[data-style='minimal'] .receipt-body {
+  background: none;
+}
+[data-style='minimal'] .docs-tab-name {
+  padding: 0;
+  color: var(--muted);
+  font-size: var(--fs-small);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+[data-style='minimal'] .docs-cards {
+  gap: 0;
+  border-top: 1px solid var(--border);
+}
+[data-style='minimal'] .op {
+  border-bottom: 1px solid var(--border);
+}
+[data-style='minimal'] .op-sum {
+  padding-left: 4px;
+  padding-right: 4px;
+}
+[data-style='minimal'] .op-sum:hover {
+  background: var(--raised);
+}
+[data-style='minimal'] .op-body {
+  padding-left: 4px;
+  padding-right: 4px;
+}
+[data-style='minimal'] .op-method {
+  border-radius: 4px;
+  background: #e3f0f3;
+  color: #12505f;
+}
+[data-style='minimal'] .method-post {
+  background: #e6ecf7;
+  color: #23457d;
+}
+[data-style='minimal'] .method-put {
+  background: #f6eedc;
+  color: #6c4700;
+}
+[data-style='minimal'] .method-delete {
+  background: #f8e4e4;
+  color: #9a1f24;
+}
+[data-style='minimal'] .op-h {
+  color: var(--muted);
+}
+[data-style='minimal'] .op a {
+  color: var(--focus);
+}
+[data-style='minimal'] .receipt-head {
+  border-bottom: 1px solid var(--border);
+}
+[data-style='minimal'] .receipt:not(.is-ok) .receipt-status {
+  color: var(--negative);
+}
+[data-style='minimal'] .receipt-note {
+  color: var(--muted);
+}
+[data-style='minimal'] .schema-table td {
+  border-top: 1px solid var(--border);
+}

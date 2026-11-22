@@ -1,7 +1,8 @@
 <script lang="ts">
   /*
    * The API page: tokens for widgets, Home Assistant and dashboards, and the
-   * public API's settings (Prometheus endpoint, allowed widget origins).
+   * public API's settings (Prometheus endpoint, allowed widget origins),
+   * ready-made configs for dashboards and the API reference with Try it.
    * The secret of a token made during this visit is kept in `justMade` for
    * the examples, in memory only: it is dropped when the page goes away and
    * never stored or logged.
@@ -11,6 +12,8 @@
   import { cleanOrigin, sortTokens, tokenErrorText, type ApiSettings, type ApiToken } from '../lib/apiTokens';
   import TokenList from '../components/api/TokenList.svelte';
   import NewTokenDialog from '../components/api/NewTokenDialog.svelte';
+  import Examples from '../components/api/Examples.svelte';
+  import ApiDocs from '../components/api/ApiDocs.svelte';
 
   let tokens = $state<ApiToken[]>([]);
   let loaded = $state(false);
@@ -28,6 +31,8 @@
   let saving = $state(false);
 
   const sorted = $derived(sortTokens(tokens, now));
+  /** The examples read the summary and metrics: only a token that may do so goes into them. */
+  const fits = $derived(!!justMade && justMade.info.scopes.some((s) => s === 'read:metrics' || s === 'admin'));
 
   async function loadTokens() {
     try {
@@ -197,6 +202,15 @@
     {#if setError}<p role="alert" class="error">{setError}</p>{/if}
     {#if setMsg}<p role="status" class="api-saved">{setMsg}</p>{/if}
   </section>
+
+  <Examples
+    hubUrl={location.origin}
+    token={fits ? justMade!.secret : null}
+    tokenName={fits ? justMade!.info.name : null}
+    tokenUnfit={!!justMade && !fits}
+  />
+
+  <ApiDocs />
 </div>
 
 {#if making}
