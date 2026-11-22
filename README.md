@@ -88,6 +88,15 @@ Exit codes: 0 clean, 1 runtime failure, 2 bad usage or config, 3 hub rejected
 the token. The systemd unit does not restart on 2 or 3; the container uses
 `restart: on-failure:5`, so a rejected collector stops after five tries.
 
+## API
+
+A token-protected read API serves guest and container summaries, metrics
+history, stored (masked) logs, a live event stream and a Prometheus endpoint.
+Make tokens on the hub's API page. See [docs/api.md](docs/api.md) for the
+endpoints, scopes, CORS, the self-signed certificate, and ready-made configs
+for Home Assistant, Homepage, Glance, Dashy/Homarr, Prometheus/Grafana and
+curl.
+
 ## Development
 
 `scripts/dev-stack.sh up` starts a Proxmox stand-in, a hub, a collector and a
