@@ -107,14 +107,27 @@ fn internal(e: impl std::fmt::Display) -> Response {
     internal_in("api auth", e)
 }
 
+/// What a bearer token turned out to be.
+enum Lookup {
+    Valid(Principal),
+    /// Known hash, but revoked or expired: a stale widget, not a guess.
+    Stale,
+    Unknown,
+}
+
 /// Middleware for public API routes. A bearer token must be valid (known,
-/// not revoked, not expired), else `401 {"error":"unauthorized"}` and the
-/// failure counts against the client IP in [`AppState::api_limiter`]. A
-/// limited client gets `429` even with a valid token, so a hit cannot be
+/// not revoked, not expired), else `401 {"error":"unauthorized"}`. Unknown
+/// or malformed tokens count against the client IP in
+/// [`AppState::api_limiter`]; revoked or expired ones do not (their hash
+/// cannot be guessed, and a stale widget must not lock out its neighbours).
+/// A limited client gets `429` even with a valid token, so a hit cannot be
 /// told apart. Only failures count, so parallel valid requests never trip
-/// the limit (a parallel bad burst may overshoot it by its width). Without a bearer token the session rules of
-/// [`require_session`](super::require_session) apply. Puts [`Principal`]
-/// (and, for sessions, [`Session`]) in the request extensions.
+/// the limit (a parallel bad burst may overshoot it by its width).
+///
+/// Without a bearer token the session rules of
+/// [`require_session`](super::require_session) apply, and a cross-site
+/// request is refused (see [`cross_site`]). Puts [`Principal`] (and, for
+/// sessions, [`Session`]) in the request extensions.
 pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(token) = bearer(req.headers()) else {
         return session_path(st, req, next).await;
@@ -123,42 +136,66 @@ pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Nex
     if let Err(wait) = st.api_limiter.check(ip) {
         return rate_limited(wait);
     }
-    let denied = || {
+    let guessed = || {
         st.api_limiter.fail(ip);
         unauthorized()
     };
     if !token.starts_with("lht_") || token.len() != TOKEN_LEN {
-        return denied();
+        return guessed();
     }
     let hash = tokens::hash(token);
     let now = now_ms();
     let touches = st.api_touches.clone();
     let found = store::blocking(st.store.clone(), move |s| {
         let Some(row) = s.api_token_by_hash(&hash)? else {
-            return Ok(None);
+            return Ok(Lookup::Unknown);
         };
         if row.revoked || row.expires_ms.is_some_and(|e| now >= e) {
-            return Ok(None);
+            return Ok(Lookup::Stale);
         }
-        if touches.claim(row.id, now) {
-            s.touch_api_token(row.id, now)?;
+        // `last_used_ms` is informational: a failed write must not fail
+        // the request.
+        if touches.claim(row.id, now)
+            && let Err(e) = s.touch_api_token(row.id, now)
+        {
+            tracing::warn!(token_id = row.id, error = %e, "api token last-used update failed");
         }
-        Ok::<_, StoreError>(Some(Principal::Token {
+        Ok::<_, StoreError>(Lookup::Valid(Principal::Token {
             id: row.id,
             scopes: row.scopes,
         }))
     })
     .await;
     let principal = match found {
-        Ok(Some(p)) => p,
-        Ok(None) => return denied(),
+        Ok(Lookup::Valid(p)) => p,
+        Ok(Lookup::Stale) => return unauthorized(),
+        Ok(Lookup::Unknown) => return guessed(),
         Err(e) => return internal(e),
     };
     req.extensions_mut().insert(principal);
     next.run(req).await
 }
 
+/// True if the browser says the request comes from another site: an
+/// `Origin` that is not this hub (same rule as the live socket,
+/// [`same_origin`](crate::live::same_origin)), or a `Sec-Fetch-Site` other
+/// than `same-origin` or `none`. Requests carrying neither header (curl,
+/// older browsers' same-origin GETs) pass.
+fn cross_site(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::ORIGIN) && !crate::live::same_origin(headers) {
+        return true;
+    }
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| !matches!(v.as_bytes(), b"same-origin" | b"none"))
+}
+
 async fn session_path(st: AppState, mut req: Request, next: Next) -> Response {
+    // The session cookie is a browser credential: a widget page on another
+    // origin must use a token, never ride the admin's cookie.
+    if cross_site(req.headers()) {
+        return unauthorized();
+    }
     let refresh = match session::authenticate(&st, &mut req).await {
         Ok(r) => r,
         Err(r) => return r,
@@ -224,6 +261,35 @@ mod tests {
         assert_eq!(bearer(&h), Some("lht_y"));
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
         assert_eq!(bearer(&h), None);
+    }
+
+    #[test]
+    fn cross_site_rules() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            h
+        };
+        let host = ("host", "hub.example:8443");
+        assert!(!cross_site(&h(&[host])));
+        assert!(!cross_site(&h(&[
+            host,
+            ("origin", "https://hub.example:8443")
+        ])));
+        assert!(!cross_site(&h(&[host, ("sec-fetch-site", "same-origin")])));
+        assert!(!cross_site(&h(&[host, ("sec-fetch-site", "none")])));
+        assert!(cross_site(&h(&[host, ("origin", "https://evil.example")])));
+        assert!(cross_site(&h(&[host, ("origin", "https://hub.example")])));
+        assert!(cross_site(&h(&[host, ("origin", "null")])));
+        assert!(cross_site(&h(&[host, ("sec-fetch-site", "same-site")])));
+        assert!(cross_site(&h(&[host, ("sec-fetch-site", "cross-site")])));
+        assert!(cross_site(&h(&[
+            host,
+            ("origin", "https://hub.example:8443"),
+            ("sec-fetch-site", "cross-site"),
+        ])));
     }
 
     #[test]

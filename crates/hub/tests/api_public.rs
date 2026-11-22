@@ -291,6 +291,60 @@ async fn dashboard_unchanged() {
     );
 }
 
+#[tokio::test]
+async fn cross_site_session_rejected_on_public_routes() {
+    let c = ctx();
+    c.fixture();
+    let (cookie, _) = seed_session(&c.state);
+    let host = "hub.example:8443";
+    let send = |uri: &'static str, headers: &'static [(&'static str, &'static str)]| {
+        let mut r = Req::new(Method::GET, uri).cookie(&cookie).host(host);
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        r.send(&c.app)
+    };
+    for uri in ["/api/v1/logs/search", "/api/v1/summary"] {
+        for bad in [
+            &[("origin", "https://evil.example")][..],
+            &[("origin", "https://hub.example:9443")][..],
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("sec-fetch-site", "same-site")][..],
+        ] {
+            let r = send(uri, bad).await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNAUTHORIZED,
+                "{uri} {bad:?}: {}",
+                r.text
+            );
+            assert_eq!(r.json, serde_json::json!({ "error": "unauthorized" }));
+        }
+        for ok in [
+            &[("sec-fetch-site", "same-origin")][..],
+            &[
+                ("origin", "https://hub.example:8443"),
+                ("sec-fetch-site", "same-origin"),
+            ][..],
+            &[("sec-fetch-site", "none")][..],
+            &[][..],
+        ] {
+            let r = send(uri, ok).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri} {ok:?}: {}", r.text);
+        }
+    }
+    // A bearer token is unaffected by the browser headers.
+    let t = c.token(&[Scope::ReadMetrics]);
+    let r = Req::new(Method::GET, "/api/v1/summary")
+        .bearer(&t)
+        .host(host)
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "cross-site")
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
 // ---------------------------------------------------------------------------
 // Logs
 

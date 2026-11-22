@@ -253,6 +253,60 @@ async fn revoked_and_expired_tokens_get_401() {
 }
 
 #[tokio::test]
+async fn revoked_token_polling_does_not_lock_out_its_ip() {
+    let c = ctx();
+    let (stale, id) = c.token(&["admin"]).await;
+    let r = c
+        .session(Method::DELETE, &format!("/api/v1/tokens/{id}"))
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let (expired, hash) = tokens::new_api_token();
+    let now = now_ms();
+    c.state
+        .store
+        .create_api_token("old", &hash, &[Scope::Admin], Some(now - 1), now - DAY_MS)
+        .unwrap();
+    let (good, _) = c.token(&["admin"]).await;
+    let ip = [192, 0, 2, 90];
+    // A forgotten widget keeps polling with a dead token.
+    for i in 0..10 {
+        for t in [&stale, &expired] {
+            let r = c.bearer_get(t, ip).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "poll {i}: {}", r.text);
+        }
+    }
+    assert_eq!(c.bearer_get(&good, ip).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn failed_last_used_write_does_not_fail_the_request() {
+    let dir = common::temp_dir("touch-fail");
+    let path = dir.join("hub.db");
+    let state = AppState::for_tests(Arc::new(SqliteStore::open(&path).unwrap()));
+    let app = loghub_hub::api::router(state.clone());
+    let (secret, hash) = tokens::new_api_token();
+    state
+        .store
+        .create_api_token("t", &hash, &[Scope::Admin], None, now_ms())
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_touch BEFORE UPDATE OF last_used_ms ON api_tokens
+             BEGIN SELECT RAISE(ABORT, 'read-only'); END;",
+        )
+        .unwrap();
+    let r = Req::new(Method::GET, "/api/v1/tokens")
+        .bearer(&secret)
+        .send(&app)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json["tokens"][0]["last_used_ms"], Value::Null);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn bad_bearer_burst_is_rate_limited() {
     let c = ctx();
     let (good, _) = c.token(&["admin"]).await;

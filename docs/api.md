@@ -11,7 +11,7 @@ Send `Authorization: Bearer <token>` on every request.
 - Format: `lht_` followed by 43 base64url characters.
 - Make tokens on the API page (or `POST /api/v1/tokens`). The secret is shown once. The hub stores only its SHA-256 and never returns a token or credential again.
 - A token has a name, an optional expiry (1 to 3650 days), a last-used time, and can be revoked.
-- A browser session (cookie plus CSRF header) works on the same routes and has every scope. Token management takes a session or a token with the `admin` scope. `/api/v1/settings/api` takes a session only: a bearer token, even `admin`, gets `401 unauthorized`.
+- A browser session (cookie plus CSRF header) works on the same routes and has every scope, but only from the hub's own pages: a session request gets `401 unauthorized` when its `Origin` names another host or port than `Host`, or its `Sec-Fetch-Site` is not `same-origin` or `none`. Pages on other origins must use a token. Token management takes a session or a token with the `admin` scope. `/api/v1/settings/api` takes a session only: a bearer token, even `admin`, gets `401 unauthorized`.
 
 ### Scopes
 
@@ -30,7 +30,7 @@ Errors are JSON: `{"error": "unauthorized"}`.
 
 - `401 unauthorized`: missing, unknown, expired or revoked token.
 - `403 {"error":"scope","needed":"<scope>"}`: token lacks the scope (for example `read:logs`).
-- `429 rate_limited` with `Retry-After`: only bearer failures count (`401`: unknown, revoked, expired or malformed token). The limit is 5 failures per 15 minutes per IP. A limited IP gets `429` even with a valid token. Requests with a valid token never count.
+- `429 rate_limited` with `Retry-After`: only guessed bearer tokens count (`401` for an unknown or malformed token). The limit is 5 failures per 15 minutes per IP. A limited IP gets `429` even with a valid token. A revoked or expired token still gets `401` but does not count, so a forgotten widget does not lock out its IP. Requests with a valid token never count.
 - `400`: bad query. `404`: unknown id, or `{"error":"disabled"}` from `/api/v1/metrics` when Prometheus is switched off.
 
 The stored lines are the already masked ones; the API never serves raw text.
