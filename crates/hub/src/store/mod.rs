@@ -7,6 +7,8 @@ use std::sync::Arc;
 use loghub_proto::{ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, Stream};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::scope::Scope;
+
 pub mod sqlite;
 #[cfg(test)]
 mod tests;
@@ -142,6 +144,18 @@ pub struct LatestMetrics {
     pub sources: HashMap<SourceId, PerOrigin<SourceSample>>,
 }
 
+/// An API token as listed; the hash is never exposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiTokenRow {
+    pub id: i64,
+    pub name: String,
+    pub scopes: Vec<Scope>,
+    pub created_ms: i64,
+    pub expires_ms: Option<i64>,
+    pub last_used_ms: Option<i64>,
+    pub revoked: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
     pub id_hash: [u8; 32],
@@ -239,6 +253,21 @@ pub trait Store: Send + Sync {
     /// Sets `last_seen_ms` and the (sliding) `expires_ms`.
     fn touch_session(&self, id_hash: &[u8; 32], ts_ms: i64, expires_ms: i64) -> Result<()>;
     fn delete_session(&self, id_hash: &[u8; 32]) -> Result<()>;
+
+    // API tokens
+    fn create_api_token(
+        &self,
+        name: &str,
+        hash: &[u8; 32],
+        scopes: &[Scope],
+        expires_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<i64>;
+    fn api_token_by_hash(&self, hash: &[u8; 32]) -> Result<Option<ApiTokenRow>>;
+    fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>>;
+    /// `false` if no token has `id`.
+    fn revoke_api_token(&self, id: i64) -> Result<bool>;
+    fn touch_api_token(&self, id: i64, ts_ms: i64) -> Result<()>;
 }
 
 /// Run a blocking store call on the blocking pool. A panic in `f` propagates.

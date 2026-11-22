@@ -5,6 +5,7 @@ use loghub_proto::{
 };
 
 use super::*;
+use crate::auth::scope::Scope;
 
 fn src(key: &str, name: &str) -> SourceInfo {
     SourceInfo {
@@ -46,11 +47,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -304,4 +305,53 @@ async fn blocking_runs_and_propagates_panic() {
     assert_eq!(n, 0);
     let h = tokio::spawn(blocking(store, |_| -> () { panic!("boom") }));
     assert!(h.await.unwrap_err().is_panic());
+}
+
+#[test]
+fn api_token_roundtrip() {
+    let s = SqliteStore::memory().unwrap();
+    let hash = [7u8; 32];
+    let scopes = [Scope::ReadLogs, Scope::ReadMetrics];
+    let id = s
+        .create_api_token("widget", &hash, &scopes, Some(9_000), 1_000)
+        .unwrap();
+    let row = s.api_token_by_hash(&hash).unwrap().unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(row.name, "widget");
+    assert_eq!(row.scopes, scopes);
+    assert_eq!(row.created_ms, 1_000);
+    assert_eq!(row.expires_ms, Some(9_000));
+    assert_eq!(row.last_used_ms, None);
+    assert!(!row.revoked);
+    assert!(s.api_token_by_hash(&[8u8; 32]).unwrap().is_none());
+    let list = s.list_api_tokens().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+    assert!(!format!("{row:?}").contains("hash"));
+}
+
+#[test]
+fn api_token_revoke() {
+    let s = SqliteStore::memory().unwrap();
+    let hash = [1u8; 32];
+    let id = s
+        .create_api_token("a", &hash, &[Scope::Admin], None, 1)
+        .unwrap();
+    assert!(s.revoke_api_token(id).unwrap());
+    assert!(s.api_token_by_hash(&hash).unwrap().unwrap().revoked);
+    assert!(!s.revoke_api_token(id + 100).unwrap());
+}
+
+#[test]
+fn api_token_touch() {
+    let s = SqliteStore::memory().unwrap();
+    let hash = [2u8; 32];
+    let id = s
+        .create_api_token("a", &hash, &[Scope::ReadMetrics], None, 1)
+        .unwrap();
+    s.touch_api_token(id, 5_000).unwrap();
+    assert_eq!(
+        s.api_token_by_hash(&hash).unwrap().unwrap().last_used_ms,
+        Some(5_000)
+    );
 }

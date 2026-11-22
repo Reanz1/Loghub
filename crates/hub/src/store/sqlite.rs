@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use crate::auth::scope::Scope;
 use crate::now_ms;
 use loghub_proto::{
     ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
@@ -11,15 +12,16 @@ use loghub_proto::{
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
-    AdminRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample, LatestMetrics,
-    Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId, SourceRow, SourceSample, Store,
-    StoreError, StoredLine,
+    AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample,
+    LatestMetrics, Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId, SourceRow,
+    SourceSample, Store, StoreError, StoredLine,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_log_retention.sql"),
+    include_str!("migrations/003_api_tokens.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -715,6 +717,102 @@ impl Store for SqliteStore {
         )?;
         Ok(())
     }
+
+    fn create_api_token(
+        &self,
+        name: &str,
+        hash: &[u8; 32],
+        scopes: &[Scope],
+        expires_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<i64> {
+        let scopes = scopes
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO api_tokens (name, token_hash, scopes, created_ms, expires_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, hash.as_slice(), scopes, now_ms, expires_ms],
+        )
+        .map_err(map_unique)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn api_token_by_hash(&self, hash: &[u8; 32]) -> Result<Option<ApiTokenRow>> {
+        let raw = self
+            .conn()
+            .query_row(
+                &format!("{API_TOKEN_SELECT} WHERE token_hash = ?1"),
+                params![hash.as_slice()],
+                api_token_raw,
+            )
+            .optional()?;
+        raw.map(api_token_row).transpose()
+    }
+
+    fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("{API_TOKEN_SELECT} ORDER BY id"))?;
+        let raws = stmt
+            .query_map([], api_token_raw)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        raws.into_iter().map(api_token_row).collect()
+    }
+
+    fn revoke_api_token(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE api_tokens SET revoked = 1 WHERE id = ?1",
+            params![id],
+        )? > 0)
+    }
+
+    fn touch_api_token(&self, id: i64, ts_ms: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE api_tokens SET last_used_ms = ?2 WHERE id = ?1",
+            params![id, ts_ms],
+        )?;
+        Ok(())
+    }
+}
+
+const API_TOKEN_SELECT: &str =
+    "SELECT id, name, scopes, created_ms, expires_ms, last_used_ms, revoked FROM api_tokens";
+
+type ApiTokenRaw = (i64, String, String, i64, Option<i64>, Option<i64>, bool);
+
+fn api_token_raw(r: &Row) -> rusqlite::Result<ApiTokenRaw> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn api_token_row(raw: ApiTokenRaw) -> Result<ApiTokenRow> {
+    let (id, name, scopes, created_ms, expires_ms, last_used_ms, revoked) = raw;
+    let scopes = scopes
+        .split_whitespace()
+        .map(|s| {
+            s.parse::<Scope>()
+                .map_err(|_| StoreError::Corrupt("unknown api token scope".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ApiTokenRow {
+        id,
+        name,
+        scopes,
+        created_ms,
+        expires_ms,
+        last_used_ms,
+        revoked,
+    })
 }
 
 fn self_version(conn: &Connection) -> rusqlite::Result<u32> {

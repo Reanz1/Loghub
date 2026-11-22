@@ -17,6 +17,13 @@ pub fn new_collector_token() -> (String, [u8; 32]) {
     (t, h)
 }
 
+/// New API token (`lht_` + 43 base64url chars) and its SHA-256 hash.
+pub fn new_api_token() -> (String, [u8; 32]) {
+    let t = format!("lht_{}", random_id());
+    let h = hash(&t);
+    (t, h)
+}
+
 /// New session id (43 base64url chars) and its SHA-256 hash.
 pub fn new_session_id() -> (String, [u8; 32]) {
     let t = random_id();
@@ -58,5 +65,14 @@ mod tests {
         assert_eq!(s.len(), 43);
         assert_eq!(h, hash(&s));
         assert_ne!(s, new_session_id().0);
+    }
+
+    #[test]
+    fn api_token_shape() {
+        let (t, h) = new_api_token();
+        assert!(t.starts_with("lht_"));
+        assert_eq!(t.len(), 47);
+        assert_eq!(h, hash(&t));
+        assert_ne!(t, new_api_token().0);
     }
 }
