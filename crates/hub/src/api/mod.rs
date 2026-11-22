@@ -15,6 +15,7 @@ use crate::{ingest, live, web};
 pub mod collectors;
 pub mod dashboard;
 pub mod logs;
+pub mod public;
 pub mod settings;
 pub mod tokens;
 
@@ -35,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         ));
     let public = Router::new()
         .merge(tokens::router())
+        .merge(public::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_api))
         .layer(middleware::map_response(no_store));
     Router::new()

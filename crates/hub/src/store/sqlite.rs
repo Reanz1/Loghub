@@ -1,6 +1,7 @@
 //! SQLite implementation of [`Store`]. One connection behind a mutex; all SQL
 //! uses bound parameters.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -477,6 +478,23 @@ impl Store for SqliteStore {
             })
             .collect::<Result<Vec<_>>>()?;
         out.reverse();
+        Ok(out)
+    }
+
+    fn error_counts_since(&self, since_ms: i64) -> Result<HashMap<SourceId, u32>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT source_id, COUNT(*) FROM log_lines
+             WHERE ts_ms >= ?1 AND level <= ?2 GROUP BY source_id",
+        )?;
+        let rows = st.query_map(params![since_ms, level_to_int(Level::Error)], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, n) = row?;
+            out.insert(SourceId(id), u32::try_from(n).unwrap_or(u32::MAX));
+        }
         Ok(out)
     }
 

@@ -1,0 +1,213 @@
+//! Public read API (`read:metrics`): summary, guests and containers.
+//!
+//! Built for widgets and Home Assistant: flat, plain-number JSON.
+
+// Handlers return `Result<_, Response>` so `?` yields the JSON error body.
+#![allow(clippy::result_large_err)]
+
+use std::fmt::Display;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use loghub_proto::SourceState;
+use serde::Serialize;
+
+use super::dashboard::{HostView, MetricsView, SourceView, spawn_snapshot};
+use crate::auth::scope::Scope;
+use crate::auth::{error, internal_in, need};
+use crate::now_ms;
+use crate::state::AppState;
+use crate::store::StoreError;
+
+/// Public routes. Mount behind [`require_api`](crate::auth::require_api).
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/summary", get(summary_handler))
+        .route("/api/v1/guests", get(guests))
+        .route("/api/v1/guests/{id}", get(guest))
+        .route("/api/v1/containers", get(containers))
+        .route_layer(need(Scope::ReadMetrics))
+}
+
+fn internal(e: impl Display) -> Response {
+    internal_in("public api", e)
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuestCounts {
+    pub total: u32,
+    pub running: u32,
+    pub stopped: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContainerCounts {
+    pub total: u32,
+    pub running: u32,
+    pub down: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CollectorCounts {
+    pub online: u32,
+    pub offline: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Peak {
+    /// Percent, rounded to one decimal.
+    pub pct: f64,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SummaryView {
+    pub guests: GuestCounts,
+    pub containers: ContainerCounts,
+    pub collectors: CollectorCounts,
+    pub cpu_max: Option<Peak>,
+    pub mem_max: Option<Peak>,
+    pub errors_1h: u32,
+    pub down: Vec<String>,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContainerView {
+    #[serde(flatten)]
+    pub source: SourceView,
+    pub guest: String,
+    pub guest_id: String,
+}
+
+fn round1(x: f32) -> f64 {
+    (f64::from(x) * 10.0).round() / 10.0
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The highest figure among fresh host samples.
+fn peak(hosts: &[HostView], pick: impl Fn(&MetricsView) -> f32) -> Option<Peak> {
+    hosts
+        .iter()
+        .filter_map(|h| {
+            let m = h.metrics.as_ref().filter(|m| !m.stale)?;
+            Some((pick(m), &h.name))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(v, name)| Peak {
+            pct: round1(v),
+            name: name.clone(),
+        })
+}
+
+/// The hub-wide summary. Blocking: call from `spawn_blocking`.
+///
+/// Guests are the Proxmox-linked hosts (standalone hosts have no
+/// inventory status). A container is down when its state is `exited`; a
+/// guest is down when it is `stopped`. Peaks ignore stale samples.
+pub(crate) fn summary(st: &AppState, now: i64) -> Result<SummaryView, StoreError> {
+    let hosts = super::dashboard::snapshot(st, now)?;
+    let collectors = st.store.list_collectors()?;
+    let online = collectors
+        .iter()
+        .filter(|c| st.registry.online(&c.id))
+        .count();
+
+    let mut g = GuestCounts {
+        total: 0,
+        running: 0,
+        stopped: 0,
+        removed: 0,
+    };
+    let mut c = ContainerCounts {
+        total: 0,
+        running: 0,
+        down: 0,
+    };
+    let mut down = Vec::new();
+    let mut errors = 0u32;
+    for h in &hosts {
+        if h.kind != "standalone" {
+            g.total += 1;
+            match h.status.as_deref() {
+                _ if h.removed => g.removed += 1,
+                Some("running") => g.running += 1,
+                Some("stopped") => {
+                    g.stopped += 1;
+                    down.push(h.name.clone());
+                }
+                _ => {}
+            }
+        }
+        for s in &h.sources {
+            c.total += 1;
+            match s.state {
+                SourceState::Running => c.running += 1,
+                SourceState::Exited => {
+                    c.down += 1;
+                    down.push(s.name.clone());
+                }
+                _ => {}
+            }
+            errors = errors.saturating_add(s.errors_1h);
+        }
+    }
+    Ok(SummaryView {
+        guests: g,
+        containers: c,
+        collectors: CollectorCounts {
+            online: count(online),
+            offline: count(collectors.len() - online),
+        },
+        cpu_max: peak(&hosts, |m| m.cpu_pct),
+        mem_max: peak(&hosts, |m| m.mem_pct),
+        errors_1h: errors,
+        down,
+        ts_ms: now,
+    })
+}
+
+async fn summary_handler(State(st): State<AppState>) -> Result<Response, Response> {
+    let now = now_ms();
+    let view = tokio::task::spawn_blocking(move || summary(&st, now))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(view).into_response())
+}
+
+async fn guests(State(st): State<AppState>) -> Result<Response, Response> {
+    let hosts = spawn_snapshot(st, now_ms()).await.map_err(internal)?;
+    Ok(Json(serde_json::json!({ "guests": hosts })).into_response())
+}
+
+async fn guest(State(st): State<AppState>, Path(id): Path<String>) -> Result<Response, Response> {
+    let hosts = spawn_snapshot(st, now_ms()).await.map_err(internal)?;
+    match hosts.into_iter().find(|h| h.id == id) {
+        Some(h) => Ok(Json(h).into_response()),
+        None => Err(error(StatusCode::NOT_FOUND, "not_found")),
+    }
+}
+
+async fn containers(State(st): State<AppState>) -> Result<Response, Response> {
+    let hosts = spawn_snapshot(st, now_ms()).await.map_err(internal)?;
+    let list: Vec<ContainerView> = hosts
+        .into_iter()
+        .flat_map(|h| {
+            let (guest, guest_id) = (h.name, h.id);
+            h.sources.into_iter().map(move |source| ContainerView {
+                source,
+                guest: guest.clone(),
+                guest_id: guest_id.clone(),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "containers": list })).into_response())
+}

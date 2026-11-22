@@ -225,6 +225,9 @@ pub trait Store: Send + Sync {
         before: Option<i64>,
         limit: u32,
     ) -> Result<Vec<StoredLine>>;
+    /// Lines at level `error` with `ts_ms >= since_ms`, counted per source
+    /// (sources with none are absent).
+    fn error_counts_since(&self, since_ms: i64) -> Result<HashMap<SourceId, u32>>;
     /// Deletes lines with `ts_ms < cutoff_ms`; returns how many.
     fn prune_logs_before(&self, cutoff_ms: i64) -> Result<u64>;
 
