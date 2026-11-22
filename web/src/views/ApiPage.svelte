@@ -4,7 +4,8 @@
    * public API's settings (Prometheus endpoint, allowed widget origins),
    * ready-made configs for dashboards and the API reference with Try it.
    * The secret of a token made during this visit is kept in `justMade` for
-   * the examples, in memory only: it is dropped when the page goes away and
+   * the examples, in memory only and only when the examples may carry it
+   * (a read:metrics-only token): it is dropped when the page goes away and
    * never stored or logged.
    */
   import { onMount } from 'svelte';
@@ -21,8 +22,11 @@
   let tokError = $state<string | null>(null);
   let making = $state(false);
   let now = $state(Date.now());
-  /** The token made during this visit, secret included; for the examples only. */
-  let justMade = $state<{ info: ApiToken; secret: string } | null>(null);
+  /**
+   * The token made during this visit, for the examples. `secret` is kept
+   * only if `exampleToken` lets the examples carry it, else it is null.
+   */
+  let justMade = $state<{ info: ApiToken; secret: string | null } | null>(null);
 
   let settings = $state<ApiSettings | null>(null);
   let setError = $state<string | null>(null);
@@ -32,8 +36,6 @@
   let saving = $state(false);
 
   const sorted = $derived(sortTokens(tokens, now));
-  /** Only a token limited to read:metrics goes into the examples (they end up in dashboard configs). */
-  const exToken = $derived(justMade ? exampleToken({ scopes: justMade.info.scopes, secret: justMade.secret }) : null);
 
   async function loadTokens() {
     try {
@@ -84,23 +86,27 @@
   }
 
   function created(t: ApiToken, secret: string) {
-    justMade = { info: t, secret };
+    // Only a token limited to read:metrics goes into the examples (they end
+    // up in dashboard configs); a broader secret is not kept at all.
+    justMade = { info: t, secret: exampleToken({ scopes: t.scopes, secret }) };
     now = Date.now();
     tokens = [...tokens.filter((x) => x.id !== t.id), t];
   }
 
-  /** Saves the settings; true when the hub took them. On failure the form keeps the stored ones. */
-  async function save(next: ApiSettings): Promise<boolean> {
+  /**
+   * Saves the settings; null when the hub took them, else the error text for
+   * the caller to show. On failure the form keeps the stored ones.
+   */
+  async function save(next: ApiSettings): Promise<string | null> {
     saving = true;
     setMsg = null;
     setError = null;
     try {
       settings = await postJson<ApiSettings>('/api/v1/settings/api', next, 'PUT');
       setMsg = 'Saved.';
-      return true;
+      return null;
     } catch (e) {
-      setError = tokenErrorText(e);
-      return false;
+      return tokenErrorText(e);
     } finally {
       saving = false;
     }
@@ -108,9 +114,12 @@
 
   function togglePrometheus(e: Event) {
     if (!settings) return;
-    const on = (e.currentTarget as HTMLInputElement).checked;
-    void save({ ...settings, prometheus_enabled: on }).then((ok) => {
-      if (!ok) (e.target as HTMLInputElement).checked = settings?.prometheus_enabled ?? !on;
+    const box = e.currentTarget as HTMLInputElement;
+    const on = box.checked;
+    void save({ ...settings, prometheus_enabled: on }).then((err) => {
+      if (!err) return;
+      setError = err;
+      box.checked = settings?.prometheus_enabled ?? !on;
     });
   }
 
@@ -124,17 +133,14 @@
       originInput = '';
       return;
     }
-    if (await save({ ...settings, allowed_origins: [...settings.allowed_origins, o] })) originInput = '';
-    else {
-      // Shown under the input instead.
-      originError = setError;
-      setError = null;
-    }
+    // A failure is shown under the input.
+    originError = await save({ ...settings, allowed_origins: [...settings.allowed_origins, o] });
+    if (!originError) originInput = '';
   }
 
-  function removeOrigin(o: string) {
+  async function removeOrigin(o: string) {
     if (!settings) return;
-    void save({ ...settings, allowed_origins: settings.allowed_origins.filter((x) => x !== o) });
+    setError = await save({ ...settings, allowed_origins: settings.allowed_origins.filter((x) => x !== o) });
   }
 </script>
 
@@ -206,9 +212,9 @@
 
   <Examples
     hubUrl={location.origin}
-    token={exToken}
-    tokenName={exToken ? justMade!.info.name : null}
-    tokenUnfit={!!justMade && !exToken}
+    token={justMade?.secret ?? null}
+    tokenName={justMade?.secret ? justMade.info.name : null}
+    tokenUnfit={!!justMade && !justMade.secret}
   />
 
   <ApiDocs />
