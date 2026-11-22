@@ -137,28 +137,41 @@ pub(crate) async fn lookup(st: &AppState, headers: &HeaderMap) -> Result<Option<
     }))
 }
 
-/// Middleware for protected routes: `401 {"error":"unauthorized"}` without a
-/// valid session; for methods other than GET/HEAD/OPTIONS, `403
+/// Session check shared by [`require_session`] and
+/// [`require_api`](super::require_api): `401 {"error":"unauthorized"}`
+/// without a valid session; for methods other than GET/HEAD/OPTIONS, `403
 /// {"error":"csrf"}` unless `X-CSRF-Token` matches. Puts [`Session`] in the
-/// request extensions.
-pub async fn require_session(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
-    let found = match lookup(&st, req.headers()).await {
-        Ok(Some(f)) => f,
-        Ok(None) => return unauthorized(),
-        Err(r) => return r,
-    };
+/// request extensions and returns the renewed cookie, if any, for
+/// [`with_refresh`].
+pub(crate) async fn authenticate(
+    st: &AppState,
+    req: &mut Request,
+) -> Result<Option<HeaderValue>, Response> {
+    let found = lookup(st, req.headers()).await?.ok_or_else(unauthorized)?;
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe && !csrf_ok(req.headers(), &found.session) {
-        return error(StatusCode::FORBIDDEN, "csrf");
+        return Err(error(StatusCode::FORBIDDEN, "csrf"));
     }
     req.extensions_mut().insert(found.session);
-    let mut res = next.run(req).await;
-    if let Some(c) = found.refresh_cookie
+    Ok(found.refresh_cookie)
+}
+
+/// Adds the renewed session cookie unless the handler set a cookie itself.
+pub(crate) fn with_refresh(mut res: Response, refresh: Option<HeaderValue>) -> Response {
+    if let Some(c) = refresh
         && !res.headers().contains_key(header::SET_COOKIE)
     {
         res.headers_mut().insert(header::SET_COOKIE, c);
     }
     res
+}
+
+/// Middleware for protected routes; see [`authenticate`] for the rules.
+pub async fn require_session(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    match authenticate(&st, &mut req).await {
+        Ok(refresh) => with_refresh(next.run(req).await, refresh),
+        Err(r) => r,
+    }
 }
 
 #[cfg(test)]

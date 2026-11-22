@@ -14,14 +14,14 @@ use std::sync::Mutex;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, FromFnLayer, Next};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use super::scope::{self, Scope};
 use super::session::{self, Session};
-use super::{error, internal_in, rate_limited, unauthorized};
+use super::{internal_in, rate_limited, unauthorized};
 use crate::crypto::tokens;
 use crate::now_ms;
 use crate::state::AppState;
@@ -116,22 +116,27 @@ fn internal(e: impl std::fmt::Display) -> Response {
 }
 
 /// Middleware for public API routes. A bearer token must be valid (known,
-/// not revoked, not expired), else `401 {"error":"unauthorized"}`; every
-/// bearer attempt is counted against the client IP in
-/// [`AppState::api_limiter`] and forgiven when valid, so a limited client
-/// gets `429` either way. Without a bearer token the session rules of
+/// not revoked, not expired), else `401 {"error":"unauthorized"}` and the
+/// failure counts against the client IP in [`AppState::api_limiter`]. A
+/// limited client gets `429` even with a valid token, so a hit cannot be
+/// told apart. Only failures count, so parallel valid requests never trip
+/// the limit (a parallel bad burst may overshoot it by its width). Without a bearer token the session rules of
 /// [`require_session`](super::require_session) apply. Puts [`Principal`]
 /// (and, for sessions, [`Session`]) in the request extensions.
 pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(token) = bearer(req.headers()) else {
         return session_path(st, req, next).await;
     };
-    let attempt = match st.api_limiter.attempt(client_ip(&req)) {
-        Ok(a) => a,
-        Err(wait) => return rate_limited(wait),
+    let ip = client_ip(&req);
+    if let Err(wait) = st.api_limiter.check(ip) {
+        return rate_limited(wait);
+    }
+    let denied = || {
+        st.api_limiter.fail(ip);
+        unauthorized()
     };
     if !token.starts_with("lht_") || token.len() != TOKEN_LEN {
-        return unauthorized();
+        return denied();
     }
     let hash = tokens::hash(token);
     let now = now_ms();
@@ -154,37 +159,22 @@ pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Nex
     .await;
     let principal = match found {
         Ok(Some(p)) => p,
-        Ok(None) => return unauthorized(),
-        Err(e) => {
-            st.api_limiter.forgive(attempt);
-            return internal(e);
-        }
+        Ok(None) => return denied(),
+        Err(e) => return internal(e),
     };
-    st.api_limiter.forgive(attempt);
     req.extensions_mut().insert(principal);
     next.run(req).await
 }
 
 async fn session_path(st: AppState, mut req: Request, next: Next) -> Response {
-    let found = match session::lookup(&st, req.headers()).await {
-        Ok(Some(f)) => f,
-        Ok(None) => return unauthorized(),
+    let refresh = match session::authenticate(&st, &mut req).await {
+        Ok(r) => r,
         Err(r) => return r,
     };
-    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if !safe && !session::csrf_ok(req.headers(), &found.session) {
-        return error(StatusCode::FORBIDDEN, "csrf");
+    if let Some(s) = req.extensions().get::<Session>().cloned() {
+        req.extensions_mut().insert(Principal::Session(s));
     }
-    req.extensions_mut()
-        .insert(Principal::Session(found.session.clone()));
-    req.extensions_mut().insert(found.session);
-    let mut res = next.run(req).await;
-    if let Some(c) = found.refresh_cookie
-        && !res.headers().contains_key(header::SET_COOKIE)
-    {
-        res.headers_mut().insert(header::SET_COOKIE, c);
-    }
-    res
+    session::with_refresh(next.run(req).await, refresh)
 }
 
 type NeedFuture = Pin<Box<dyn Future<Output = Response> + Send>>;

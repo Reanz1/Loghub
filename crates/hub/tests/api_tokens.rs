@@ -346,3 +346,14 @@ async fn bearer_use_touches_at_most_once_a_minute() {
     );
     assert_eq!(used(c.list().await), Some(1));
 }
+
+#[tokio::test]
+async fn concurrent_valid_bearers_from_one_ip_are_not_limited() {
+    let c = ctx();
+    let (good, _) = c.token(&["admin"]).await;
+    let ip = [192, 0, 2, 80];
+    let reqs = (0..10).map(|_| c.bearer_get(&good, ip));
+    for r in futures_util::future::join_all(reqs).await {
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+}
