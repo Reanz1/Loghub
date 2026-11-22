@@ -916,6 +916,9 @@ th {
   inset: 0;
   display: grid;
   grid-template-rows: var(--flap-top) minmax(0, 1fr) var(--flap-bottom);
+  /* One column the paper's width: a long log line scrolls inside the list
+     instead of stretching the sheet off screen. */
+  grid-template-columns: minmax(0, 1fr);
   padding: 0 var(--flap-x);
 }
 .sheet-head {
