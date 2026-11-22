@@ -7,6 +7,7 @@ export const ROUTES = [
   '/settings/sources',
   '/settings/appearance',
   '/settings/security',
+  '/connect',
 ] as const;
 export type RoutePath = (typeof ROUTES)[number];
 
