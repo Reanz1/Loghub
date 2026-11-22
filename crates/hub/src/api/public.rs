@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use loghub_proto::SourceState;
 use serde::Serialize;
 
-use super::dashboard::{HostView, MetricsView, SourceView, spawn_snapshot};
+use super::dashboard::{HostView, MetricsView, SourceView, spawn_blocking_resume, spawn_snapshot};
 use crate::auth::scope::Scope;
 use crate::auth::{error, internal_in, need};
 use crate::now_ms;
@@ -176,9 +176,8 @@ pub(crate) fn summary(st: &AppState, now: i64) -> Result<SummaryView, StoreError
 
 async fn summary_handler(State(st): State<AppState>) -> Result<Response, Response> {
     let now = now_ms();
-    let view = tokio::task::spawn_blocking(move || summary(&st, now))
+    let view = spawn_blocking_resume(move || summary(&st, now))
         .await
-        .map_err(internal)?
         .map_err(internal)?;
     Ok(Json(view).into_response())
 }

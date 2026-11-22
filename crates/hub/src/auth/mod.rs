@@ -94,17 +94,22 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct ClientIp(pub IpAddr);
 
+impl ClientIp {
+    /// The address recorded in `ext` by `ConnectInfo`, else `0.0.0.0`.
+    pub(crate) fn from_extensions(ext: &axum::http::Extensions) -> Self {
+        ClientIp(
+            ext.get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        )
+    }
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
-        Ok(ClientIp(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip())
-                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        ))
+        Ok(ClientIp::from_extensions(&parts.extensions))
     }
 }
 

@@ -114,6 +114,26 @@ fn check_range(since: Option<i64>, until: Option<i64>) -> Result<(), Response> {
     }
 }
 
+/// The store query for the validated request parameters.
+fn log_query(
+    sources: Option<Vec<SourceId>>,
+    (since_ms, until_ms): (Option<i64>, Option<i64>),
+    q: Option<String>,
+    level: Option<&str>,
+    before_id: Option<i64>,
+    limit: Option<i64>,
+) -> Result<LogQuery, Response> {
+    Ok(LogQuery {
+        sources,
+        since_ms,
+        until_ms,
+        q: q.filter(|s| !s.is_empty()),
+        min_level: parse_level(level)?,
+        before_id,
+        limit: clamp_limit(limit),
+    })
+}
+
 async fn logs(
     State(st): State<AppState>,
     id: Result<Path<i64>, PathRejection>,
@@ -127,15 +147,14 @@ async fn logs(
     };
     check_range(q.since, q.until)?;
     let sid = SourceId(id);
-    let query = LogQuery {
-        sources: Some(vec![sid]),
-        since_ms: q.since,
-        until_ms: q.until,
-        q: q.q.filter(|s| !s.is_empty()),
-        min_level: parse_level(q.level.as_deref())?,
-        before_id: q.before,
-        limit: clamp_limit(q.limit),
-    };
+    let query = log_query(
+        Some(vec![sid]),
+        (q.since, q.until),
+        q.q,
+        q.level.as_deref(),
+        q.before,
+        q.limit,
+    )?;
     let lines = store::blocking(st.store.clone(), move |s| {
         if !s.source_exists(sid)? {
             return Ok(None);
@@ -166,18 +185,18 @@ async fn search(
         return Err(error(StatusCode::BAD_REQUEST, "bad_request"));
     };
     check_range(q.since, q.until)?;
-    let query = LogQuery {
-        sources: match q.source.as_deref() {
-            None | Some("") => None,
-            Some(s) => Some(parse_sources(s)?),
-        },
-        since_ms: q.since,
-        until_ms: q.until,
-        q: q.q.filter(|s| !s.is_empty()),
-        min_level: parse_level(q.level.as_deref())?,
-        before_id: None,
-        limit: clamp_limit(q.limit),
+    let sources = match q.source.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(parse_sources(s)?),
     };
+    let query = log_query(
+        sources,
+        (q.since, q.until),
+        q.q,
+        q.level.as_deref(),
+        None,
+        q.limit,
+    )?;
     let lines = store::blocking(st.store.clone(), move |s| s.query_logs(&query))
         .await
         .map_err(|e| internal_in("logs api", e))?;

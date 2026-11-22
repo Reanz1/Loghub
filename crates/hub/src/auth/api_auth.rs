@@ -7,12 +7,11 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Mutex;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, FromFnLayer, Next};
@@ -21,7 +20,7 @@ use serde_json::json;
 
 use super::scope::{self, Scope};
 use super::session::{self, Session};
-use super::{internal_in, rate_limited, unauthorized};
+use super::{ClientIp, internal_in, rate_limited, unauthorized};
 use crate::crypto::tokens;
 use crate::now_ms;
 use crate::state::AppState;
@@ -104,13 +103,6 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
 }
 
-fn client_ip(req: &Request) -> IpAddr {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-}
-
 fn internal(e: impl std::fmt::Display) -> Response {
     internal_in("api auth", e)
 }
@@ -127,7 +119,7 @@ pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Nex
     let Some(token) = bearer(req.headers()) else {
         return session_path(st, req, next).await;
     };
-    let ip = client_ip(&req);
+    let ClientIp(ip) = ClientIp::from_extensions(req.extensions());
     if let Err(wait) = st.api_limiter.check(ip) {
         return rate_limited(wait);
     }

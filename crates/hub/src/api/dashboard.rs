@@ -73,10 +73,21 @@ pub(crate) fn host_metrics_json(
     ts_ms: i64,
     stale: bool,
 ) -> Value {
+    host_metrics_json_str(cpu_pct, mem_pct, origin_str(origin), ts_ms, stale)
+}
+
+/// [`host_metrics_json`] with the origin already rendered.
+fn host_metrics_json_str(
+    cpu_pct: f32,
+    mem_pct: f32,
+    origin: &str,
+    ts_ms: i64,
+    stale: bool,
+) -> Value {
     json!({
         "cpu_pct": cpu_pct,
         "mem_pct": mem_pct,
-        "origin": origin_str(origin),
+        "origin": origin,
         "ts_ms": ts_ms,
         "stale": stale,
     })
@@ -300,15 +311,10 @@ async fn dashboard(State(st): State<AppState>) -> Result<Response, Response> {
     let out: Vec<Value> = hosts
         .iter()
         .map(|h| {
-            let m = h.metrics.as_ref().map(|m| {
-                json!({
-                    "cpu_pct": m.cpu_pct,
-                    "mem_pct": m.mem_pct,
-                    "origin": m.origin,
-                    "ts_ms": m.ts_ms,
-                    "stale": m.stale,
-                })
-            });
+            let m = h
+                .metrics
+                .as_ref()
+                .map(|m| host_metrics_json_str(m.cpu_pct, m.mem_pct, m.origin, m.ts_ms, m.stale));
             let srcs: Vec<Value> = h.sources.iter().map(source_json).collect();
             json!({
                 "id": h.id,
@@ -329,11 +335,18 @@ async fn dashboard(State(st): State<AppState>) -> Result<Response, Response> {
 
 /// [`snapshot`] on the blocking pool.
 pub(crate) async fn spawn_snapshot(st: AppState, now: i64) -> Result<Vec<HostView>, StoreError> {
-    match tokio::task::spawn_blocking(move || snapshot(&st, now)).await {
+    spawn_blocking_resume(move || snapshot(&st, now)).await
+}
+
+/// Runs `f` on the blocking pool; a panic in `f` resumes here.
+pub(crate) async fn spawn_blocking_resume<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    match tokio::task::spawn_blocking(f).await {
         Ok(r) => r,
         Err(e) => match e.try_into_panic() {
             Ok(p) => std::panic::resume_unwind(p),
-            Err(e) => panic!("blocking snapshot task failed: {e}"),
+            Err(e) => panic!("blocking task failed: {e}"),
         },
     }
 }
