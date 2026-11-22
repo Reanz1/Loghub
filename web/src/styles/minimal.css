@@ -44,8 +44,10 @@
 [data-style='minimal'] .side-links a[aria-current='page'] {
   background: var(--active);
 }
-[data-style='minimal'] .felt {
+[data-style='minimal'] .deck {
   margin: 8px 8px 8px 0;
+}
+[data-style='minimal'] .felt {
   min-height: calc(100vh - 16px);
   border-radius: 16px;
   background: var(--surface);
