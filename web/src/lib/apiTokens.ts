@@ -105,6 +105,14 @@ export function sortTokens(list: readonly ApiToken[], now = Date.now()): ApiToke
   return [...list].sort((a, b) => RANK[tokenState(a, now)] - RANK[tokenState(b, now)] || b.created_ms - a.created_ms);
 }
 
+/**
+ * The tokens on the board (active and expired: those can still be revoked)
+ * and the revoked ones, which go in a pile of their own. List order is kept.
+ */
+export function splitTokens(list: readonly ApiToken[]): { board: ApiToken[]; revoked: ApiToken[] } {
+  return { board: list.filter((t) => !t.revoked), revoked: list.filter((t) => t.revoked) };
+}
+
 /** How far a tag hangs askew on its pin, degrees (-3..3), the same for a token every time. */
 export function tagTilt(id: number): number {
   let x = Math.imul(id ^ 0x9e3779b9, 0x85ebca6b);

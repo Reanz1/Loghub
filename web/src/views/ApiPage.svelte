@@ -2,7 +2,9 @@
   /*
    * The API page: tokens for widgets, Home Assistant and dashboards, and the
    * public API's settings (Prometheus endpoint, allowed widget origins).
-   * Token secrets never reach this page: only the new-token dialog sees one.
+   * The secret of a token made during this visit is kept in `justMade` for
+   * the examples, in memory only: it is dropped when the page goes away and
+   * never stored or logged.
    */
   import { onMount } from 'svelte';
   import { apiFetch, postJson } from '../lib/api';
@@ -15,6 +17,8 @@
   let tokError = $state<string | null>(null);
   let making = $state(false);
   let now = $state(Date.now());
+  /** The token made during this visit, secret included; for the examples only. */
+  let justMade = $state<{ info: ApiToken; secret: string } | null>(null);
 
   let settings = $state<ApiSettings | null>(null);
   let setError = $state<string | null>(null);
@@ -52,7 +56,10 @@
       now = Date.now();
       void loadTokens();
     }, 30_000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      justMade = null;
+    };
   });
 
   async function revoke(t: ApiToken) {
@@ -62,11 +69,13 @@
     } catch (e) {
       tokError = tokenErrorText(e);
     }
+    if (justMade?.info.id === t.id) justMade = null;
     now = Date.now();
     await loadTokens();
   }
 
-  function created(t: ApiToken) {
+  function created(t: ApiToken, secret: string) {
+    justMade = { info: t, secret };
     now = Date.now();
     tokens = [...tokens.filter((x) => x.id !== t.id), t];
   }

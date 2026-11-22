@@ -2,8 +2,8 @@
   /*
    * New API token: name, scopes, expiry. Once made, the secret is shown a
    * single time on a torn-off ticket with Copy. It lives only in this
-   * component's state and is dropped when the dialog closes; it is never
-   * stored, logged or handed to the page.
+   * component's state and is dropped when the dialog closes; the page gets a
+   * copy for this visit only (ApiPage). It is never stored or logged.
    */
   import { onMount } from 'svelte';
   import { postJson } from '../../lib/api';
@@ -19,7 +19,7 @@
     type Scope,
   } from '../../lib/apiTokens';
 
-  let { oncreated, onclose }: { oncreated: (t: ApiToken) => void; onclose: () => void } = $props();
+  let { oncreated, onclose }: { oncreated: (t: ApiToken, secret: string) => void; onclose: () => void } = $props();
 
   let dlg: HTMLDialogElement;
   let name = $state('');
@@ -48,7 +48,7 @@
       const r = await postJson<{ token: string; info: ApiToken }>('/api/v1/tokens', newTokenBody(name, picked, expiry));
       secret = r.token;
       made = r.info;
-      oncreated(r.info);
+      oncreated(r.info, r.token);
     } catch (err) {
       error = tokenErrorText(err);
     } finally {

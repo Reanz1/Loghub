@@ -336,3 +336,22 @@
 [data-style='minimal'] .ticket-meta {
   color: var(--muted);
 }
+[data-style='minimal'] .pile-stack {
+  display: none;
+}
+[data-style='minimal'] .void-pile {
+  margin-top: 18px;
+}
+[data-style='minimal'] .pile-btn {
+  display: flex;
+  width: 100%;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+}
+[data-style='minimal'] .pile-btn:hover {
+  color: var(--text);
+}
+[data-style='minimal'] .pile-label {
+  font-size: var(--fs-body);
+}

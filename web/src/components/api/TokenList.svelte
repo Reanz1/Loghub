@@ -1,10 +1,12 @@
 <script lang="ts">
   /*
    * The API tokens. Papercraft: manila luggage tags, each hung by a loop of
-   * string from a pin in the felt, its scopes rubber-stamped on it; a revoked
-   * tag is greyed out and stamped VOID. Minimal: a plain table.
+   * string from a pin in the felt, its scopes rubber-stamped on it. Revoked
+   * tags are greyed out, stamped VOID and held together by a bulldog clip in
+   * a pile under the board's tags; the pile opens on click. Minimal: a plain
+   * table with a disclosure row for the revoked ones.
    */
-  import { tagTilt, tokenState, whenText, relTime, type ApiToken, type TokenState } from '../../lib/apiTokens';
+  import { splitTokens, tagTilt, tokenState, whenText, relTime, type ApiToken, type TokenState } from '../../lib/apiTokens';
   import { appearance } from '../../lib/stores/appearance.svelte';
 
   let {
@@ -16,47 +18,54 @@
   const stateText: Record<TokenState, string> = { active: 'Active', expired: 'Expired', revoked: 'Revoked' };
   const scopeClass = (s: string) => `scope-${s.replace(/[^a-z]+/g, '-')}`;
   const serial = (id: number) => `No. ${String(id).padStart(4, '0')}`;
+
+  const split = $derived(splitTokens(tokens));
+  let pileOpen = $state(false);
 </script>
 
-{#if appearance.style === 'minimal'}
-  <div class="token-table-wrap">
-  <table class="token-table">
-    <thead>
-      <tr>
-        <th>Name</th>
-        <th>Scopes</th>
-        <th>Created</th>
-        <th>Expires</th>
-        <th>Last used</th>
-        <th>Status</th>
-        <th><span class="sr-only">Actions</span></th>
-      </tr>
-    </thead>
-    <tbody>
-      {#each tokens as t (t.id)}
-        {@const st = tokenState(t, now)}
-        <tr class:is-void={st !== 'active'}>
-          <td class="token-name">{t.name}</td>
-          <td>
-            {#each t.scopes as s (s)}<span class="tag scope-tag">{s}</span>{/each}
-          </td>
-          <td>{relTime(t.created_ms, now)}</td>
-          <td>{whenText(t.expires_ms, now, 'never')}</td>
-          <td>{whenText(t.last_used_ms, now, 'never')}</td>
-          <td>{stateText[st]}</td>
-          <td>
-            {#if st !== 'revoked'}
-              <button type="button" class="btn btn-quiet" aria-label="Revoke {t.name}" onclick={() => onrevoke(t)}>Revoke</button>
-            {/if}
-          </td>
+{#snippet rows(list: ApiToken[])}
+  {#each list as t (t.id)}
+    {@const st = tokenState(t, now)}
+    <tr class:is-void={st !== 'active'}>
+      <td class="token-name">{t.name}</td>
+      <td>
+        {#each t.scopes as s (s)}<span class="tag scope-tag">{s}</span>{/each}
+      </td>
+      <td>{relTime(t.created_ms, now)}</td>
+      <td>{whenText(t.expires_ms, now, 'never')}</td>
+      <td>{whenText(t.last_used_ms, now, 'never')}</td>
+      <td>{stateText[st]}</td>
+      <td>
+        {#if st !== 'revoked'}
+          <button type="button" class="btn btn-quiet" aria-label="Revoke {t.name}" onclick={() => onrevoke(t)}>Revoke</button>
+        {/if}
+      </td>
+    </tr>
+  {/each}
+{/snippet}
+
+{#snippet table(list: ApiToken[], id?: string)}
+  <div class="token-table-wrap" {id}>
+    <table class="token-table">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Scopes</th>
+          <th>Created</th>
+          <th>Expires</th>
+          <th>Last used</th>
+          <th>Status</th>
+          <th><span class="sr-only">Actions</span></th>
         </tr>
-      {/each}
-    </tbody>
-  </table>
+      </thead>
+      <tbody>{@render rows(list)}</tbody>
+    </table>
   </div>
-{:else}
-  <ul class="ltags">
-    {#each tokens as t (t.id)}
+{/snippet}
+
+{#snippet tags(list: ApiToken[], id?: string)}
+  <ul class="ltags" {id}>
+    {#each list as t (t.id)}
       {@const st = tokenState(t, now)}
       <li class="ltag" class:is-void={st !== 'active'} style:--tilt="{tagTilt(t.id)}deg">
         <span class="ltag-pin" aria-hidden="true"></span>
@@ -91,4 +100,33 @@
       </li>
     {/each}
   </ul>
+{/snippet}
+
+{#if split.board.length === 0}
+  <p class="api-empty">No active tokens. Make one for each widget or app.</p>
+{:else if appearance.style === 'minimal'}
+  {@render table(split.board)}
+{:else}
+  {@render tags(split.board)}
+{/if}
+
+{#if split.revoked.length > 0}
+  <div class="void-pile" class:is-open={pileOpen}>
+    <button type="button" class="pile-btn" aria-expanded={pileOpen} aria-controls="void-list" onclick={() => (pileOpen = !pileOpen)}>
+      <span class="pile-stack" aria-hidden="true">
+        <span class="pile-tag"></span>
+        <span class="pile-tag"></span>
+        <span class="pile-tag"><span class="pile-void">Void</span></span>
+        <span class="pile-clip"></span>
+      </span>
+      <span class="pile-label">Revoked ({split.revoked.length})</span>
+    </button>
+    {#if pileOpen}
+      {#if appearance.style === 'minimal'}
+        {@render table(split.revoked, 'void-list')}
+      {:else}
+        {@render tags(split.revoked, 'void-list')}
+      {/if}
+    {/if}
+  </div>
 {/if}

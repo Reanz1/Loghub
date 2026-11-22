@@ -9,6 +9,7 @@ import {
   relTime,
   scopeLine,
   sortTokens,
+  splitTokens,
   tagTilt,
   tokenErrorText,
   tokenState,
@@ -127,6 +128,24 @@ describe('token state and order', () => {
     expect(sortTokens(list, NOW).map((t) => t.id)).toEqual([4, 2, 3, 1]);
     // The input is left alone.
     expect(list.map((t) => t.id)).toEqual([1, 2, 3, 4]);
+  });
+});
+
+describe('the revoked pile', () => {
+  it('keeps active and expired tokens on the board and piles the revoked ones, each in list order', () => {
+    const list = [
+      tok({ id: 4 }),
+      tok({ id: 3, expires_ms: NOW - DAY }),
+      tok({ id: 2, revoked: true }),
+      tok({ id: 1, revoked: true, expires_ms: NOW - DAY }),
+    ];
+    const { board, revoked } = splitTokens(list);
+    expect(board.map((t) => t.id)).toEqual([4, 3]);
+    expect(revoked.map((t) => t.id)).toEqual([2, 1]);
+  });
+
+  it('is empty when nothing is revoked', () => {
+    expect(splitTokens([tok()]).revoked).toEqual([]);
   });
 });
 
