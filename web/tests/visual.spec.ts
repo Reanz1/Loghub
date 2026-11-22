@@ -556,3 +556,175 @@ test('sheet: close during unfold, live lines, load older, skipped lines', async 
 
   await foldBack(page, dialog, box);
 });
+
+test('tray: fold a guest tray shut and open it again', async ({ page }) => {
+  test.setTimeout(150_000);
+  await login(page);
+  await setStyle(page, 'papercraft');
+  await demoBox(page);
+  await page.mouse.move(120, 860);
+  await settle(page);
+
+  const tray = (name: string) =>
+    page.locator('section.tray').filter({ has: page.locator('.dymo-name', { hasText: new RegExp(`^${name}$`) }) });
+  const label = (name: string) => tray(name).locator('.dymo');
+  /** Pauses every animation at `t` ms and waits until that frame is on screen. */
+  const freeze = (t: number) =>
+    page.evaluate(
+      (t) =>
+        new Promise<void>((r) => {
+          for (const a of document.getAnimations()) {
+            a.pause();
+            a.currentTime = t;
+          }
+          requestAnimationFrame(() => requestAnimationFrame(() => r()));
+        }),
+      t,
+    );
+  const play = () => page.evaluate(() => document.getAnimations().forEach((a) => a.play()));
+  /** Freezes every animation at each time in turn and takes a picture of the tray. */
+  async function scrub(name: string, times: number[], clip?: Locator) {
+    for (const t of times) {
+      await freeze(t);
+      await page.screenshot({ path: join(SHOTS, `tray-${name}-${t}.png`), ...(clip ? { clip: (await clip.boundingBox())! } : {}) });
+    }
+  }
+  const longest = () =>
+    page.evaluate(() =>
+      Math.max(0, ...document.getAnimations().map((a) => Number(a.effect?.getComputedTiming().endTime ?? 0))),
+    );
+  const floorOf = (name: string) => tray(name).locator('[data-floor]');
+  async function isShut(name: string) {
+    await expect(tray(name)).toHaveClass(/is-shut/);
+    await expect(label(name)).toHaveAttribute('aria-expanded', 'false');
+    const floor = floorOf(name);
+    await expect(floor).toBeHidden();
+    await expect(floor).toHaveAttribute('inert', '');
+    expect(await label(name).getAttribute('aria-controls')).toBe(await floor.getAttribute('id'));
+    expect(await tray(name).locator('[data-box], .tray-note').count()).toBeGreaterThan(0);
+    for (const el of await tray(name).locator('[data-box], .tray-note').all()) await expect(el).toBeHidden();
+    await expect(label(name)).toBeFocused();
+  }
+  async function isOpen(name: string) {
+    await expect(tray(name)).not.toHaveClass(/is-shut|is-moving/);
+    await expect(label(name)).toHaveAttribute('aria-expanded', 'true');
+    const floor = floorOf(name);
+    await expect(floor).toBeVisible();
+    await expect(floor).not.toHaveAttribute('inert', '');
+    const items = await tray(name).locator('[data-box], .tray-note').all();
+    expect(items.length).toBeGreaterThan(0);
+    for (const el of items) {
+      await expect(el).toBeVisible();
+      expect(await el.evaluate((e) => [getComputedStyle(e).opacity, getComputedStyle(e).translate])).toEqual(['1', 'none']);
+    }
+    expect(await tray(name).locator('[data-tray-body]').evaluate((e) => e.getAnimations().length)).toBe(0);
+    await expect(label(name)).toBeFocused();
+  }
+
+  // docker-main: the flaps fold over the boxes, the box flattens, the tape goes on.
+  const dm = tray('docker-main');
+  await dm.scrollIntoViewIfNeeded();
+  await label('docker-main').click();
+  await scrub('docker-main-close', [0, 100, 200, 290, 360, 440, 520, 640]);
+  await play();
+  await isShut('docker-main');
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'tray-docker-main-shut.png') });
+
+  // ...and open again: tape off, up, flaps out, boxes drop in.
+  await label('docker-main').click();
+  await scrub('docker-main-open', [0, 60, 140, 230, 300, 380, 460, 560, 700]);
+  await play();
+  await isOpen('docker-main');
+
+  // A tray with only a note (nginx-proxy) and a stopped one (win-test).
+  for (const name of ['nginx-proxy', 'win-test']) {
+    await tray(name).scrollIntoViewIfNeeded();
+    await label(name).click();
+    await scrub(`${name}-close`, [200, 400, 640]);
+    await play();
+    await isShut(name);
+  }
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'tray-notes-shut.png') });
+  for (const name of ['nginx-proxy', 'win-test']) {
+    await label(name).click();
+    await scrub(`${name}-open`, [250, 400]);
+    await play();
+    await isOpen(name);
+  }
+
+  // Toggled again mid-move: it turns back from where it is.
+  await dm.scrollIntoViewIfNeeded();
+  await label('docker-main').click();
+  await freeze(330);
+  await page.screenshot({ path: join(SHOTS, 'tray-reverse-0.png') });
+  await label('docker-main').click();
+  await scrub('reverse', [60, 160, 320]);
+  await play();
+  await isOpen('docker-main');
+  // The same in real time: shut, open, shut fast; then open.
+  await label('docker-main').click();
+  await page.waitForTimeout(120);
+  await label('docker-main').click();
+  await page.waitForTimeout(90);
+  await label('docker-main').click();
+  await isShut('docker-main');
+  await label('docker-main').click();
+  await page.waitForTimeout(200);
+  await label('docker-main').click();
+  await page.waitForTimeout(150);
+  await label('docker-main').click();
+  await isOpen('docker-main');
+
+  // Live updates while the tray moves do not break it, and a box still unfolds.
+  const box = await demoBox(page);
+  await box.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await foldBack(page, dialog, box);
+
+  // Minimal: a short height and opacity collapse.
+  await setStyle(page, 'minimal');
+  await tray('docker-main').scrollIntoViewIfNeeded();
+  await label('docker-main').click();
+  expect(await longest()).toBeLessThanOrEqual(240);
+  await scrub('minimal-close', [110], tray('docker-main'));
+  await play();
+  await isShut('docker-main');
+  await page.screenshot({ path: join(SHOTS, 'tray-minimal-shut.png') });
+  await label('docker-main').click();
+  expect(await longest()).toBeLessThanOrEqual(240);
+  await play();
+  await isOpen('docker-main');
+
+  // Reduced motion: a 150 ms fade, nothing moves.
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await setStyle(page, 'papercraft');
+  await expect(page.locator('html')).toHaveAttribute('data-motion', 'reduce');
+  await label('docker-main').click();
+  expect(await longest()).toBeLessThanOrEqual(150);
+  await scrub('reduced-close', [75]);
+  await play();
+  await isShut('docker-main');
+  await label('docker-main').click();
+  expect(await longest()).toBeLessThanOrEqual(150);
+  await play();
+  await isOpen('docker-main');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+  // Phone width.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setStyle(page, 'papercraft');
+  await tray('docker-main').scrollIntoViewIfNeeded();
+  await label('docker-main').click();
+  await scrub('phone-close', [200, 360]);
+  await play();
+  await isShut('docker-main');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.screenshot({ path: join(SHOTS, 'tray-phone-shut.png') });
+  await label('docker-main').click();
+  await scrub('phone-open', [300]);
+  await play();
+  await isOpen('docker-main');
+});
