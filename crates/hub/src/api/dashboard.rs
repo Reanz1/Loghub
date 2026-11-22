@@ -14,6 +14,7 @@ use axum::{Json, Router, middleware};
 use loghub_proto::{SourceKind, SourceState};
 use serde::Serialize;
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 
 use crate::auth::internal_in;
 use crate::ingest::registry::ConnInfo;
@@ -161,7 +162,7 @@ pub(crate) fn version_cipher(
 
 /// Host, source and metrics figures as shown by the public API. Fields
 /// marked `skip` exist only for the dashboard, whose JSON is fixed.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct HostView {
     pub id: String,
     pub name: String,
@@ -179,10 +180,11 @@ pub struct HostView {
     pub(crate) color_tag: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct MetricsView {
     pub cpu_pct: f32,
     pub mem_pct: f32,
+    /// `collector` or `proxmox`.
     pub origin: &'static str,
     pub ts_ms: i64,
     pub stale: bool,
@@ -190,7 +192,7 @@ pub struct MetricsView {
     pub(crate) cpu_docker_pct: f32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct CollectorView {
     pub id: String,
     pub online: bool,
@@ -198,11 +200,13 @@ pub struct CollectorView {
     pub cipher: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct SourceView {
     pub id: i64,
     pub name: String,
     pub stack: Option<String>,
+    /// `running`, `exited`, `restarting`, `paused`, `created` or `unknown`.
+    #[schema(value_type = String, example = "running")]
     pub state: SourceState,
     pub logs_available: bool,
     pub metrics: Option<MetricsView>,

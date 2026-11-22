@@ -16,6 +16,7 @@ pub mod collectors;
 pub mod cors;
 pub mod dashboard;
 pub mod logs;
+pub mod openapi;
 pub mod prometheus;
 pub mod public;
 pub mod settings;
@@ -51,6 +52,8 @@ pub fn router(state: AppState) -> Router {
         .merge(prometheus::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_api))
         .layer(middleware::map_response(no_store))
+        // The document holds no data: no auth, still CORS and no-store.
+        .merge(openapi::router().layer(middleware::map_response(no_store)))
         .layer(middleware::from_fn_with_state(state.clone(), cors::cors));
     Router::new()
         .merge(auth::router())

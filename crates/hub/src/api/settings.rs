@@ -18,7 +18,9 @@ use loghub_tls::{Fingerprint, Strength};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
+use utoipa::ToSchema;
 
+use super::openapi::ErrorBody;
 use crate::auth::{JsonBody, error, internal_in};
 use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING, client::ProxmoxClient};
 use crate::state::AppState;
@@ -393,7 +395,7 @@ async fn put_strength(
 pub const API_SETTING: &str = "api";
 const MAX_ORIGINS: usize = 32;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ApiSettings {
     pub prometheus_enabled: bool,
     /// Normalised `scheme://host[:port]` origins allowed to call the public
@@ -443,10 +445,35 @@ fn parse_origin(raw: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/api",
+    tag = "settings",
+    description = "Browser session only; API tokens are not accepted. Reads the public API settings. Required: session.",
+    responses(
+        (status = 200, description = "OK.", body = ApiSettings),
+        (status = 401, description = "No valid session.", body = ErrorBody)
+    ),
+    security(("sessionAuth" = [])),
+    extensions(("x-scope" = json!("session"))),
+)]
 async fn get_api(State(st): State<AppState>) -> Result<Response, Response> {
     Ok(Json(load_api(&st).await.map_err(internal)?).into_response())
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/api",
+    tag = "settings",
+    description = "Browser session only; API tokens are not accepted. Replaces the public API settings (Prometheus switch, allowed widget origins). Origins are normalised and de-duplicated. Required: session, with the CSRF header.",
+    request_body = ApiSettings,
+    responses(
+        (status = 200, description = "The stored settings.", body = ApiSettings),
+        (status = 400, description = "invalid_origin: not a `scheme://host[:port]` origin, or more than 32.", body = ErrorBody), (status = 401, description = "No valid session.", body = ErrorBody), (status = 403, description = "Missing or wrong CSRF token (state-changing requests).", body = ErrorBody)
+    ),
+    security(("sessionAuth" = [])),
+    extensions(("x-scope" = json!("session"))),
+)]
 async fn put_api(
     State(st): State<AppState>,
     JsonBody(body): JsonBody<ApiSettings>,

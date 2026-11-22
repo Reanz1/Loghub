@@ -26,7 +26,7 @@ pub enum SeriesKey {
     Source(SourceId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct Point {
     pub ts_ms: i64,
     pub cpu_pct: f32,

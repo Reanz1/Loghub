@@ -15,7 +15,9 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 
+use super::openapi::{CreatedToken, ErrorBody, TokensBody};
 use crate::auth::scope::Scope;
 use crate::auth::{JsonBody, error, internal_in, need};
 use crate::crypto::tokens;
@@ -56,10 +58,13 @@ fn info(r: &ApiTokenRow) -> Value {
     })
 }
 
-#[derive(Deserialize)]
-struct CreateBody {
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct CreateBody {
+    /// 1 to 64 characters after trimming.
     name: String,
+    /// One or more of `read:metrics`, `read:logs`, `read:integrations`, `admin`.
     scopes: Vec<String>,
+    /// Days until expiry, 1 to 3650. Default: never expires.
     expires_in_days: Option<i64>,
 }
 
@@ -78,6 +83,18 @@ fn parse_scopes(raw: &[String]) -> Result<Vec<Scope>, Response> {
     Ok(out)
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/tokens",
+    tag = "tokens",
+    description = "Token management: the browser session or a token with the admin scope. No CORS. Lists tokens without secrets. Required scope: admin (a session has it).",
+    responses(
+        (status = 200, description = "OK.", body = TokensBody),
+        (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = []), ("sessionAuth" = [])),
+    extensions(("x-scope" = json!("admin"))),
+)]
 async fn list(State(st): State<AppState>) -> Result<Response, Response> {
     let rows = store::blocking(st.store.clone(), |s| s.list_api_tokens())
         .await
@@ -86,6 +103,19 @@ async fn list(State(st): State<AppState>) -> Result<Response, Response> {
     Ok(Json(json!({ "tokens": tokens })).into_response())
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/tokens",
+    tag = "tokens",
+    description = "Token management: the browser session or a token with the admin scope. No CORS. Creates a token. The secret is in the response and never shown again. Required scope: admin (a session has it; it also needs the CSRF header).",
+    request_body = CreateBody,
+    responses(
+        (status = 201, description = "Created.", body = CreatedToken),
+        (status = 400, description = "invalid_name, invalid_scope or invalid_expiry.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = []), ("sessionAuth" = [])),
+    extensions(("x-scope" = json!("admin"))),
+)]
 async fn create(
     State(st): State<AppState>,
     JsonBody(body): JsonBody<CreateBody>,
@@ -126,6 +156,19 @@ async fn create(
         .into_response())
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/tokens/{id}",
+    tag = "tokens",
+    description = "Token management: the browser session or a token with the admin scope. No CORS. Revokes a token. Required scope: admin (a session has it; it also needs the CSRF header).",
+    params(("id" = i64, Path, description = "Token id.")),
+    responses(
+        (status = 204, description = "Revoked."),
+        (status = 404, description = "No such token, or already revoked.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = []), ("sessionAuth" = [])),
+    extensions(("x-scope" = json!("admin"))),
+)]
 async fn revoke(State(st): State<AppState>, Path(id): Path<String>) -> Result<Response, Response> {
     let not_found = || error(StatusCode::NOT_FOUND, "not_found");
     let id: i64 = id.parse().map_err(|_| not_found())?;

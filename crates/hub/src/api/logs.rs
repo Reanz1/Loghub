@@ -21,6 +21,9 @@ use axum::{Json, Router, middleware};
 use loghub_proto::{Level, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use utoipa::{IntoParams, ToSchema};
+
+use super::openapi::{ErrorBody, LinesBody, SearchBody};
 
 use crate::auth::scope::Scope;
 use crate::auth::{error, internal_in, need};
@@ -40,11 +43,15 @@ pub fn router() -> Router<AppState> {
 }
 
 /// A stored line as sent to the browser (REST and live socket).
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub(crate) struct LineView<'a> {
     pub id: i64,
     pub ts_ms: i64,
+    /// `error`, `warn`, `info`, `debug` or `unknown`.
+    #[schema(value_type = String, example = "info")]
     pub level: Level,
+    /// `stdout`, `stderr`, `journal` or `file`.
+    #[schema(value_type = String, example = "stdout")]
     pub stream: Stream,
     pub text: &'a str,
 }
@@ -61,23 +68,37 @@ impl<'a> From<&'a StoredLine> for LineView<'a> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct LogsQuery {
+    /// Only lines with an id below this one (scroll-back cursor).
     before: Option<i64>,
+    /// Lines to return, clamped to 1..=1000. Default 200.
     limit: Option<i64>,
+    /// Earliest line time, ms since the epoch.
     since: Option<i64>,
+    /// Latest line time, ms since the epoch.
     until: Option<i64>,
+    /// Text the line must contain.
     q: Option<String>,
+    /// Minimum severity: `error`, `warn`, `info` or `debug`.
     level: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct SearchQuery {
+    /// Lines to return, clamped to 1..=1000. Default 200.
     limit: Option<i64>,
+    /// Earliest line time, ms since the epoch.
     since: Option<i64>,
+    /// Latest line time, ms since the epoch.
     until: Option<i64>,
+    /// Text the line must contain.
     q: Option<String>,
+    /// Minimum severity: `error`, `warn`, `info` or `debug`.
     level: Option<String>,
+    /// Comma-separated source ids. Default: all sources.
     source: Option<String>,
 }
 
@@ -134,6 +155,19 @@ fn log_query(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/sources/{id}/logs",
+    tag = "logs",
+    description = "Stored (masked) lines of one source, oldest first. Required scope: read:logs.",
+    params(("id" = i64, Path, description = "Source id as listed by `/containers`."), LogsQuery),
+    responses(
+        (status = 200, description = "OK.", body = LinesBody),
+        (status = 400, description = "Bad query: unknown level, `since` after `until`.", body = ErrorBody), (status = 404, description = "Unknown source.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = [])),
+    extensions(("x-scope" = json!("read:logs"))),
+)]
 async fn logs(
     State(st): State<AppState>,
     id: Result<Path<i64>, PathRejection>,
@@ -168,8 +202,8 @@ async fn logs(
     Ok(Json(json!({ "lines": view })).into_response())
 }
 
-#[derive(Serialize)]
-struct SearchLine<'a> {
+#[derive(Serialize, ToSchema)]
+pub(crate) struct SearchLine<'a> {
     source_id: i64,
     source: &'a str,
     guest: &'a str,
@@ -177,6 +211,19 @@ struct SearchLine<'a> {
     line: LineView<'a>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/logs/search",
+    tag = "logs",
+    description = "The same filters across sources; each line carries source and guest names. Required scope: read:logs.",
+    params(SearchQuery),
+    responses(
+        (status = 200, description = "OK.", body = SearchBody),
+        (status = 400, description = "Bad query: unknown level, bad source list, `since` after `until`.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = [])),
+    extensions(("x-scope" = json!("read:logs"))),
+)]
 async fn search(
     State(st): State<AppState>,
     q: Result<Query<SearchQuery>, QueryRejection>,

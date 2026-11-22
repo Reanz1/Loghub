@@ -45,6 +45,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sign
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std", "ansi"] }
 url.workspace = true
+utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

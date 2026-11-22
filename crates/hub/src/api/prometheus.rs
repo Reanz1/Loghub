@@ -17,6 +17,7 @@ use axum::routing::get;
 use loghub_proto::SourceState;
 
 use super::dashboard::{HostView, spawn_snapshot};
+use super::openapi::ErrorBody;
 use super::settings::load_api;
 use crate::auth::scope::Scope;
 use crate::auth::{error, internal_in, need};
@@ -32,6 +33,18 @@ pub fn router() -> Router<AppState> {
         .route_layer(need(Scope::ReadMetrics))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/metrics",
+    tag = "prometheus",
+    description = "Prometheus text exposition (version 0.0.4) of host and container CPU/RAM. Stale samples are omitted. Required scope: read:metrics. Can be switched off in the API settings.",
+    responses(
+        (status = 200, description = "Text exposition.", content_type = "text/plain; version=0.0.4", body = String),
+        (status = 404, description = "Endpoint disabled in the API settings.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = [])),
+    extensions(("x-scope" = json!("read:metrics"))),
+)]
 async fn metrics(State(st): State<AppState>) -> Result<Response, Response> {
     let enabled = load_api(&st)
         .await

@@ -39,11 +39,13 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
+use utoipa::IntoParams;
 
 use super::dashboard::{
     collector_times, host_metrics_json, show_host, source_metrics_json, spawn_blocking_resume,
 };
 use super::logs::LineView;
+use super::openapi::ErrorBody;
 use super::public::{SummaryView, summary};
 use crate::auth::scope::Scope;
 use crate::auth::{Principal, error, need, session};
@@ -66,9 +68,13 @@ pub fn router() -> Router<AppState> {
         .route_layer(need(Scope::ReadMetrics))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct StreamQuery {
+    /// Comma-separated event names: `summary`, `metrics`, `inventory`,
+    /// `lines`. Default `summary,metrics,inventory`.
     events: Option<String>,
+    /// Comma-separated source ids that limit `lines` events. Default: all.
     sources: Option<String>,
 }
 
@@ -110,6 +116,19 @@ fn parse_sources(q: Option<&str>) -> Option<HashSet<SourceId>> {
     Some(set)
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/stream",
+    tag = "stream",
+    description = "Server-sent events (`text/event-stream`). Required scope: read:metrics, plus read:logs when `lines` is requested. Events: `summary` (the same JSON as `/summary`, sent first and then about every 5 s after a change), `metrics` (`{guest_id, metrics, sources:[{id, metrics}]}` for one host, as samples arrive), `inventory` (`{}`: hosts or sources changed, refetch `/guests`), `lines` (`{source_id, lines:[...]}`, only when requested), `resync` (`{}`: events were missed or could not be encoded, refetch everything). A comment line `: ping` is sent every 15 s as keep-alive and carries no data. The stream ends when the credential is revoked or expires. No `Last-Event-ID` replay: reconnect and refetch.",
+    params(StreamQuery),
+    responses(
+        (status = 200, description = "Event stream.", content_type = "text/event-stream", body = String),
+        (status = 400, description = "Unknown event name or bad source list.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks read:metrics, or `lines` was requested without read:logs.", body = ErrorBody)
+    ),
+    security(("bearerAuth" = [])),
+    extensions(("x-scope" = json!("read:metrics"))),
+)]
 async fn stream(
     State(st): State<AppState>,
     principal: Principal,
