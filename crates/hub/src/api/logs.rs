@@ -17,7 +17,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router, middleware};
+use axum::{Json, Router};
 use loghub_proto::{Level, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -33,13 +33,17 @@ use crate::store::{self, LogQuery, SourceId, StoredLine};
 
 pub const DEFAULT_LIMIT: u32 = 200;
 pub const MAX_LIMIT: u32 = 1000;
+/// Longest `q`, in characters; longer is `400 bad_request`.
+pub const MAX_Q_CHARS: usize = 256;
+/// Most ids in `source`; more is `400 bad_request`.
+pub const MAX_SEARCH_SOURCES: usize = 100;
 
+/// Log routes. Mount in the public group, which adds `no-store`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/sources/{id}/logs", get(logs))
         .route("/api/v1/logs/search", get(search))
         .route_layer(need(Scope::ReadLogs))
-        .layer(middleware::map_response(super::no_store))
 }
 
 /// A stored line as sent to the browser (REST and live socket).
@@ -79,7 +83,7 @@ struct LogsQuery {
     since: Option<i64>,
     /// Latest line time, ms since the epoch.
     until: Option<i64>,
-    /// Text the line must contain.
+    /// Text the line must contain, at most 256 characters.
     q: Option<String>,
     /// Minimum severity: `error`, `warn`, `info` or `debug`.
     level: Option<String>,
@@ -94,11 +98,11 @@ struct SearchQuery {
     since: Option<i64>,
     /// Latest line time, ms since the epoch.
     until: Option<i64>,
-    /// Text the line must contain.
+    /// Text the line must contain, at most 256 characters.
     q: Option<String>,
     /// Minimum severity: `error`, `warn`, `info` or `debug`.
     level: Option<String>,
-    /// Comma-separated source ids. Default: all sources.
+    /// Comma-separated source ids, at most 100. Default: all sources.
     source: Option<String>,
 }
 
@@ -113,19 +117,24 @@ fn parse_level(s: Option<&str>) -> Result<Option<Level>, Response> {
         Some("warn") => Ok(Some(Level::Warn)),
         Some("info") => Ok(Some(Level::Info)),
         Some("debug") => Ok(Some(Level::Debug)),
-        Some(_) => Err(error(StatusCode::BAD_REQUEST, "bad_request")),
+        Some(_) => Err(bad_request()),
     }
 }
 
+fn bad_request() -> Response {
+    error(StatusCode::BAD_REQUEST, "bad_request")
+}
+
 fn parse_sources(s: &str) -> Result<Vec<SourceId>, Response> {
-    s.split(',')
-        .map(|p| {
-            p.trim()
-                .parse::<i64>()
-                .map(SourceId)
-                .map_err(|_| error(StatusCode::BAD_REQUEST, "bad_request"))
-        })
-        .collect()
+    let ids = s
+        .split(',')
+        .map(|p| p.trim().parse::<i64>().map(SourceId))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| bad_request())?;
+    if ids.len() > MAX_SEARCH_SOURCES {
+        return Err(bad_request());
+    }
+    Ok(ids)
 }
 
 fn check_range(since: Option<i64>, until: Option<i64>) -> Result<(), Response> {
@@ -144,6 +153,9 @@ fn log_query(
     before_id: Option<i64>,
     limit: Option<i64>,
 ) -> Result<LogQuery, Response> {
+    if q.as_ref().is_some_and(|q| q.chars().count() > MAX_Q_CHARS) {
+        return Err(bad_request());
+    }
     Ok(LogQuery {
         sources,
         since_ms,
@@ -163,7 +175,7 @@ fn log_query(
     params(("id" = i64, Path, description = "Source id as listed by `/containers`."), LogsQuery),
     responses(
         (status = 200, description = "OK.", body = LinesBody),
-        (status = 400, description = "Bad query: unknown level, `since` after `until`.", body = ErrorBody), (status = 404, description = "Unknown source.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+        (status = 400, description = "Bad query: unknown level, `q` over 256 characters, `since` after `until`.", body = ErrorBody), (status = 404, description = "Unknown source.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
     ),
     security(("bearerAuth" = [])),
     extensions(("x-scope" = json!("read:logs"))),
@@ -177,7 +189,7 @@ async fn logs(
         return Err(error(StatusCode::NOT_FOUND, "not_found"));
     };
     let Ok(Query(q)) = q else {
-        return Err(error(StatusCode::BAD_REQUEST, "bad_request"));
+        return Err(bad_request());
     };
     check_range(q.since, q.until)?;
     let sid = SourceId(id);
@@ -219,7 +231,7 @@ pub(crate) struct SearchLine<'a> {
     params(SearchQuery),
     responses(
         (status = 200, description = "OK.", body = SearchBody),
-        (status = 400, description = "Bad query: unknown level, bad source list, `since` after `until`.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
+        (status = 400, description = "Bad query: unknown level, `q` over 256 characters, bad source list or more than 100 sources, `since` after `until`.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks the required scope.", body = ErrorBody)
     ),
     security(("bearerAuth" = [])),
     extensions(("x-scope" = json!("read:logs"))),
@@ -229,7 +241,7 @@ async fn search(
     q: Result<Query<SearchQuery>, QueryRejection>,
 ) -> Result<Response, Response> {
     let Ok(Query(q)) = q else {
-        return Err(error(StatusCode::BAD_REQUEST, "bad_request"));
+        return Err(bad_request());
     };
     check_range(q.since, q.until)?;
     let sources = match q.source.as_deref() {

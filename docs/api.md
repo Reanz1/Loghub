@@ -86,7 +86,7 @@ An unknown id gives `{"points":[],"origin":...}`, not an error.
 
 ### `GET /api/v1/sources/{id}/logs` (read:logs)
 
-Query: `since`, `until` (ms since epoch), `q`, `level` (minimum: `error`, `warn`, `info`, `debug`), `before` (line id, scroll-back cursor), `limit` (1 to 1000, default 200). Lines come oldest first.
+Query: `since`, `until` (ms since epoch), `q` (at most 256 characters), `level` (minimum: `error`, `warn`, `info`, `debug`), `before` (line id, scroll-back cursor), `limit` (1 to 1000, default 200). Lines come oldest first.
 
 ```json
 {"lines":[{"id":1,"ts_ms":1795354381710,"level":"error","stream":"stdout","text":"boom"}]}
@@ -94,7 +94,7 @@ Query: `since`, `until` (ms since epoch), `q`, `level` (minimum: `error`, `warn`
 
 ### `GET /api/v1/logs/search` (read:logs)
 
-Same filters across sources, plus `source=1,2`. Each line names its source and guest.
+Same filters across sources, plus `source=1,2` (at most 100 ids). Each line names its source and guest. A longer `q` or source list gets `400 bad_request`.
 
 ```json
 {"lines":[{"id":1,"ts_ms":1795354381710,"level":"error","stream":"stdout","text":"boom","source":"api","source_id":1,"guest":"docker-main"}]}

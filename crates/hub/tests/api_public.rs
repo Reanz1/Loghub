@@ -433,6 +433,40 @@ async fn search_bad_range_400() {
 }
 
 #[tokio::test]
+async fn search_caps_q_and_source_list() {
+    let c = ctx();
+    let q = "a".repeat(256);
+    let r = c.get_logs(&format!("/api/v1/logs/search?q={q}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // 256 characters, not bytes.
+    let r = c
+        .get_logs(&format!("/api/v1/logs/search?q={}", "%C3%A9".repeat(256)))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for uri in [
+        format!("/api/v1/logs/search?q={q}a"),
+        format!("/api/v1/sources/1/logs?q={q}a"),
+        format!("/api/v1/logs/search?q={}", "a".repeat(60_000)),
+    ] {
+        let r = c.get_logs(&uri).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", &uri[..40]);
+        assert_eq!(r.json, serde_json::json!({ "error": "bad_request" }));
+    }
+    let ids = |n: i64| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let r = c
+        .get_logs(&format!("/api/v1/logs/search?source={}", ids(100)))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for n in [101, 5_000] {
+        let r = c
+            .get_logs(&format!("/api/v1/logs/search?source={}", ids(n)))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{n} sources");
+        assert_eq!(r.json, serde_json::json!({ "error": "bad_request" }));
+    }
+}
+
+#[tokio::test]
 async fn search_limit_clamped() {
     let c = ctx();
     let st = &c.state.store;
