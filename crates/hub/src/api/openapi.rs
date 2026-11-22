@@ -171,3 +171,145 @@ fn document() -> utoipa::openapi::OpenApi {
 pub fn router() -> Router<AppState> {
     Router::new().route("/api/v1/openapi.json", get(|| async { Json(document()) }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use loghub_proto::{Level, SourceKind, SourceState, Stream};
+    use serde::Serialize;
+    use serde_json::Value;
+
+    use super::*;
+
+    fn doc_keys(name: &str) -> BTreeSet<String> {
+        let doc = serde_json::to_value(document()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let s = &schemas[name];
+        let mut keys: BTreeSet<String> = s["properties"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        // `#[serde(flatten)]` documents as allOf: a `$ref` plus an object.
+        for part in s["allOf"].as_array().into_iter().flatten() {
+            if let Some(r) = part["$ref"].as_str() {
+                keys.extend(doc_keys(r.rsplit('/').next().unwrap()));
+            }
+            keys.extend(
+                part["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|o| o.keys().cloned()),
+            );
+        }
+        keys
+    }
+
+    fn json_keys(v: &impl Serialize) -> BTreeSet<String> {
+        match serde_json::to_value(v).unwrap() {
+            Value::Object(o) => o.keys().cloned().collect(),
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    fn metrics() -> MetricsView {
+        MetricsView {
+            cpu_pct: 1.0,
+            mem_pct: 2.0,
+            origin: "collector",
+            ts_ms: 3,
+            stale: false,
+            cpu_docker_pct: 4.0,
+        }
+    }
+
+    fn source() -> SourceView {
+        SourceView {
+            id: 1,
+            name: "web".into(),
+            stack: Some("s".into()),
+            state: SourceState::Running,
+            logs_available: true,
+            metrics: Some(metrics()),
+            errors_1h: 0,
+            key: "docker:web".into(),
+            kind: SourceKind::Container,
+            unavailable_reason: Some("x".into()),
+        }
+    }
+
+    #[test]
+    fn schemas_match_serialized_json() {
+        let host = HostView {
+            id: "h".into(),
+            name: "pve1".into(),
+            kind: "qemu".into(),
+            node: Some("pve1".into()),
+            vmid: Some(100),
+            status: Some("running".into()),
+            removed: false,
+            metrics: Some(metrics()),
+            collector: Some(CollectorView {
+                id: "c".into(),
+                online: true,
+                version: Some("1".into()),
+                cipher: Some("x".into()),
+            }),
+            sources: vec![source()],
+            color_tag: Some("red".into()),
+        };
+        let line = LineView {
+            id: 1,
+            ts_ms: 2,
+            level: Level::Info,
+            stream: Stream::Stdout,
+            text: "hi",
+        };
+        let summary = SummaryView {
+            guests: GuestCounts {
+                total: 0,
+                running: 0,
+                stopped: 0,
+                removed: 0,
+            },
+            containers: ContainerCounts {
+                total: 0,
+                running: 0,
+                down: 0,
+            },
+            collectors: CollectorCounts {
+                online: 0,
+                offline: 0,
+            },
+            cpu_max: Some(Peak {
+                pct: 1.0,
+                name: "a".into(),
+            }),
+            mem_max: None,
+            errors_1h: 0,
+            down: vec![],
+            ts_ms: 0,
+        };
+        let container = ContainerView {
+            source: source(),
+            guest: "g".into(),
+            guest_id: "h".into(),
+        };
+        assert_eq!(json_keys(&host), doc_keys("HostView"));
+        assert_eq!(json_keys(&host.metrics), doc_keys("MetricsView"));
+        assert_eq!(json_keys(&host.sources[0]), doc_keys("SourceView"));
+        assert_eq!(json_keys(&line), doc_keys("LineView"));
+        assert_eq!(json_keys(&summary), doc_keys("SummaryView"));
+        assert_eq!(json_keys(&container), doc_keys("ContainerView"));
+        // Serde-skipped fields stay out of the document.
+        for (schema, skipped) in [
+            ("HostView", "color_tag"),
+            ("MetricsView", "cpu_docker_pct"),
+            ("SourceView", "key"),
+            ("SourceView", "kind"),
+            ("SourceView", "unavailable_reason"),
+        ] {
+            assert!(!doc_keys(schema).contains(skipped), "{schema}.{skipped}");
+        }
+    }
+}

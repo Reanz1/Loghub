@@ -6,13 +6,16 @@ use axum::Router;
 use axum::http::Method;
 use loghub_hub::state::AppState;
 use loghub_hub::store::SqliteStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod common;
 
 use common::{Req, Resp};
 
-/// Every public route: path, method, required scope.
+/// Every public route: path, method, required scope. Keep in step with the
+/// groups in `api/mod.rs` (`public`, `token_routes`, and the `/settings/api`
+/// route of `protected`); `openapi_routes_are_mounted` probes each one
+/// against the real router.
 const ROUTES: &[(&str, &str, &str)] = &[
     ("/api/v1/summary", "get", "read:metrics"),
     ("/api/v1/guests", "get", "read:metrics"),
@@ -140,13 +143,64 @@ async fn openapi_is_valid_json_with_bearer_scheme() {
     assert!(r.json["components"]["schemas"]["HostView"].is_object());
 }
 
+/// The path with `{id}` filled in.
+fn concrete(path: &str) -> String {
+    path.replace("{id}", "1")
+}
+
+/// Without credentials a mounted route answers 401 (`require_api` or
+/// `require_session` runs before the handler); a path or method missing from
+/// the router gives the web fallback's 404/405 instead.
+#[tokio::test]
+async fn openapi_routes_are_mounted() {
+    let app = app();
+    for (path, method, _) in ROUTES {
+        let m: Method = method.to_uppercase().parse().unwrap();
+        let r = Req::new(m, &concrete(path)).send(&app).await;
+        assert_eq!(r.status, 401, "{method} {path} is not mounted: {}", r.text);
+    }
+    let miss = Req::new(Method::GET, "/api/v1/nope").send(&app).await;
+    assert_eq!(miss.status, 404, "control: unknown path is a router miss");
+}
+
 #[tokio::test]
 async fn openapi_needs_no_auth_and_follows_cors() {
+    let state = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+    let app = loghub_hub::api::router(state.clone());
+    let origin = "https://widget.example";
+    // Default allow-list is empty: no CORS grant.
     let r = Req::new(Method::GET, "/api/v1/openapi.json")
-        .header("origin", "https://widget.example")
-        .send(&app())
+        .header("origin", origin)
+        .send(&app)
         .await;
     assert_eq!(r.status, 200);
-    // Default allow-list is empty: no CORS grant.
     assert!(r.headers.get("access-control-allow-origin").is_none());
+
+    state
+        .store
+        .set_setting(
+            loghub_hub::api::settings::API_SETTING,
+            &json!({"prometheus_enabled": true, "allowed_origins": [origin]}),
+        )
+        .unwrap();
+    // No Authorization anywhere: the document is public and inside CORS.
+    let r = Req::new(Method::GET, "/api/v1/openapi.json")
+        .header("origin", origin)
+        .send(&app)
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.headers.get("access-control-allow-origin").unwrap(),
+        origin
+    );
+    let r = Req::new(Method::OPTIONS, "/api/v1/openapi.json")
+        .header("origin", origin)
+        .header("access-control-request-method", "GET")
+        .send(&app)
+        .await;
+    assert_eq!(r.status, 204);
+    assert_eq!(
+        r.headers.get("access-control-allow-origin").unwrap(),
+        origin
+    );
 }
