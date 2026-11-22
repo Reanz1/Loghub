@@ -357,3 +357,103 @@ fn api_token_touch() {
         Some(5_000)
     );
 }
+
+fn seeded_for_query(s: &SqliteStore) -> SourceId {
+    let h = s.create_standalone_host("h").unwrap();
+    let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
+    let mk = |text: &str, ts, level| {
+        let mut l = line(text, ts);
+        l.level = level;
+        (sid, l)
+    };
+    s.insert_lines(&[
+        mk("early error", 100, Level::Error),
+        mk("mid warn", 200, Level::Warn),
+        mk("mid info", 210, Level::Info),
+        mk("mid unknown", 220, Level::Unknown),
+        mk("late error", 300, Level::Error),
+        mk("disk 50%_done\\ ok", 250, Level::Info),
+        mk("disk 50xxdone\\ no", 251, Level::Info),
+    ])
+    .unwrap();
+    sid
+}
+
+fn texts(v: &[(SourceId, StoredLine)]) -> Vec<&str> {
+    v.iter().map(|(_, l)| l.text.as_str()).collect()
+}
+
+#[test]
+fn query_logs_filters() {
+    let s = SqliteStore::memory().unwrap();
+    let sid = seeded_for_query(&s);
+    let base = LogQuery {
+        limit: 100,
+        ..LogQuery::default()
+    };
+    // time window, inclusive
+    let r = s
+        .query_logs(&LogQuery {
+            since_ms: Some(200),
+            until_ms: Some(220),
+            ..base.clone()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["mid warn", "mid info", "mid unknown"]);
+    assert_eq!(r[0].0, sid);
+    // level >= warn: error and warn only, never unknown
+    let r = s
+        .query_logs(&LogQuery {
+            min_level: Some(Level::Warn),
+            ..base.clone()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["early error", "mid warn", "late error"]);
+    // no level filter keeps unknown
+    assert_eq!(s.query_logs(&base).unwrap().len(), 7);
+    // literal match of % _ \ , case-insensitive
+    let r = s
+        .query_logs(&LogQuery {
+            q: Some("50%_DONE\\".into()),
+            ..base.clone()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["disk 50%_done\\ ok"]);
+    // source filter
+    let r = s
+        .query_logs(&LogQuery {
+            sources: Some(vec![SourceId(sid.0 + 99)]),
+            ..base
+        })
+        .unwrap();
+    assert!(r.is_empty());
+}
+
+#[test]
+fn query_logs_limit_takes_newest_returns_oldest_first() {
+    let s = SqliteStore::memory().unwrap();
+    let sid = seeded_for_query(&s);
+    let all = s
+        .query_logs(&LogQuery {
+            limit: 100,
+            ..LogQuery::default()
+        })
+        .unwrap();
+    let r = s
+        .query_logs(&LogQuery {
+            limit: 2,
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["disk 50%_done\\ ok", "disk 50xxdone\\ no"]);
+    let r2 = s
+        .query_logs(&LogQuery {
+            limit: 2,
+            before_id: Some(r[0].1.id),
+            sources: Some(vec![sid]),
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(texts(&r2), ["mid unknown", "late error"]);
+    assert_eq!(all.len(), 7);
+}

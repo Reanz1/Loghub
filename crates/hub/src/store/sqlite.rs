@@ -14,8 +14,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
     AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample,
-    LatestMetrics, Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId, SourceRow,
-    SourceSample, Store, StoreError, StoredLine,
+    LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId,
+    SourceRow, SourceSample, Store, StoreError, StoredLine,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
@@ -114,6 +114,18 @@ fn enum_str<T: serde::Serialize>(v: &T) -> Result<String> {
 
 fn enum_from<T: serde::de::DeserializeOwned>(s: String) -> Result<T> {
     Ok(serde_json::from_value(serde_json::Value::String(s))?)
+}
+
+/// Escapes `%`, `_` and `\` for `LIKE ? ESCAPE '\'`.
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn level_to_int(l: Level) -> i64 {
@@ -475,6 +487,87 @@ impl Store for SqliteStore {
                     stream: stream_from_int(stream)?,
                     text,
                 })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    fn query_logs(&self, q: &LogQuery) -> Result<Vec<(SourceId, StoredLine)>> {
+        use rusqlite::types::Value;
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+        if let Some(sources) = &q.sources {
+            if sources.is_empty() {
+                return Ok(Vec::new());
+            }
+            let marks = vec!["?"; sources.len()].join(",");
+            conds.push(format!("source_id IN ({marks})"));
+            args.extend(sources.iter().map(|s| Value::Integer(s.0)));
+        }
+        if let Some(v) = q.since_ms {
+            conds.push("ts_ms >= ?".into());
+            args.push(Value::Integer(v));
+        }
+        if let Some(v) = q.until_ms {
+            conds.push("ts_ms <= ?".into());
+            args.push(Value::Integer(v));
+        }
+        if let Some(v) = q.before_id {
+            conds.push("id < ?".into());
+            args.push(Value::Integer(v));
+        }
+        if let Some(l) = q.min_level {
+            // Stored ints rise with decreasing severity; `unknown` is the top.
+            conds.push("level <= ?".into());
+            args.push(Value::Integer(level_to_int(l)));
+            if l != Level::Unknown {
+                conds.push("level < ?".into());
+                args.push(Value::Integer(level_to_int(Level::Unknown)));
+            }
+        }
+        if let Some(text) = &q.q {
+            conds.push("text LIKE ? ESCAPE '\\'".into());
+            args.push(Value::Text(format!("%{}%", escape_like(text))));
+        }
+        let wher = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        args.push(Value::Integer(i64::from(q.limit)));
+        let sql = format!(
+            "SELECT id, source_id, ts_ms, level, stream, text FROM log_lines
+             {wher} ORDER BY id DESC LIMIT ?"
+        );
+        let conn = self.conn();
+        let mut st = conn.prepare(&sql)?;
+        let raw: Vec<(i64, i64, i64, i64, i64, String)> = st
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = raw
+            .into_iter()
+            .map(|(id, sid, ts_ms, level, stream, text)| {
+                Ok((
+                    SourceId(sid),
+                    StoredLine {
+                        id,
+                        source_id: SourceId(sid),
+                        ts_ms,
+                        level: level_from_int(level)?,
+                        stream: stream_from_int(stream)?,
+                        text,
+                    },
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         out.reverse();

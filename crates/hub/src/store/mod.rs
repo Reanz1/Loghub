@@ -181,6 +181,21 @@ impl std::fmt::Debug for AdminRow {
     }
 }
 
+/// Filters for [`Store::query_logs`]. `None` means no filter.
+#[derive(Clone, Debug, Default)]
+pub struct LogQuery {
+    pub sources: Option<Vec<SourceId>>,
+    /// Inclusive bounds on `ts_ms`.
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    /// Case-insensitive literal substring.
+    pub q: Option<String>,
+    /// Lines at this severity or worse. `unknown` lines never match.
+    pub min_level: Option<Level>,
+    pub before_id: Option<i64>,
+    pub limit: u32,
+}
+
 pub trait Store: Send + Sync {
     // Hosts
     fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<()>;
@@ -225,6 +240,8 @@ pub trait Store: Send + Sync {
         before: Option<i64>,
         limit: u32,
     ) -> Result<Vec<StoredLine>>;
+    /// The newest `limit` lines matching `q`, oldest first, with their source.
+    fn query_logs(&self, q: &LogQuery) -> Result<Vec<(SourceId, StoredLine)>>;
     /// Lines at level `error` with `ts_ms >= since_ms`, counted per source
     /// (sources with none are absent).
     fn error_counts_since(&self, since_ms: i64) -> Result<HashMap<SourceId, u32>>;

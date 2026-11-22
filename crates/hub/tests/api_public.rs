@@ -290,3 +290,163 @@ async fn dashboard_unchanged() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Logs
+
+impl Ctx {
+    async fn get_logs(&self, uri: &str) -> common::Resp {
+        let t = self.token(&[Scope::ReadLogs]);
+        Req::new(Method::GET, uri).bearer(&t).send(&self.app).await
+    }
+
+    /// Two hosts, one source each; returns both source ids.
+    fn log_fixture(&self) -> (i64, i64) {
+        let st = &self.state.store;
+        let h1 = st.create_standalone_host("docker-main").unwrap();
+        let h2 = st.create_standalone_host("pve1-ct").unwrap();
+        let a = st
+            .upsert_sources(&h1, &[common::source("docker:api", None)])
+            .unwrap()[0]
+            .1;
+        let b = st
+            .upsert_sources(&h2, &[common::source("docker:db", None)])
+            .unwrap()[0]
+            .1;
+        let mk = |key: &str, level, text: &str, ts| {
+            let mut l = common::line(key, level, text);
+            l.ts_ms = ts;
+            l
+        };
+        st.insert_lines(&[
+            (a, mk("docker:api", Level::Info, "api started", 1000)),
+            (b, mk("docker:db", Level::Error, "db Crashed", 2000)),
+            (a, mk("docker:api", Level::Warn, "api slow", 3000)),
+        ])
+        .unwrap();
+        (a.0, b.0)
+    }
+}
+
+#[tokio::test]
+async fn search_across_sources_with_guest_names() {
+    let c = ctx();
+    let (a, b) = c.log_fixture();
+    let r = c.get_logs("/api/v1/logs/search").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.no_store());
+    let lines = r.json["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["text"], "api started");
+    assert_eq!(lines[0]["source"], "api");
+    assert_eq!(lines[0]["guest"], "docker-main");
+    assert_eq!(lines[0]["source_id"], a);
+    assert_eq!(lines[1]["guest"], "pve1-ct");
+    assert_eq!(lines[1]["source_id"], b);
+    assert_eq!(lines[1]["level"], "error");
+    assert_eq!(lines[1]["stream"], "stdout");
+    assert_eq!(lines[1]["ts_ms"], 2000);
+    assert!(lines[1]["id"].is_i64());
+
+    let r = c.get_logs("/api/v1/logs/search?q=CRASHED").await;
+    assert_eq!(r.json["lines"].as_array().unwrap().len(), 1);
+    let r = c.get_logs("/api/v1/logs/search?level=warn").await;
+    assert_eq!(r.json["lines"].as_array().unwrap().len(), 2);
+    let r = c
+        .get_logs(&format!("/api/v1/logs/search?source={b},9999"))
+        .await;
+    assert_eq!(r.json["lines"].as_array().unwrap().len(), 1);
+    let r = c
+        .get_logs("/api/v1/logs/search?since=1500&until=2500")
+        .await;
+    assert_eq!(r.json["lines"].as_array().unwrap().len(), 1);
+    let r = c.get_logs("/api/v1/logs/search?level=loud").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c.get_logs("/api/v1/logs/search?source=x").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c.get_logs("/api/v1/logs/search?limit=abc").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn search_bad_range_400() {
+    let c = ctx();
+    let r = c.get_logs("/api/v1/logs/search?since=10&until=5").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json["error"], "invalid_range");
+    let r = c.get_logs("/api/v1/logs/search?since=abc").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn search_limit_clamped() {
+    let c = ctx();
+    let st = &c.state.store;
+    let h = st.create_standalone_host("h").unwrap();
+    let sid = st
+        .upsert_sources(&h, &[common::source("docker:api", None)])
+        .unwrap()[0]
+        .1;
+    let batch: Vec<_> = (0..1005)
+        .map(|i| {
+            (
+                sid,
+                common::line("docker:api", Level::Info, &format!("l{i}")),
+            )
+        })
+        .collect();
+    st.insert_lines(&batch).unwrap();
+    let n = |r: &common::Resp| r.json["lines"].as_array().unwrap().len();
+    assert_eq!(n(&c.get_logs("/api/v1/logs/search").await), 200);
+    assert_eq!(n(&c.get_logs("/api/v1/logs/search?limit=5000").await), 1000);
+    assert_eq!(n(&c.get_logs("/api/v1/logs/search?limit=0").await), 1);
+    let r = c.get_logs("/api/v1/logs/search?limit=3").await;
+    assert_eq!(r.json["lines"][2]["text"], "l1004");
+}
+
+#[tokio::test]
+async fn metrics_token_gets_403_on_logs_and_search() {
+    let c = ctx();
+    let (a, _) = c.log_fixture();
+    for uri in [
+        "/api/v1/logs/search".to_string(),
+        format!("/api/v1/sources/{a}/logs"),
+    ] {
+        let r = c.get(&uri).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(r.json["needed"], "read:logs");
+    }
+    let r = c
+        .get_logs(&format!("/api/v1/sources/{a}/logs?level=warn&q=slow"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json["lines"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn ui_before_limit_still_works() {
+    let c = ctx();
+    let (a, _) = c.log_fixture();
+    let (cookie, _) = seed_session(&c.state);
+    let r = Req::new(Method::GET, &format!("/api/v1/sources/{a}/logs?limit=1"))
+        .cookie(&cookie)
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json["lines"][0]["text"], "api slow");
+    let id = r.json["lines"][0]["id"].as_i64().unwrap();
+    let r = Req::new(
+        Method::GET,
+        &format!("/api/v1/sources/{a}/logs?before={id}&limit=5"),
+    )
+    .cookie(&cookie)
+    .send(&c.app)
+    .await;
+    assert_eq!(r.json["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(r.json["lines"][0]["text"], "api started");
+    let r = Req::new(Method::GET, "/api/v1/sources/9999/logs")
+        .cookie(&cookie)
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}

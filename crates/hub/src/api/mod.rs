@@ -28,7 +28,6 @@ pub fn router(state: AppState) -> Router {
         .merge(collectors::router())
         .merge(settings::router())
         .merge(dashboard::router())
-        .merge(logs::router())
         .merge(live::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -37,6 +36,7 @@ pub fn router(state: AppState) -> Router {
     let public = Router::new()
         .merge(tokens::router())
         .merge(public::router())
+        .merge(logs::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_api))
         .layer(middleware::map_response(no_store));
     Router::new()
