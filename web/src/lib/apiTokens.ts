@@ -20,7 +20,11 @@ export const SCOPE_HELP: Record<Scope, string> = {
   admin: 'everything, including tokens',
 };
 
-export const scopeLine = (s: Scope): string => `${s} — ${SCOPE_HELP[s]}`;
+/** CSS class of a scope's rubber stamp, e.g. `scope-read-metrics`. */
+export const scopeClass = (s: string): string => `scope-${s.replace(/[^a-z]+/g, '-')}`;
+
+/** A token's serial as printed on its tag and ticket stub, e.g. `No. 0007`. */
+export const tokenSerial = (id: number): string => `No. ${String(id).padStart(4, '0')}`;
 
 /** A token as `GET /api/v1/tokens` lists it (never with its secret). */
 export interface ApiToken {

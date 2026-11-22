@@ -14,8 +14,6 @@
  */
 
 export const TOKEN_PLACEHOLDER = 'YOUR_TOKEN';
-/** The `/api/v1/summary` fields every dashboard example shows. */
-export const SUMMARY_FIELDS = ['guests.running', 'containers.down', 'cpu_max.pct', 'mem_max.pct', 'errors_1h'] as const;
 
 export interface ExampleInput {
   hubUrl: string;
@@ -34,7 +32,6 @@ export function exampleToken(made: { scopes: readonly string[]; secret: string }
 export interface ExampleBlock {
   /** File name or what the block is, e.g. `configuration.yaml`. */
   title: string;
-  lang: 'yaml' | 'shell' | 'js';
   code: string;
 }
 
@@ -99,6 +96,7 @@ export function homeAssistantSecrets(i: ExampleInput): string {
   return lines(`# secrets.yaml, next to configuration.yaml. ${SCOPE_LINE}`, `loghub_auth: "Bearer ${token}"`);
 }
 
+/** The `/api/v1/summary` fields every dashboard example shows: field, label, is a peak. */
 const MAPPINGS: [field: string, label: string, peak: boolean][] = [
   ['guests.running', 'Running guests', false],
   ['containers.down', 'Containers down', false],
@@ -106,6 +104,7 @@ const MAPPINGS: [field: string, label: string, peak: boolean][] = [
   ['mem_max.pct', 'Highest RAM', true],
   ['errors_1h', 'Errors last hour', false],
 ];
+export const SUMMARY_FIELDS: readonly string[] = MAPPINGS.map(([f]) => f);
 /**
  * customapi mappings (Homepage; Dashy's widget takes the same). A peak is
  * null while no host reports fresh figures, and `format: percent` would show
@@ -297,8 +296,8 @@ export function buildExamples(i: ExampleInput): Example[] {
       lede: 'Five sensors from one request every 30 seconds: running guests, containers down, highest CPU and RAM, errors in the last hour. Restart Home Assistant after adding them.',
       tls: 'The hub’s certificate is self-signed, so verify_ssl is off. Better: put the hub behind a reverse proxy with a trusted certificate and turn verify_ssl back on.',
       blocks: [
-        { title: 'configuration.yaml', lang: 'yaml', code: homeAssistantYaml(i) },
-        { title: 'secrets.yaml', lang: 'yaml', code: homeAssistantSecrets(i) },
+        { title: 'configuration.yaml', code: homeAssistantYaml(i) },
+        { title: 'secrets.yaml', code: homeAssistantSecrets(i) },
       ],
     },
     {
@@ -307,7 +306,7 @@ export function buildExamples(i: ExampleInput): Example[] {
       scope,
       lede: 'A Loghub tile with the same five figures, refreshed every 30 seconds.',
       tls: 'Homepage calls the hub from its own server and does not check certificates, so the self-signed one works as is. Keep Homepage and the hub on a network you trust.',
-      blocks: [{ title: 'services.yaml', lang: 'yaml', code: homepageYaml(i) }],
+      blocks: [{ title: 'services.yaml', code: homepageYaml(i) }],
     },
     {
       id: 'glance',
@@ -315,7 +314,7 @@ export function buildExamples(i: ExampleInput): Example[] {
       scope,
       lede: 'A small widget with the five figures; containers down turn red.',
       tls: 'allow-insecure accepts the hub’s self-signed certificate. Better: put the hub behind a reverse proxy with a trusted certificate and drop it.',
-      blocks: [{ title: 'glance.yml', lang: 'yaml', code: glanceYaml(i) }],
+      blocks: [{ title: 'glance.yml', code: glanceYaml(i) }],
     },
     {
       id: 'homarr-dashy',
@@ -324,8 +323,8 @@ export function buildExamples(i: ExampleInput): Example[] {
       lede: 'Dashy has a customapi widget that its server fetches for you. Homarr has no widget for any JSON API: show a page of your own in its iFrame widget, using the fetch below. A browser that calls the hub needs that page’s origin in “Allowed widget origins”.',
       tls: 'Dashy: allowInsecure accepts the self-signed certificate (with useProxy). A browser has to trust the certificate itself: install it, or open the hub once and accept the warning.',
       blocks: [
-        { title: 'Dashy conf.yml', lang: 'yaml', code: dashyYaml(i) },
-        { title: 'Browser fetch', lang: 'js', code: browserFetchJs(i) },
+        { title: 'Dashy conf.yml', code: dashyYaml(i) },
+        { title: 'Browser fetch', code: browserFetchJs(i) },
       ],
     },
     {
@@ -334,7 +333,7 @@ export function buildExamples(i: ExampleInput): Example[] {
       scope,
       lede: 'A scrape job for /api/v1/metrics. In Grafana, add that Prometheus as a data source and chart loghub_guest_cpu_percent, loghub_guest_memory_percent, loghub_guest_up, loghub_container_up and loghub_container_log_errors_last_hour.',
       tls: 'insecure_skip_verify accepts the hub’s self-signed certificate. Better: save the certificate (the command is in the comments) and point ca_file at it.',
-      blocks: [{ title: 'prometheus.yml', lang: 'yaml', code: prometheusYaml(i) }],
+      blocks: [{ title: 'prometheus.yml', code: prometheusYaml(i) }],
     },
     {
       id: 'scripts',
@@ -342,7 +341,7 @@ export function buildExamples(i: ExampleInput): Example[] {
       scope,
       lede: 'curl for the summary, a guest’s history and the live stream; any Plasma widget that shows a command’s output can run these. A dedicated Loghub Plasma widget comes in phase 9.',
       tls: '-k accepts the hub’s self-signed certificate. Better: pin its key with --pinnedpubkey (the comments show how to print the pin).',
-      blocks: [{ title: 'shell', lang: 'shell', code: scriptsShell(i) }],
+      blocks: [{ title: 'shell', code: scriptsShell(i) }],
     },
   ];
 }

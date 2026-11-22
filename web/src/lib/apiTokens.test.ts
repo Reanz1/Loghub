@@ -7,11 +7,13 @@ import {
   expiresInDays,
   newTokenBody,
   relTime,
-  scopeLine,
+  SCOPE_HELP,
+  scopeClass,
   sortTokens,
   splitTokens,
   tagTilt,
   tokenErrorText,
+  tokenSerial,
   tokenState,
   whenText,
   type ApiToken,
@@ -39,11 +41,17 @@ describe('scopes', () => {
   });
 
   it('each has a one-line plain explanation', () => {
-    expect(scopeLine('read:metrics')).toBe('read:metrics — counts, CPU and RAM; safe for widgets');
-    expect(scopeLine('read:logs')).toBe('read:logs — log lines; keep private');
-    expect(scopeLine('admin')).toBe('admin — everything, including tokens');
-    expect(scopeLine('read:integrations')).toMatch(/^read:integrations — \S/);
-    for (const s of SCOPES) expect(scopeLine(s)).not.toMatch(/\n/);
+    expect(SCOPE_HELP['read:metrics']).toBe('counts, CPU and RAM; safe for widgets');
+    expect(SCOPE_HELP['read:logs']).toBe('log lines; keep private');
+    expect(SCOPE_HELP.admin).toBe('everything, including tokens');
+    expect(SCOPE_HELP['read:integrations']).toMatch(/^\S/);
+    for (const s of SCOPES) expect(SCOPE_HELP[s]).not.toMatch(/\n/);
+  });
+
+  it('stamp classes and serials', () => {
+    expect(SCOPES.map(scopeClass)).toEqual(['scope-read-metrics', 'scope-read-logs', 'scope-read-integrations', 'scope-admin']);
+    expect(tokenSerial(7)).toBe('No. 0007');
+    expect(tokenSerial(12345)).toBe('No. 12345');
   });
 });
 

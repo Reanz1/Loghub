@@ -6,7 +6,17 @@
    * a pile under the board's tags; the pile opens on click. Minimal: a plain
    * table with a disclosure row for the revoked ones.
    */
-  import { splitTokens, tagTilt, tokenState, whenText, relTime, type ApiToken, type TokenState } from '../../lib/apiTokens';
+  import {
+    relTime,
+    scopeClass,
+    splitTokens,
+    tagTilt,
+    tokenSerial,
+    tokenState,
+    whenText,
+    type ApiToken,
+    type TokenState,
+  } from '../../lib/apiTokens';
   import { appearance } from '../../lib/stores/appearance.svelte';
 
   let {
@@ -16,8 +26,6 @@
   }: { tokens: ApiToken[]; now: number; onrevoke: (t: ApiToken) => void } = $props();
 
   const stateText: Record<TokenState, string> = { active: 'Active', expired: 'Expired', revoked: 'Revoked' };
-  const scopeClass = (s: string) => `scope-${s.replace(/[^a-z]+/g, '-')}`;
-  const serial = (id: number) => `No. ${String(id).padStart(4, '0')}`;
 
   const split = $derived(splitTokens(tokens));
   let pileOpen = $state(false);
@@ -87,7 +95,7 @@
             <dd>{whenText(t.last_used_ms, now, 'never')}</dd>
           </dl>
           <p class="ltag-foot">
-            <span class="ltag-serial">{serial(t.id)}</span>
+            <span class="ltag-serial">{tokenSerial(t.id)}</span>
             {#if st !== 'revoked'}
               <button type="button" class="btn btn-quiet" aria-label="Revoke {t.name}" onclick={() => onrevoke(t)}>Revoke</button>
             {/if}

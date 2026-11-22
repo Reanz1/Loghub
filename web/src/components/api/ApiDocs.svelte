@@ -7,9 +7,10 @@
    */
   import { onMount } from 'svelte';
   import { apiFetch } from '../../lib/api';
-  import { groupOperations, inlineCode, schemaRows, type OpenApiDoc } from '../../lib/apiDocs';
+  import { groupOperations, schemaRows, type OpenApiDoc } from '../../lib/apiDocs';
   import { apiErrorText } from '../../lib/format';
   import ApiOperation from './ApiOperation.svelte';
+  import InlineText from './InlineText.svelte';
 
   let doc = $state<OpenApiDoc | null>(null);
   let error = $state<string | null>(null);
@@ -26,10 +27,6 @@
     }
   });
 </script>
-
-{#snippet text(t: string)}
-  {#each inlineCode(t) as seg, i (i)}{#if seg.code}<code>{seg.text}</code>{:else}{seg.text}{/if}{/each}
-{/snippet}
 
 <section class="api-docs" aria-labelledby="docs-h">
   <h2 id="docs-h" class="api-h2">Reference</h2>
@@ -53,7 +50,7 @@
     {#each groups as g (g.tag)}
       <section class="docs-group" aria-labelledby="dg-{g.tag}">
         <h3 class="docs-tab" id="dg-{g.tag}"><span class="docs-tab-name">{g.tag}</span></h3>
-        {#if g.description}<p class="docs-gdesc">{@render text(g.description)}</p>{/if}
+        {#if g.description}<p class="docs-gdesc"><InlineText text={g.description} /></p>{/if}
         <div class="docs-cards">
           {#each g.ops as op (op.method + op.path)}
             <ApiOperation {op} />
@@ -70,7 +67,7 @@
           <details class="op schema" id="schema-{name}">
             <summary class="op-sum">
               <code class="op-path">{name}</code>
-              {#if s.description}<span class="op-title">{@render text(s.description)}</span>{/if}
+              {#if s.description}<span class="op-title"><InlineText text={s.description} /></span>{/if}
             </summary>
             <div class="op-body">
               {#if s.properties}
@@ -81,7 +78,7 @@
                       <tr>
                         <td><code>{r.name}</code>{#if !r.required}<span class="schema-opt"> optional</span>{/if}</td>
                         <td><code class="schema-type">{r.type}</code></td>
-                        <td>{@render text(r.description)}</td>
+                        <td><InlineText text={r.description} /></td>
                       </tr>
                     {/each}
                   </tbody>

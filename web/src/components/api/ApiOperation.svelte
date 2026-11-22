@@ -10,7 +10,9 @@
    */
   import { onDestroy } from 'svelte';
   import { apiResponse } from '../../lib/api';
-  import { inlineCode, opText, parseSse, prettyBody, statusText, tryUrl, type Operation, type SseEvent } from '../../lib/apiDocs';
+  import { opText, parseSse, prettyBody, statusText, tryUrl, type Operation, type SseEvent } from '../../lib/apiDocs';
+  import { scopeClass } from '../../lib/apiTokens';
+  import InlineText from './InlineText.svelte';
 
   let { op }: { op: Operation } = $props();
 
@@ -24,11 +26,8 @@
   const STREAM_WAIT_MS = 20_000;
 
   const domId = $derived(`op-${op.id.replace(/[^A-Za-z0-9_-]/g, '-')}`);
-  const text_ = $derived(opText(op.summary, op.description));
-  const title = $derived(text_.title);
-  const rest = $derived(text_.rest);
+  const { title, rest } = $derived(opText(op.summary, op.description));
   const methodClass = $derived(`method-${op.method.toLowerCase()}`);
-  const scopeClass = $derived(op.scope ? `scope-${op.scope.replace(/[^a-z]+/g, '-')}` : '');
 
   let values = $state<Record<string, string>>({});
   let result = $state<Result | null>(null);
@@ -112,19 +111,15 @@
   }
 </script>
 
-{#snippet text(t: string)}
-  {#each inlineCode(t) as seg, i (i)}{#if seg.code}<code>{seg.text}</code>{:else}{seg.text}{/if}{/each}
-{/snippet}
-
 <details class="op" id={domId}>
   <summary class="op-sum">
     <span class="op-method {methodClass}">{op.method}</span>
     <code class="op-path">{op.path}</code>
-    {#if op.scope}<span class="scope-stamp op-scope {scopeClass}">{op.scope}</span>{/if}
-    <span class="op-title">{@render text(title)}</span>
+    {#if op.scope}<span class="scope-stamp op-scope {scopeClass(op.scope)}">{op.scope}</span>{/if}
+    <span class="op-title"><InlineText text={title} /></span>
   </summary>
   <div class="op-body">
-    {#if rest}<p class="op-desc">{@render text(rest)}</p>{/if}
+    {#if rest}<p class="op-desc"><InlineText text={rest} /></p>{/if}
 
     {#if op.params.length > 0}
       <h4 class="op-h">Parameters</h4>
@@ -145,7 +140,7 @@
                 aria-describedby={p.description ? `${domId}-${p.name}-d` : undefined}
               />
             {/if}
-            {#if p.description}<p class="op-pdesc" id="{domId}-{p.name}-d">{@render text(p.description)}</p>{/if}
+            {#if p.description}<p class="op-pdesc" id="{domId}-{p.name}-d"><InlineText text={p.description} /></p>{/if}
           </div>
         {/each}
       </div>
@@ -161,7 +156,7 @@
       {#each op.responses as r (r.status)}
         <li class="op-resp">
           <span class="op-code code-{r.status[0]}xx">{r.status}</span>
-          <span class="op-rdesc">{@render text(r.description)}</span>
+          <span class="op-rdesc"><InlineText text={r.description} /></span>
           <span class="op-rtype">
             {#if /^[A-Z]/.test(r.schema)}<a href="#schema-{r.schema}" onclick={(e) => toSchema(e, r.schema)}>{r.schema}</a>{:else if r.type}<code>{r.type}</code>{/if}
           </span>

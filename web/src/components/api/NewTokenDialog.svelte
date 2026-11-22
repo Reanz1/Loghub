@@ -7,12 +7,14 @@
    */
   import { onMount, tick } from 'svelte';
   import { postJson } from '../../lib/api';
+  import { copyText } from '../../lib/clipboard';
   import {
     EXPIRY_OPTIONS,
     SCOPES,
     SCOPE_HELP,
     newTokenBody,
     tokenErrorText,
+    tokenSerial,
     whenText,
     type ApiToken,
     type Expiry,
@@ -67,20 +69,10 @@
   async function copy() {
     if (!secret) return;
     error = null;
-    try {
-      await navigator.clipboard.writeText(secret);
+    if (await copyText(secret, 'nt-secret')) {
       copied = true;
       announce = 'Copied to the clipboard.';
-    } catch {
-      // Fallback: select the text so Ctrl+C works.
-      const el = document.getElementById('nt-secret');
-      if (el) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-      }
+    } else {
       copied = false;
       error = 'Copy is not available here. The token is selected: press Ctrl+C.';
     }
@@ -155,7 +147,7 @@
             <button type="button" class="btn btn-primary" bind:this={copyBtn} aria-describedby="nt-warn" onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
           </p>
         </div>
-        <div class="ticket-stub" aria-hidden="true"><span>No. {String(made.id).padStart(4, '0')}</span></div>
+        <div class="ticket-stub" aria-hidden="true"><span>{tokenSerial(made.id)}</span></div>
       </div>
     </div>
     {#if error}<p role="alert" class="error">{error}</p>{/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { postJson } from '../lib/api';
+  import { copyText } from '../lib/clipboard';
   import { apiErrorText } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { EnrolResponse } from '../lib/types';
@@ -38,19 +39,9 @@
   }
 
   async function copy(id: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, id)) {
       copied = id;
-    } catch {
-      // Fallback: select the text so Ctrl+C works.
-      const el = document.getElementById(id);
-      if (el) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-      }
+    } else {
       copied = null;
       error = 'Copy is not available here. The text is selected: press Ctrl+C.';
     }

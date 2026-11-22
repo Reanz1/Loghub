@@ -10,6 +10,7 @@
    * is only interpolated into the text shown and copied, never stored.
    */
   import { buildExamples, TOKEN_PLACEHOLDER } from '../../lib/examples';
+  import { copyText } from '../../lib/clipboard';
 
   let {
     hubUrl,
@@ -42,20 +43,10 @@
 
   async function copy(key: string, code: string, preId: string, title: string) {
     copyError = null;
-    try {
-      await navigator.clipboard.writeText(code);
+    if (await copyText(code, preId)) {
       copied = key;
       announce = `${title} copied to the clipboard.`;
-    } catch {
-      // Fallback: select the text so Ctrl+C works.
-      const el = document.getElementById(preId);
-      if (el) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-      }
+    } else {
       copied = null;
       copyError = 'Copy is not available here. The text is selected: press Ctrl+C.';
     }
