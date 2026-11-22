@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CARRIED,
+  castShadow,
   FADE_MS,
   HINGE_ORDER,
   MAX_MS,
@@ -98,6 +99,13 @@ describe('fold plan', () => {
         }
       }
     }
+  });
+
+  it('a fold throws its shadow only while it stands over the paper', () => {
+    expect(castShadow(0)).toBe(0);
+    expect(castShadow(-180)).toBeCloseTo(0, 6);
+    expect(castShadow(90)).toBeGreaterThan(castShadow(30));
+    expect(castShadow(-90)).toBe(castShadow(90));
   });
 
   it('picks the mode from data-style and data-motion', () => {

@@ -696,6 +696,30 @@ th {
   inset: 0;
   overflow: hidden;
   backface-visibility: hidden;
+  box-shadow: var(--e-t, 0 0 #0000), var(--e-r, 0 0 #0000), var(--e-b, 0 0 #0000), var(--e-l, 0 0 #0000),
+    var(--rim, 0 0 #0000);
+}
+/* the edges that are creases: a pressed line and the paper easing into it;
+   fainter on the inside, where the log is printed over them */
+.face {
+  --edge-line: 0.34;
+  --edge-soft: 0.24;
+}
+.face-in {
+  --edge-line: 0.1;
+  --edge-soft: 0.16;
+}
+.face.c-t {
+  --e-t: inset 0 1.5px 0 rgba(60, 40, 20, var(--edge-line)), inset 0 8px 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+.face.c-b {
+  --e-b: inset 0 -1.5px 0 rgba(60, 40, 20, var(--edge-line)), inset 0 -8px 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+.face.c-l {
+  --e-l: inset 1.5px 0 0 rgba(60, 40, 20, var(--edge-line)), inset 8px 0 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+.face.c-r {
+  --e-r: inset -1.5px 0 0 rgba(60, 40, 20, var(--edge-line)), inset -8px 0 8px -6px rgba(60, 40, 20, var(--edge-soft));
 }
 /* children animate on their own layers; they hide with their face */
 .face > * {
@@ -709,15 +733,95 @@ th {
   transform: rotateY(180deg);
 }
 .shade,
-.shine {
+.shine,
+.cast-on {
   position: absolute;
   inset: 0;
   opacity: 0;
   pointer-events: none;
 }
+/* A turning flap is darkest along its crease, where it bends away. */
 .shade {
-  /* paper in a flap never turns quite flat: the wash is uneven */
-  background: radial-gradient(130% 150% at 35% 25%, rgba(26, 18, 10, 0.72), #1a120a);
+  background: linear-gradient(var(--to, to bottom), #1a120a, rgba(26, 18, 10, 0.62) 55%, rgba(26, 18, 10, 0.4));
+}
+.leaf-l0 .face-in { --to: to top left; }
+.leaf-r0 .face-in { --to: to top right; }
+.leaf-r1 .face-in { --to: to right; }
+.leaf-l2 .face-in { --to: to bottom left; }
+.leaf-r2 .face-in { --to: to bottom right; }
+.leaf-l0 .face-out { --to: to bottom left; }
+.leaf-r0 .face-out { --to: to top left; }
+.leaf-r1 .face-out { --to: to left; }
+.leaf-l2 .face-out { --to: to top left; }
+.leaf-r2 .face-out { --to: to bottom left; }
+/* the shadow a standing flap throws on the paper it rises from */
+.cast-on-top {
+  background: linear-gradient(to bottom, rgba(20, 12, 5, 0.95), rgba(20, 12, 5, 0.4) 35%, rgba(20, 12, 5, 0) 80%);
+}
+.cast-on-bottom {
+  background: linear-gradient(to top, rgba(20, 12, 5, 0.95), rgba(20, 12, 5, 0.4) 35%, rgba(20, 12, 5, 0) 80%);
+}
+.cast-on-right {
+  background: linear-gradient(to left, rgba(20, 12, 5, 0.95), rgba(20, 12, 5, 0.4) 35%, rgba(20, 12, 5, 0) 80%);
+}
+/* the print on the outside of the sheet, one block per panel */
+.leaflet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+  padding: 26px 34px;
+  box-sizing: border-box;
+  min-width: 0;
+}
+.leaflet-name {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.leaflet-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+.leaflet .flap-print {
+  position: static;
+  translate: none;
+}
+.leaflet-tail {
+  font-family: var(--font-log);
+  font-variation-settings: normal;
+  font-size: 12px;
+  line-height: 21px;
+  gap: 0;
+}
+.leaflet-tail .line {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.leaflet-back {
+  align-items: flex-start;
+  gap: 4px;
+}
+.leaflet-host {
+  font-size: 24px;
+  font-weight: 800;
+}
+.leaflet-kind {
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+.leaflet-back .stamp {
+  margin-top: 14px;
 }
 .shine {
   background: radial-gradient(130% 150% at 30% 20%, #fffaf0, rgba(255, 250, 240, 0.6));

@@ -24,6 +24,7 @@
  *     [data-base]                   the panel that stays put (where the box lands)
  *     [data-hinge="top|bottom|right"]   the folds ("right" may occur once per row)
  *     [data-face="<panel>-in|out"]  panel faces, each with [data-shade] and [data-shine]
+ *     [data-cast-on="<hinge>"]      the shadow a standing fold throws on the face below
  *     [data-print]                  the box's print, on the outside of the top flap
  *     [data-content], [data-creases]    shown once open
  * and inside the box: [data-front] (the panel the sheet grows from) and an
@@ -148,9 +149,9 @@ interface HingeSpec {
   slop: [number, number, number];
 }
 export const HINGES: Record<Hinge, HingeSpec> = {
-  top: { axis: 'X', folded: -180, slop: [-1.5, -2, 4.6] },
-  bottom: { axis: 'X', folded: 180, slop: [1.5, 2.5, 2.6] },
-  right: { axis: 'Y', folded: -180, slop: [1, 1.5, 1.2] },
+  top: { axis: 'X', folded: -180, slop: [-1, -1.5, 4.6] },
+  bottom: { axis: 'X', folded: 180, slop: [3, 5.5, 2.6] },
+  right: { axis: 'Y', folded: -180, slop: [2, 3.5, 1.2] },
 };
 
 /** The six panels: the left column l0..l2 and the right column r0..r2, top down. */
@@ -215,7 +216,7 @@ export function faceLight(n: [number, number, number]): { shade: number; shine: 
   const lit = (d: number) => AMBIENT + (1 - AMBIENT) * Math.max(0, d);
   const rel = lit(n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]) / lit(LIGHT[2]);
   return {
-    shade: +Math.min(0.6, Math.max(0, (1 - rel) * 0.7)).toFixed(3),
+    shade: +Math.min(0.72, Math.max(0, (1 - rel) * 1.05)).toFixed(3),
     shine: +Math.min(0.45, Math.max(0, (rel - 1) * 1.5)).toFixed(3),
   };
 }
@@ -252,6 +253,15 @@ export function lightFrames(
     }
   }
   return out;
+}
+
+/**
+ * The shadow a turning fold throws on the paper it opens from, by its angle:
+ * none while it lies on it or lies flat, deepest while it stands over it.
+ */
+export function castShadow(angle: number): number {
+  const s = Math.sin((Math.abs(angle) * Math.PI) / 180);
+  return +(0.6 * Math.max(0, s) ** 1.2).toFixed(3);
 }
 
 /** Panels a fold carries. */
@@ -433,6 +443,8 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
           add(f.querySelector('[data-shine]'), light[face].shine);
         }
       }
+      const shadow = samples().map((p) => ({ opacity: castShadow(hingeAngle(h, dir, p)), offset: p }));
+      for (const el of paper.querySelectorAll(`[data-cast-on="${h}"]`)) add(el, shadow);
       const [from, to] = verb === 'open' ? [castOpen(h) - 1, castOpen(h)] : [castOpen(h), castOpen(h) - 1];
       add(q('[data-cast]'), [{ transform: footprint(from, false) }, { transform: footprint(to, false) }]);
       if (h === 'right' && geo && geo.held !== 'none') {

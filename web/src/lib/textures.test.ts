@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SPECS, TEXTURES, createTextureCache, crinkleSvg, crinkleUrl, rng } from './textures';
+import { SPECS, TEXTURES, createTextureCache, crinkleSvg, crinkleUrl, packet, packetVars, rng } from './textures';
 
 describe('rng', () => {
   it('is deterministic per seed', () => {
@@ -71,5 +71,21 @@ describe('crinkle', () => {
     const u = crinkleUrl(5);
     expect(u.startsWith('url("data:image/svg+xml,')).toBe(true);
     expect(u).not.toMatch(/https?%3A%2F%2F(?!www\.w3\.org)/);
+  });
+});
+
+describe('packet', () => {
+  it('folds each box the same way every time, and the layers show 3-8 px out of line', () => {
+    expect(packet(4)).toEqual(packet(4));
+    expect(packet(4)).not.toEqual(packet(5));
+    for (let id = 1; id < 50; id++) {
+      const { ply, crease } = packet(id);
+      expect(ply[1]).toBeGreaterThanOrEqual(3);
+      expect(ply[4]).toBeGreaterThan(ply[1]);
+      expect(ply[4]).toBeLessThanOrEqual(8.5);
+      expect(crease.at).toBeGreaterThan(50);
+      expect(crease.at).toBeLessThan(72);
+    }
+    expect(packetVars(4)).toMatch(/--ply1-y:[\d.]+px;.*--crease-at:[\d.]+%$/);
   });
 });

@@ -518,6 +518,37 @@ export function crinkleSvg(seed: number, opts: CrinkleOptions = {}): string {
   );
 }
 
+/**
+ * How one box was folded by hand, seeded from its id: how far each layer
+ * under the top flap sits out of line (px) and askew (deg), and where the
+ * crease across the top flap runs (gradient angle, position in %), which
+ * splits it into a lit plane and one turned away from the light.
+ */
+export function packet(seed: number): {
+  ply: [number, number, number, number, number, number];
+  crease: { angle: number; at: number };
+} {
+  const r = rng((Math.imul(seed | 0, 0x85ebca6b) + 99) >>> 0);
+  const x1 = 1.5 + r() * 2;
+  const y1 = 3 + r() * 1.5;
+  const x2 = x1 + 1 + r() * 1.5;
+  const y2 = y1 + 2.5 + r() * 1.5;
+  return {
+    ply: [x1, y1, (r() - 0.5) * 1, x2, y2, (r() - 0.5) * 1.4],
+    crease: { angle: 78 + r() * 24, at: 54 + r() * 16 },
+  };
+}
+
+/** `packet()` as CSS custom properties for a style attribute. */
+export function packetVars(seed: number): string {
+  const { ply, crease } = packet(seed);
+  const [x1, y1, r1, x2, y2, r2] = ply.map((v) => v.toFixed(2));
+  return (
+    `--ply1-x:${x1}px;--ply1-y:${y1}px;--ply1-r:${r1}deg;--ply2-x:${x2}px;--ply2-y:${y2}px;--ply2-r:${r2}deg;` +
+    `--crease-a:${crease.angle.toFixed(1)}deg;--crease-at:${crease.at.toFixed(1)}%`
+  );
+}
+
 /** The crinkle as a CSS `url()` value, for a custom property. */
 export function crinkleUrl(seed: number, opts?: CrinkleOptions): string {
   return `url("data:image/svg+xml,${encodeURIComponent(crinkleSvg(seed, opts))}")`;
