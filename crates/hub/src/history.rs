@@ -177,9 +177,18 @@ fn prune(store: &dyn Store, history: &History) -> store::Result<()> {
     Ok(())
 }
 
+/// [`prune`] on the blocking pool; failures are logged.
+async fn prune_logged(store: &Arc<dyn Store>, history: &Arc<History>) {
+    let h = Arc::clone(history);
+    if let Err(e) = store::blocking(Arc::clone(store), move |s| prune(s, &h)).await {
+        tracing::error!(error = %e, "history: prune failed");
+    }
+}
+
 /// Records every [`LiveEvent::Metrics`] into `state.history` and prunes keys
-/// on [`LiveEvent::InventoryChanged`]. Subscribes before returning, so events
-/// sent after the call are not missed. Ends when the channel closes.
+/// on [`LiveEvent::InventoryChanged`], and after a lag (which may have
+/// swallowed one). Subscribes before returning, so events sent after the
+/// call are not missed. Ends when the channel closes.
 pub fn spawn(state: &AppState) -> JoinHandle<()> {
     let mut rx = state.live.subscribe();
     let history = Arc::clone(&state.history);
@@ -204,16 +213,14 @@ pub fn spawn(state: &AppState) -> JoinHandle<()> {
                         );
                     }
                 }
-                Ok(LiveEvent::InventoryChanged) => {
-                    let h = Arc::clone(&history);
-                    if let Err(e) = store::blocking(Arc::clone(&store), move |s| prune(s, &h)).await
-                    {
-                        tracing::error!(error = %e, "history: prune failed");
-                    }
-                }
+                Ok(LiveEvent::InventoryChanged) => prune_logged(&store, &history).await,
                 Ok(LiveEvent::Lines { .. }) => {}
-                // Missed events only leave gaps in the graph.
-                Err(RecvError::Lagged(n)) => tracing::warn!(missed = n, "history: lagged"),
+                // Missed metrics only leave gaps in the graph; a missed
+                // inventory change is caught up by pruning now.
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "history: lagged");
+                    prune_logged(&store, &history).await;
+                }
                 Err(RecvError::Closed) => break,
             }
         }
@@ -269,6 +276,32 @@ mod tests {
         h.record(k(), Origin::Collector, 100_000, 1.0, 1.0);
         let (o, _) = h.series_with_origin(&k(), 0, 500_000).unwrap();
         assert_eq!(o, Origin::Collector);
+    }
+
+    #[tokio::test]
+    async fn lag_prunes_inventory() {
+        use crate::state::{AppState, LIVE_CAPACITY};
+        use crate::store::SqliteStore;
+        let st = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+        let task = spawn(&st);
+        // A host the store does not know: only a prune drops it.
+        st.history.record(k(), Origin::Collector, 1, 1.0, 1.0);
+        // Overflow the channel before the task runs; no InventoryChanged
+        // is ever received.
+        for _ in 0..LIVE_CAPACITY + 10 {
+            let _ = st.live.send(LiveEvent::Lines {
+                source: SourceId(1),
+                lines: Vec::new().into(),
+            });
+        }
+        for _ in 0..200 {
+            if st.history.series(&k(), 0, 2).is_empty() {
+                task.abort();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("lag did not prune the history");
     }
 
     #[test]
