@@ -168,7 +168,7 @@ test('papercraft: folded, unfolding, unfolded, keyboard and focus', async ({ pag
 
   // Frames of the unfold: freeze every animation and scrub through the move.
   await box.click();
-  for (const t of [120, 250, 400, 480, 600, 700, 800]) {
+  for (const t of [120, 250, 400, 480, 600, 700, 800, 900, 1000]) {
     await page.evaluate((t) => {
       for (const a of document.getAnimations()) {
         a.pause();
@@ -213,7 +213,7 @@ test('papercraft: folded, unfolding, unfolded, keyboard and focus', async ({ pag
     const w = window as unknown as { __frames: number[] };
     w.__frames = [];
     let last = performance.now();
-    const end = last + 1000;
+    const end = last + 1200;
     const tick = (t: number) => {
       w.__frames.push(t - last);
       last = t;
@@ -222,7 +222,7 @@ test('papercraft: folded, unfolding, unfolded, keyboard and focus', async ({ pag
     requestAnimationFrame(tick);
   });
   await box.click();
-  await page.waitForTimeout(1100);
+  await page.waitForTimeout(1300);
   const frames = await page.evaluate(() => (window as unknown as { __frames: number[] }).__frames.slice(1));
   const mean = frames.reduce((a, b) => a + b, 0) / frames.length;
   const worst = Math.max(...frames);
@@ -373,8 +373,22 @@ test('sheet: close during unfold, live lines, load older, skipped lines', async 
   await expect(more).toBeVisible({ timeout: 45_000 });
   await expect(box).toContainText(/\+\d+ more/);
   const n2 = await count();
+  // The demo keeps bursting, so a fresh "+N more" may follow the cleared one
+  // within milliseconds. Record whether the notice left the DOM at any moment
+  // after the click instead of polling for it to stay hidden.
+  await dialog.evaluate((d) => {
+    const w = window as unknown as { __moreCleared: boolean };
+    w.__moreCleared = false;
+    const seen = new MutationObserver(() => {
+      if (!d.querySelector('.sheet-more')) {
+        w.__moreCleared = true;
+        seen.disconnect();
+      }
+    });
+    seen.observe(d, { childList: true, subtree: true });
+  });
   await more.getByRole('button', { name: 'Show them' }).click();
-  await expect(more).toBeHidden();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __moreCleared: boolean }).__moreCleared)).toBe(true);
   expect(await count()).toBeGreaterThan(n2);
   await noDuplicates();
 

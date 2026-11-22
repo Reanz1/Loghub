@@ -9,8 +9,10 @@
   import Gauge from './Gauge.svelte';
   import LogList from './LogList.svelte';
   import { apiFetch } from '../lib/api';
-  import { kindLabel, sourceStale, stockFor } from '../lib/board';
-  import { done, fold, release, unfold, PANEL_ORDER } from '../lib/fold';
+  import { errorCount, kindLabel, sourceStale, stockFor } from '../lib/board';
+  import { done, fold, release, unfold, type PanelId } from '../lib/fold';
+  import { crinkleUrl, packetVars } from '../lib/textures';
+  import { time } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import { mergeRows } from '../lib/virtual';
   import type { Host, LogRow, Source } from '../lib/types';
@@ -32,6 +34,34 @@
   const stock = $derived(stockFor(source.stack));
   const stale = $derived(sourceStale(host, source));
   const titleId = $derived(`sheet-title-${source.id}`);
+  // The same creases as the box on the board (its outside), and the sheet's
+  // own across the inside, continuous over the panels.
+  const crinkle = $derived(crinkleUrl(source.id, { w: 340, h: 210, count: 6, strength: 2.4 }));
+  const crinkleIn = $derived(crinkleUrl(source.id + 7919, { w: 1040, h: 840, count: 15, strength: 0.9 }));
+  const packetStyle = $derived(packetVars(source.id));
+  const tail = $derived(rows.slice(-9));
+  const errors = $derived(errorCount(rows));
+  // Which edges of each face are creases (t r b l, as the face is drawn), so
+  // the folds show along them while the sheet opens. The outside faces are
+  // turned over, so their edges swap.
+  const CREASED: Record<PanelId, { in: string; out: string }> = {
+    l0: { in: 'b r', out: '' },
+    r0: { in: 'b l', out: 'b r' },
+    l1: { in: 't b r', out: '' },
+    r1: { in: 't b l', out: 't b r' },
+    l2: { in: 't r', out: 'b r' },
+    r2: { in: 't l', out: 't r' },
+  };
+  const edges = (list: string) => list.split(' ').filter(Boolean).map((e) => `c-${e}`).join(' ');
+  // A turning fold throws a shadow on the paper it opens from.
+  const SHADOWED: Partial<Record<string, 'top' | 'bottom' | 'right'>> = {
+    'l2-out': 'top',
+    'r1-out': 'bottom',
+    'l0-in': 'right',
+    'l1-in': 'right',
+    'l2-in': 'right',
+  };
+  const crinkleOut = $derived(crinkleUrl(source.id + 104729, { w: 1040, h: 840, count: 16, strength: 1.35 }));
 
   // Live lines from the store join the sheet's own, longer buffer.
   $effect(() => {
@@ -148,6 +178,54 @@
   }
 </script>
 
+{#snippet leaf(id: PanelId)}
+  <div class="leaf leaf-{id}" data-base={id === 'l1' ? '' : undefined}>
+    {@render face(id, 'in')}
+    {#if id !== 'l1'}{@render face(id, 'out')}{/if}
+  </div>
+{/snippet}
+
+{#snippet face(id: PanelId, side: 'in' | 'out')}
+  {@const key = `${id}-${side}`}
+  <div class="face face-{side} {edges(CREASED[id][side])}" data-face={key}>
+    {#if side === 'out'}
+      <!-- The outside of the sheet is printed like a leaflet, so the paper
+           never turns up blank while it opens. -->
+      {#if id === 'l0'}
+        <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} {stale} /></span>
+      {:else if id === 'r0'}
+        <span class="leaflet leaflet-title">
+          <span class="leaflet-name">{source.name}</span>
+          <span class="leaflet-meta">
+            {#if source.stack}<span class="tag">{source.stack}</span>{/if}
+            <span>{source.state}</span>
+          </span>
+        </span>
+      {:else if id === 'r1'}
+        <span class="leaflet leaflet-meters">
+          <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" {stale} />
+          <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" {stale} />
+          <span class="flap-print">{host.name}, {kindLabel(host)}</span>
+        </span>
+      {:else if id === 'r2'}
+        <span class="leaflet leaflet-tail">
+          {#each tail as l (l.id)}
+            <span class="line lvl-{l.level}"><time class="num">{time(l.ts_ms)}</time> <span class="txt">{l.text}</span></span>
+          {/each}
+        </span>
+      {:else if id === 'l2'}
+        <span class="leaflet leaflet-back">
+          <span class="leaflet-host">{host.name}</span>
+          <span class="leaflet-kind">{kindLabel(host)}</span>
+          <span class="stamp">{errors > 0 ? `${errors} ${errors === 1 ? 'error' : 'errors'}` : 'all clear'}</span>
+        </span>
+      {/if}
+    {/if}
+    {#if SHADOWED[key]}<i class="cast-on cast-on-{SHADOWED[key]}" data-cast-on={SHADOWED[key]}></i>{/if}
+    <i class="shade" data-shade></i><i class="shine" data-shine></i>
+  </div>
+{/snippet}
+
 <dialog
   bind:this={dlg}
   class="sheet-dialog"
@@ -162,22 +240,43 @@
   {onkeydown}
 >
   <div class="sheet-scrim" data-scrim aria-hidden="true"></div>
-  <div class="sheet stock-{stock}" data-sheet>
+  <div
+    class="sheet stock-{stock}"
+    data-sheet
+    style={packetStyle}
+    style:--crinkle={crinkle}
+    style:--crinkle-in={crinkleIn}
+    style:--crinkle-out={crinkleOut}
+  >
     <div class="sheet-cast" data-cast aria-hidden="true"></div>
+    <!-- A map fold, two columns by three rows. Folded: the right column over
+         the left, then the bottom row up and the top row down over the middle
+         left panel, which stays put. -->
     <div class="sheet-panels" aria-hidden="true">
-      <div class="panel panel-mid" data-panel="mid">
-        <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} {stale} /></span>
-      </div>
-      {#each PANEL_ORDER as p (p)}
-        <div class="panel panel-{p}" data-panel={p}>
-          {#if p === 'left'}<span class="flap-print">{host.name}, {kindLabel(host)}</span>{/if}
-          <i class="panel-shade" data-shade></i>
+      <div class="fold">
+        {@render leaf('l1')}
+        <div class="hinge hinge-col hinge-mid" data-hinge="right">{@render leaf('r1')}</div>
+        <div class="hinge hinge-row hinge-top" data-hinge="top">
+          {@render leaf('l0')}
+          <div class="hinge hinge-col" data-hinge="right">{@render leaf('r0')}</div>
         </div>
-      {/each}
-      <span class="crease crease-top"></span>
-      <span class="crease crease-bottom"></span>
-      <span class="crease crease-left"></span>
-      <span class="crease crease-right"></span>
+        <div class="hinge hinge-row hinge-bottom" data-hinge="bottom">
+          {@render leaf('l2')}
+          <div class="hinge hinge-col" data-hinge="right">{@render leaf('r2')}</div>
+        </div>
+      </div>
+    </div>
+    <!-- What the folds left in the paper: a valley and a ridge line each. The
+         rows were folded as a double layer, so their creases turn from valley
+         to ridge where they cross the column crease. -->
+    <div class="sheet-creases" data-creases aria-hidden="true">
+      <i class="crease crease-v"></i>
+      <i class="crease crease-h crease-h1 is-valley"></i>
+      <i class="crease crease-h crease-h1 is-ridge"></i>
+      <i class="crease crease-h crease-h2 is-valley"></i>
+      <i class="crease crease-h crease-h2 is-ridge"></i>
+      <i class="crease-x crease-x1"></i>
+      <i class="crease-x crease-x2"></i>
     </div>
     <div class="sheet-content" data-content>
       <header class="sheet-head">

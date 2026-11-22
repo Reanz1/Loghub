@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SPECS, TEXTURES, createTextureCache, rng } from './textures';
+import { SPECS, TEXTURES, createTextureCache, crinkleSvg, crinkleUrl, packet, packetVars, rng } from './textures';
 
 describe('rng', () => {
   it('is deterministic per seed', () => {
@@ -36,5 +36,56 @@ describe('texture cache', () => {
 
   it('blurs only the table, the background layer', () => {
     expect(TEXTURES.filter((t) => SPECS[t].blur)).toEqual(['table']);
+  });
+});
+
+describe('crinkle', () => {
+  it('is the same for the same box and different for another', () => {
+    expect(crinkleSvg(7)).toBe(crinkleSvg(7));
+    expect(crinkleSvg(8)).not.toBe(crinkleSvg(7));
+  });
+
+  it('draws each crease as a dark valley line beside a light one, faded at the ends', () => {
+    const svg = crinkleSvg(3, { count: 4 });
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+    expect(doc.querySelector('parsererror')).toBeNull();
+    const creases = doc.querySelectorAll('g[mask]');
+    expect(creases.length).toBeGreaterThanOrEqual(4);
+    for (const g of creases) {
+      const strokes = [...g.querySelectorAll('path')].map((p) => p.getAttribute('stroke'));
+      expect(strokes).toContain('#fff');
+      expect(strokes).toContain('#3c2814');
+    }
+    const stops = [...doc.querySelectorAll('linearGradient')[0].querySelectorAll('stop')];
+    expect(stops[0].getAttribute('stop-opacity')).toBe('0');
+    expect(stops.at(-1)!.getAttribute('stop-opacity')).toBe('0');
+  });
+
+  it('stays faint, so text on the paper keeps its contrast', () => {
+    const svg = crinkleSvg(11, { count: 12 });
+    const dark = [...svg.matchAll(/stroke="#3c2814" stroke-opacity="([\d.]+)"/g)].map((m) => Number(m[1]));
+    expect(Math.max(...dark)).toBeLessThanOrEqual(0.13);
+  });
+
+  it('is a CSS url with no network reference', () => {
+    const u = crinkleUrl(5);
+    expect(u.startsWith('url("data:image/svg+xml,')).toBe(true);
+    expect(u).not.toMatch(/https?%3A%2F%2F(?!www\.w3\.org)/);
+  });
+});
+
+describe('packet', () => {
+  it('folds each box the same way every time, and the layers show 3-8 px out of line', () => {
+    expect(packet(4)).toEqual(packet(4));
+    expect(packet(4)).not.toEqual(packet(5));
+    for (let id = 1; id < 50; id++) {
+      const { ply, crease } = packet(id);
+      expect(ply[1]).toBeGreaterThanOrEqual(3);
+      expect(ply[4]).toBeGreaterThan(ply[1]);
+      expect(ply[4]).toBeLessThanOrEqual(8.5);
+      expect(crease.at).toBeGreaterThan(50);
+      expect(crease.at).toBeLessThan(72);
+    }
+    expect(packetVars(4)).toMatch(/--ply1-y:[\d.]+px;.*--crease-at:[\d.]+%$/);
   });
 });
