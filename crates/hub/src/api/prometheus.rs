@@ -53,7 +53,7 @@ async fn metrics(State(st): State<AppState>) -> Result<Response, Response> {
     if !enabled {
         return Err(error(StatusCode::NOT_FOUND, "disabled"));
     }
-    let hosts = spawn_snapshot(st, now_ms())
+    let hosts = spawn_snapshot(st, now_ms(), true)
         .await
         .map_err(|e| internal_in("prometheus", e))?;
     Ok(([(header::CONTENT_TYPE, CONTENT_TYPE)], render(&hosts)).into_response())

@@ -271,9 +271,10 @@ fn source_view(
     }
 }
 
-/// Every host with its collector, sources and latest figures. Blocking:
-/// call from `spawn_blocking`.
-pub(crate) fn snapshot(st: &AppState, now: i64) -> Result<Vec<HostView>, StoreError> {
+/// Every host with its collector, sources and latest figures. With
+/// `errors` false, `errors_1h` stays 0 and the log table is not read (for
+/// callers that never show it). Blocking: call from `spawn_blocking`.
+pub(crate) fn snapshot(st: &AppState, now: i64, errors: bool) -> Result<Vec<HostView>, StoreError> {
     let s = st.store.as_ref();
     let hosts = s.list_hosts()?;
     let collectors = s.list_collectors()?;
@@ -282,7 +283,11 @@ pub(crate) fn snapshot(st: &AppState, now: i64) -> Result<Vec<HostView>, StoreEr
         sources.insert(h.id.clone(), s.list_sources(&h.id)?);
     }
     let metrics = s.latest_metrics()?;
-    let errors = s.error_counts_since(now - HOUR_MS)?;
+    let errors = if errors {
+        s.error_counts_since(now - HOUR_MS)?
+    } else {
+        HashMap::new()
+    };
 
     let mut by_host: HashMap<&HostId, Vec<&CollectorRow>> = HashMap::new();
     for c in &collectors {
@@ -349,7 +354,8 @@ fn source_json(v: &SourceView) -> Value {
 
 async fn dashboard(State(st): State<AppState>) -> Result<Response, Response> {
     let now = now_ms();
-    let hosts = spawn_snapshot(st, now).await.map_err(internal)?;
+    // The UI dashboard does not show `errors_1h`: skip the log scan.
+    let hosts = spawn_snapshot(st, now, false).await.map_err(internal)?;
     let out: Vec<Value> = hosts
         .iter()
         .map(|h| {
@@ -376,8 +382,12 @@ async fn dashboard(State(st): State<AppState>) -> Result<Response, Response> {
 }
 
 /// [`snapshot`] on the blocking pool.
-pub(crate) async fn spawn_snapshot(st: AppState, now: i64) -> Result<Vec<HostView>, StoreError> {
-    spawn_blocking_resume(move || snapshot(&st, now)).await
+pub(crate) async fn spawn_snapshot(
+    st: AppState,
+    now: i64,
+    errors: bool,
+) -> Result<Vec<HostView>, StoreError> {
+    spawn_blocking_resume(move || snapshot(&st, now, errors)).await
 }
 
 /// Runs `f` on the blocking pool; a panic in `f` resumes here.

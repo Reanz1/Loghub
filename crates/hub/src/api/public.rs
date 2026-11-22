@@ -117,10 +117,10 @@ fn peak(hosts: &[HostView], pick: impl Fn(&MetricsView) -> f32) -> Option<Peak> 
 /// The hub-wide summary. Blocking: call from `spawn_blocking`.
 ///
 /// Guests are the Proxmox-linked hosts (standalone hosts have no
-/// inventory status). A container is down when its state is `exited`; a
-/// guest is down when it is `stopped`. Peaks ignore stale samples.
+/// inventory status). A container is down when its state is `exited` or
+/// `restarting`; a guest is down when it is `stopped`. Peaks ignore stale samples.
 pub(crate) fn summary(st: &AppState, now: i64) -> Result<SummaryView, StoreError> {
-    let hosts = super::dashboard::snapshot(st, now)?;
+    let hosts = super::dashboard::snapshot(st, now, true)?;
     let collectors = st.store.list_collectors()?;
     let online = collectors
         .iter()
@@ -214,7 +214,7 @@ pub(crate) async fn summary_handler(State(st): State<AppState>) -> Result<Respon
     extensions(("x-scope" = json!("read:metrics"))),
 )]
 async fn guests(State(st): State<AppState>) -> Result<Response, Response> {
-    let hosts = spawn_snapshot(st, now_ms()).await.map_err(internal)?;
+    let hosts = spawn_snapshot(st, now_ms(), true).await.map_err(internal)?;
     Ok(Json(serde_json::json!({ "guests": hosts })).into_response())
 }
 
@@ -232,7 +232,7 @@ async fn guests(State(st): State<AppState>) -> Result<Response, Response> {
     extensions(("x-scope" = json!("read:metrics"))),
 )]
 async fn guest(State(st): State<AppState>, Path(id): Path<String>) -> Result<Response, Response> {
-    let hosts = spawn_snapshot(st, now_ms()).await.map_err(internal)?;
+    let hosts = spawn_snapshot(st, now_ms(), true).await.map_err(internal)?;
     match hosts.into_iter().find(|h| h.id == id) {
         Some(h) => Ok(Json(h).into_response()),
         None => Err(error(StatusCode::NOT_FOUND, "not_found")),
@@ -252,7 +252,7 @@ async fn guest(State(st): State<AppState>, Path(id): Path<String>) -> Result<Res
     extensions(("x-scope" = json!("read:metrics"))),
 )]
 async fn containers(State(st): State<AppState>) -> Result<Response, Response> {
-    let hosts = spawn_snapshot(st, now_ms()).await.map_err(internal)?;
+    let hosts = spawn_snapshot(st, now_ms(), true).await.map_err(internal)?;
     let list: Vec<ContainerView> = hosts
         .into_iter()
         .flat_map(|h| {
