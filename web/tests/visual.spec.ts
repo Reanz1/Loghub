@@ -373,8 +373,22 @@ test('sheet: close during unfold, live lines, load older, skipped lines', async 
   await expect(more).toBeVisible({ timeout: 45_000 });
   await expect(box).toContainText(/\+\d+ more/);
   const n2 = await count();
+  // The demo keeps bursting, so a fresh "+N more" may follow the cleared one
+  // within milliseconds. Record whether the notice left the DOM at any moment
+  // after the click instead of polling for it to stay hidden.
+  await dialog.evaluate((d) => {
+    const w = window as unknown as { __moreCleared: boolean };
+    w.__moreCleared = false;
+    const seen = new MutationObserver(() => {
+      if (!d.querySelector('.sheet-more')) {
+        w.__moreCleared = true;
+        seen.disconnect();
+      }
+    });
+    seen.observe(d, { childList: true, subtree: true });
+  });
   await more.getByRole('button', { name: 'Show them' }).click();
-  await expect(more).toBeHidden();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __moreCleared: boolean }).__moreCleared)).toBe(true);
   expect(await count()).toBeGreaterThan(n2);
   await noDuplicates();
 
