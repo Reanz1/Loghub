@@ -65,10 +65,28 @@ impl SqliteStore {
             .unwrap()
     }
 
+    /// `EXPLAIN QUERY PLAN` detail lines of `sql` bound to `args`.
+    #[cfg(test)]
+    pub(crate) fn query_plan(&self, sql: &str, args: impl rusqlite::Params) -> Vec<String> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        st.query_map(args, |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+/// Error lines per source since `?1`. The planner otherwise prefers
+/// idx_log_lines_source_id for the GROUP BY and scans the whole table; the
+/// time index bounds the scan to the window.
+pub(crate) const ERROR_COUNTS_SQL: &str =
+    "SELECT source_id, COUNT(*) FROM log_lines INDEXED BY idx_log_lines_ts
+     WHERE ts_ms >= ?1 AND level <= ?2 GROUP BY source_id";
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current = self_version(conn)? as usize;
@@ -576,10 +594,7 @@ impl Store for SqliteStore {
 
     fn error_counts_since(&self, since_ms: i64) -> Result<HashMap<SourceId, u32>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT source_id, COUNT(*) FROM log_lines
-             WHERE ts_ms >= ?1 AND level <= ?2 GROUP BY source_id",
-        )?;
+        let mut st = conn.prepare(ERROR_COUNTS_SQL)?;
         let rows = st.query_map(params![since_ms, level_to_int(Level::Error)], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;

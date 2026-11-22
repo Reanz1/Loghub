@@ -105,6 +105,32 @@ fn logs_before_paginates_oldest_first() {
 }
 
 #[test]
+fn error_counts_since_uses_time_index() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
+    let err = |ts| LogLine {
+        level: Level::Error,
+        ..line("boom", ts)
+    };
+    s.insert_lines(&[
+        (sid, err(10)),
+        (sid, err(100)),
+        (sid, err(200)),
+        (sid, line("fine", 150)),
+    ])
+    .unwrap();
+    let counts = s.error_counts_since(100).unwrap();
+    assert_eq!(counts.get(&sid), Some(&2));
+
+    let plan = s
+        .query_plan(super::sqlite::ERROR_COUNTS_SQL, rusqlite::params![100, 0])
+        .join("\n");
+    assert!(plan.contains("idx_log_lines_ts"), "plan: {plan}");
+    assert!(!plan.contains("idx_log_lines_source_id"), "plan: {plan}");
+}
+
+#[test]
 fn source_exists_only_for_stored_ids() {
     let s = SqliteStore::memory().unwrap();
     let host = s.create_standalone_host("h").unwrap();
