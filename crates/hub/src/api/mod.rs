@@ -17,6 +17,7 @@ pub mod dashboard;
 pub mod logs;
 pub mod public;
 pub mod settings;
+pub mod stream;
 pub mod tokens;
 
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -37,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .merge(tokens::router())
         .merge(public::router())
         .merge(logs::router())
+        .merge(stream::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_api))
         .layer(middleware::map_response(no_store));
     Router::new()

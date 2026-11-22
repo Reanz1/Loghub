@@ -49,6 +49,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 loghub-collector = { path = "../collector" }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "__rustls-tls"] }
 tower = { workspace = true, features = ["util"] }
