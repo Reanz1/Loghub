@@ -5,7 +5,7 @@
    * component's state and is dropped when the dialog closes; the page gets a
    * copy for this visit only (ApiPage). It is never stored or logged.
    */
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { postJson } from '../../lib/api';
   import {
     EXPIRY_OPTIONS,
@@ -30,6 +30,9 @@
   let secret = $state<string | null>(null);
   let made = $state<ApiToken | null>(null);
   let copied = $state(false);
+  /** Read out by the dialog's live region, which stays in place across both steps. */
+  let announce = $state('');
+  let copyBtn = $state<HTMLButtonElement | null>(null);
 
   onMount(() => {
     dlg.showModal();
@@ -49,6 +52,11 @@
       secret = r.token;
       made = r.info;
       oncreated(r.info, r.token);
+      announce = 'Token made. You will not see this again: copy it now.';
+      // The form (and its focused button) is gone: keep keyboard and screen
+      // reader users on the ticket, at its one action.
+      await tick();
+      copyBtn?.focus();
     } catch (err) {
       error = tokenErrorText(err);
     } finally {
@@ -62,6 +70,7 @@
     try {
       await navigator.clipboard.writeText(secret);
       copied = true;
+      announce = 'Copied to the clipboard.';
     } catch {
       // Fallback: select the text so Ctrl+C works.
       const el = document.getElementById('nt-secret');
@@ -80,6 +89,7 @@
   function close() {
     secret = null;
     made = null;
+    announce = '';
     getSelection()?.removeAllRanges();
     dlg.close();
     onclose();
@@ -140,16 +150,16 @@
           <p class="ticket-for">For <strong>{made.name}</strong></p>
           <code id="nt-secret" class="ticket-secret">{secret}</code>
           <p class="ticket-meta">{made.scopes.join(' · ')} · expires {whenText(made.expires_ms, Date.now(), 'never')}</p>
-          <p class="ticket-warn"><strong>You will not see this again.</strong> Copy it now; Loghub keeps only a hash of it.</p>
+          <p class="ticket-warn" id="nt-warn"><strong>You will not see this again.</strong> Copy it now; Loghub keeps only a hash of it.</p>
           <p class="ticket-actions">
-            <button type="button" class="btn btn-primary" onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+            <button type="button" class="btn btn-primary" bind:this={copyBtn} aria-describedby="nt-warn" onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
           </p>
         </div>
         <div class="ticket-stub" aria-hidden="true"><span>No. {String(made.id).padStart(4, '0')}</span></div>
       </div>
     </div>
-    <p role="status" class="nt-status">{copied ? 'Copied to the clipboard.' : ''}</p>
     {#if error}<p role="alert" class="error">{error}</p>{/if}
     <p class="nt-actions"><button type="button" class="btn" onclick={close}>Done</button></p>
   {/if}
+  <p role="status" class="sr-only">{announce}</p>
 </dialog>

@@ -7,7 +7,7 @@
    * never stored or logged.
    */
   import { onMount } from 'svelte';
-  import { apiFetch, postJson } from '../lib/api';
+  import { ApiError, apiFetch, postJson } from '../lib/api';
   import { cleanOrigin, sortTokens, tokenErrorText, type ApiSettings, type ApiToken } from '../lib/apiTokens';
   import TokenList from '../components/api/TokenList.svelte';
   import NewTokenDialog from '../components/api/NewTokenDialog.svelte';
@@ -64,12 +64,15 @@
 
   async function revoke(t: ApiToken) {
     if (!confirm(`Revoke the token "${t.name}"? Anything using it stops working at once.`)) return;
+    let gone = true;
     try {
       await apiFetch<void>(`/api/v1/tokens/${encodeURIComponent(t.id)}`, { method: 'DELETE' });
     } catch (e) {
+      // 404: already revoked or gone, which is what was asked for.
+      gone = e instanceof ApiError && e.status === 404;
       tokError = tokenErrorText(e);
     }
-    if (justMade?.info.id === t.id) justMade = null;
+    if (gone && justMade?.info.id === t.id) justMade = null;
     now = Date.now();
     await loadTokens();
   }
@@ -115,11 +118,11 @@
       originInput = '';
       return;
     }
-    const before = setError;
     if (await save({ ...settings, allowed_origins: [...settings.allowed_origins, o] })) originInput = '';
     else {
+      // Shown under the input instead.
       originError = setError;
-      setError = before;
+      setError = null;
     }
   }
 

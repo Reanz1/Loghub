@@ -1358,10 +1358,6 @@ th {
   gap: 10px;
   margin: 18px 0 0;
 }
-.nt-status {
-  min-height: 1.45em;
-  margin: 8px 0 0;
-}
 /* the torn ticket the secret is shown on, once */
 .ticket-wrap {
   position: relative;
