@@ -5,6 +5,8 @@
 //! documentation-only wrapper types for bodies the handlers build with
 //! `json!`.
 
+use std::sync::OnceLock;
+
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
@@ -160,11 +162,14 @@ impl Modify for Security {
 )]
 struct ApiDoc;
 
-/// The document, with the version of this build.
-fn document() -> utoipa::openapi::OpenApi {
-    let mut doc = ApiDoc::openapi();
-    doc.info.version = env!("CARGO_PKG_VERSION").to_string();
-    doc
+/// The document, with the version of this build. Built once.
+fn document() -> &'static utoipa::openapi::OpenApi {
+    static DOC: OnceLock<utoipa::openapi::OpenApi> = OnceLock::new();
+    DOC.get_or_init(|| {
+        let mut doc = ApiDoc::openapi();
+        doc.info.version = env!("CARGO_PKG_VERSION").to_string();
+        doc
+    })
 }
 
 /// Public route, no auth. Mount inside the CORS layer, outside `require_api`.
