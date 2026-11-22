@@ -28,11 +28,13 @@ use tokio::sync::Semaphore;
 use crate::state::AppState;
 use crate::store;
 
+pub mod api_auth;
 pub mod ratelimit;
 pub mod scope;
 pub mod session;
 pub mod setup;
 
+pub use api_auth::{Principal, need, require_api};
 pub use session::{Session, require_session};
 
 pub const MIN_PASSWORD_CHARS: usize = 12;

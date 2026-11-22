@@ -339,6 +339,8 @@ fn api_token_revoke() {
         .unwrap();
     assert!(s.revoke_api_token(id).unwrap());
     assert!(s.api_token_by_hash(&hash).unwrap().unwrap().revoked);
+    // Only the first revoke reports a change.
+    assert!(!s.revoke_api_token(id).unwrap());
     assert!(!s.revoke_api_token(id + 100).unwrap());
 }
 

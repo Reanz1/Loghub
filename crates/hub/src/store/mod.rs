@@ -265,7 +265,7 @@ pub trait Store: Send + Sync {
     ) -> Result<i64>;
     fn api_token_by_hash(&self, hash: &[u8; 32]) -> Result<Option<ApiTokenRow>>;
     fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>>;
-    /// `false` if no token has `id`.
+    /// `false` if no token has `id` or it is already revoked.
     fn revoke_api_token(&self, id: i64) -> Result<bool>;
     fn touch_api_token(&self, id: i64, ts_ms: i64) -> Result<()>;
 }

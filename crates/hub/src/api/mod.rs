@@ -1,4 +1,5 @@
-//! HTTP API assembly. Browser routes sit behind [`require_session`]; the
+//! HTTP API assembly. Browser routes sit behind [`require_session`]; public
+//! API routes (bearer token or session) sit behind [`require_api`]; the
 //! collector ingest socket authenticates with its own bearer token. Unknown
 //! paths fall through to [`web`]. Every response carries the security
 //! headers.
@@ -7,7 +8,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use axum::{Router, middleware};
 
-use crate::auth::{self, require_session};
+use crate::auth::{self, require_api, require_session};
 use crate::state::AppState;
 use crate::{ingest, live, web};
 
@@ -15,11 +16,12 @@ pub mod collectors;
 pub mod dashboard;
 pub mod logs;
 pub mod settings;
+pub mod tokens;
 
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 /// Every hub route: auth, ingest, the session-protected API and live socket,
-/// and the web UI fallback.
+/// the public (bearer-or-session) API, and the web UI fallback.
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .merge(collectors::router())
@@ -31,10 +33,15 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             require_session,
         ));
+    let public = Router::new()
+        .merge(tokens::router())
+        .layer(middleware::from_fn_with_state(state.clone(), require_api))
+        .layer(middleware::map_response(no_store));
     Router::new()
         .merge(auth::router())
         .merge(ingest::router())
         .merge(protected)
+        .merge(public)
         .merge(web::router())
         .layer(middleware::map_response(security_headers))
         .with_state(state)

@@ -6,6 +6,7 @@ use loghub_tls::Fingerprint;
 use tokio::sync::broadcast;
 use url::Url;
 
+use crate::auth::api_auth::TokenTouches;
 use crate::auth::ratelimit::LoginLimiter;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
@@ -20,6 +21,10 @@ pub struct AppState {
     /// One-time setup code; `Some` only while no admin exists.
     pub setup_code: Arc<Mutex<Option<String>>>,
     pub limiter: Arc<LoginLimiter>,
+    /// Failed API bearer tokens, per client IP; separate from `limiter`.
+    pub api_limiter: Arc<LoginLimiter>,
+    /// Last `last_used_ms` write per API token.
+    pub api_touches: Arc<TokenTouches>,
     pub tls_fingerprint: Fingerprint,
     pub public_url: Option<Url>,
     /// Stored lines, metrics and inventory changes. Publishers never block;
@@ -53,6 +58,8 @@ impl AppState {
             secrets: Arc::new(secrets),
             setup_code: Arc::new(Mutex::new(code)),
             limiter: Arc::new(LoginLimiter::new()),
+            api_limiter: Arc::new(LoginLimiter::new()),
+            api_touches: Arc::new(TokenTouches::default()),
             tls_fingerprint,
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,

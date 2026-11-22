@@ -764,7 +764,7 @@ impl Store for SqliteStore {
 
     fn revoke_api_token(&self, id: i64) -> Result<bool> {
         Ok(self.conn().execute(
-            "UPDATE api_tokens SET revoked = 1 WHERE id = ?1",
+            "UPDATE api_tokens SET revoked = 1 WHERE id = ?1 AND revoked = 0",
             params![id],
         )? > 0)
     }
