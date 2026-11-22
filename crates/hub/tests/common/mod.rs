@@ -109,6 +109,8 @@ pub struct Req {
     pub bearer: Option<String>,
     /// Peer address for `ConnectInfo` (port 40000); `None` inserts none.
     pub ip: Option<[u8; 4]>,
+    /// Extra request headers.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Req {
@@ -122,7 +124,13 @@ impl Req {
             body: None,
             bearer: None,
             ip: Some([192, 0, 2, 1]),
+            headers: Vec::new(),
         }
+    }
+
+    pub fn header(mut self, k: &str, v: &str) -> Self {
+        self.headers.push((k.to_string(), v.to_string()));
+        self
     }
 
     pub fn host(mut self, h: &str) -> Self {
@@ -199,6 +207,9 @@ pub async fn send_request(app: &Router, req: Req) -> Resp {
     }
     if let Some(t) = &req.bearer {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    for (k, v) in &req.headers {
+        b = b.header(k, v);
     }
     let mut request = match req.body {
         Some(v) => b

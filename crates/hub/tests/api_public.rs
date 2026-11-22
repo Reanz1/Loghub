@@ -542,3 +542,324 @@ async fn history_task_records_live_metrics() {
     }
     panic!("point never recorded");
 }
+
+// ---------------------------------------------------------------------------
+// Prometheus, API settings, CORS
+
+impl Ctx {
+    /// Session `PUT /api/v1/settings/api`.
+    async fn put_api(&self, body: Value) -> common::Resp {
+        let (cookie, csrf) = seed_session(&self.state);
+        Req::new(Method::PUT, "/api/v1/settings/api")
+            .cookie(&cookie)
+            .csrf(&csrf)
+            .json(body)
+            .send(&self.app)
+            .await
+    }
+
+    async fn allow(&self, origins: &[&str]) {
+        let r = self
+            .put_api(serde_json::json!({
+                "prometheus_enabled": true,
+                "allowed_origins": origins,
+            }))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+
+    async fn get_origin(&self, uri: &str, origin: &str) -> common::Resp {
+        let t = self.token(&[Scope::ReadMetrics]);
+        Req::new(Method::GET, uri)
+            .bearer(&t)
+            .header("origin", origin)
+            .send(&self.app)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn prometheus_text_parses() {
+    let c = ctx();
+    c.fixture();
+    let host = c
+        .state
+        .store
+        .create_standalone_host("we\"ird\\name")
+        .unwrap();
+    c.state
+        .store
+        .upsert_sources(&host, &[common::source("docker:x", None)])
+        .unwrap();
+    let r = c.get("/api/v1/metrics").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.headers.get("content-type").unwrap(),
+        "text/plain; version=0.0.4"
+    );
+    assert!(r.no_store());
+    let line_re = |l: &str| {
+        let Some((head, val)) = l.rsplit_once(' ') else {
+            return false;
+        };
+        let Some((name, labels)) = head.split_once('{') else {
+            return false;
+        };
+        name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            && labels.ends_with('}')
+            && !val.is_empty()
+            && val
+                .chars()
+                .all(|c| c.is_ascii_digit() || ".eE+-".contains(c))
+    };
+    for l in r.text.lines().filter(|l| !l.starts_with('#')) {
+        assert!(line_re(l), "bad line: {l}");
+    }
+    for fam in [
+        "loghub_guest_up",
+        "loghub_guest_cpu_percent",
+        "loghub_guest_memory_percent",
+        "loghub_container_up",
+        "loghub_container_cpu_percent",
+        "loghub_container_memory_percent",
+        "loghub_collector_online",
+        "loghub_container_log_errors_last_hour",
+    ] {
+        assert!(r.text.contains(&format!("# HELP {fam} ")), "{fam}");
+        assert!(r.text.contains(&format!("# TYPE {fam} gauge")), "{fam}");
+    }
+    assert!(
+        r.text
+            .contains(r#"loghub_guest_up{guest="vm-a",kind="qemu",node="pve1"} 1"#),
+        "{}",
+        r.text
+    );
+    assert!(
+        r.text
+            .contains(r#"loghub_guest_up{guest="vm-b",kind="qemu",node="pve1"} 0"#)
+    );
+    assert!(
+        r.text.contains(
+            r#"loghub_container_log_errors_last_hour{guest="docker-main",container="api"} 1"#
+        ),
+        "{}",
+        r.text
+    );
+    assert!(r.text.contains(r#"guest="we\"ird\\name""#), "{}", r.text);
+}
+
+#[tokio::test]
+async fn prometheus_can_be_disabled() {
+    let c = ctx();
+    let r = c.get("/api/v1/metrics").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = c
+        .put_api(serde_json::json!({"prometheus_enabled": false, "allowed_origins": []}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = c.get("/api/v1/metrics").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json["error"], "disabled");
+}
+
+#[tokio::test]
+async fn api_settings_validate_origins() {
+    let c = ctx();
+    let (cookie, csrf) = seed_session(&c.state);
+    let g = Req::new(Method::GET, "/api/v1/settings/api")
+        .cookie(&cookie)
+        .send(&c.app)
+        .await;
+    assert_eq!(g.status, StatusCode::OK);
+    assert_eq!(g.json["prometheus_enabled"], true);
+    assert_eq!(g.json["allowed_origins"], serde_json::json!([]));
+    for bad in [
+        "ftp://a.example",
+        "http://a.example/path",
+        "http://a.example/",
+        "a.example",
+        "http://",
+        "http://a.example?x=1",
+        "http://u@a.example",
+        "*",
+        "",
+    ] {
+        let r = c
+            .put_api(serde_json::json!({"prometheus_enabled": true, "allowed_origins": [bad]}))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(r.json["error"], "invalid_origin", "{bad}");
+    }
+    let many: Vec<String> = (0..33).map(|i| format!("https://h{i}.example")).collect();
+    let r = c
+        .put_api(serde_json::json!({"prometheus_enabled": true, "allowed_origins": many}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c
+        .put_api(serde_json::json!({
+            "prometheus_enabled": false,
+            "allowed_origins": ["https://a.example", "http://127.0.0.1:8080"]
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let g = Req::new(Method::GET, "/api/v1/settings/api")
+        .cookie(&cookie)
+        .send(&c.app)
+        .await;
+    assert_eq!(g.json["prometheus_enabled"], false);
+    assert_eq!(
+        g.json["allowed_origins"],
+        serde_json::json!(["https://a.example", "http://127.0.0.1:8080"])
+    );
+    // Session with CSRF required; a token is not enough.
+    let t = c.token(&[Scope::Admin]);
+    let r = Req::new(Method::PUT, "/api/v1/settings/api")
+        .bearer(&t)
+        .json(serde_json::json!({"prometheus_enabled": true, "allowed_origins": []}))
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = Req::new(Method::PUT, "/api/v1/settings/api")
+        .cookie(&cookie)
+        .json(serde_json::json!({"prometheus_enabled": true, "allowed_origins": []}))
+        .send(&c.app)
+        .await;
+    assert!(r.status.is_client_error());
+    let _ = csrf;
+}
+
+#[tokio::test]
+async fn cors_allowed_origin_gets_headers() {
+    let c = ctx();
+    c.allow(&["https://widget.example"]).await;
+    for uri in [
+        "/api/v1/summary",
+        "/api/v1/guests",
+        "/api/v1/containers",
+        "/api/v1/metrics/history?guest=x",
+        "/api/v1/metrics",
+    ] {
+        let r = c.get_origin(uri, "https://widget.example").await;
+        assert_eq!(
+            r.headers.get("access-control-allow-origin").unwrap(),
+            "https://widget.example",
+            "{uri}"
+        );
+        assert_eq!(r.headers.get("vary").unwrap(), "Origin", "{uri}");
+    }
+    // Errors carry the headers too, so a widget can read them.
+    let r = Req::new(Method::GET, "/api/v1/summary")
+        .header("origin", "https://widget.example")
+        .send(&c.app)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers.contains_key("access-control-allow-origin"));
+    // Preflight carries no Authorization.
+    for uri in [
+        "/api/v1/summary",
+        "/api/v1/stream",
+        "/api/v1/sources/1/logs",
+    ] {
+        let r = Req::new(Method::OPTIONS, uri)
+            .header("origin", "https://widget.example")
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "authorization")
+            .send(&c.app)
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{uri}");
+        let h = &r.headers;
+        assert_eq!(
+            h.get("access-control-allow-origin").unwrap(),
+            "https://widget.example"
+        );
+        assert_eq!(h.get("access-control-allow-methods").unwrap(), "GET");
+        assert_eq!(
+            h.get("access-control-allow-headers").unwrap(),
+            "Authorization"
+        );
+        assert_eq!(h.get("access-control-max-age").unwrap(), "600");
+        assert_eq!(h.get("vary").unwrap(), "Origin");
+    }
+}
+
+#[tokio::test]
+async fn cors_unlisted_origin_gets_none() {
+    let c = ctx();
+    // Default: nothing allowed.
+    let r = c
+        .get_origin("/api/v1/summary", "https://widget.example")
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.headers.contains_key("access-control-allow-origin"));
+    c.allow(&["https://widget.example"]).await;
+    for o in ["https://evil.example", "http://widget.example", "null"] {
+        let r = c.get_origin("/api/v1/summary", o).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(
+            !r.headers.contains_key("access-control-allow-origin"),
+            "{o}"
+        );
+        let p = Req::new(Method::OPTIONS, "/api/v1/summary")
+            .header("origin", o)
+            .header("access-control-request-method", "GET")
+            .send(&c.app)
+            .await;
+        assert_ne!(p.status, StatusCode::NO_CONTENT, "{o}");
+        assert!(
+            !p.headers.contains_key("access-control-allow-origin"),
+            "{o}"
+        );
+    }
+    // No Origin header: no CORS headers.
+    let r = c.get("/api/v1/summary").await;
+    assert!(!r.headers.contains_key("access-control-allow-origin"));
+}
+
+#[tokio::test]
+async fn cors_never_sends_credentials() {
+    let c = ctx();
+    c.allow(&["https://widget.example"]).await;
+    let r = c
+        .get_origin("/api/v1/summary", "https://widget.example")
+        .await;
+    assert!(!r.headers.contains_key("access-control-allow-credentials"));
+    let p = Req::new(Method::OPTIONS, "/api/v1/summary")
+        .header("origin", "https://widget.example")
+        .header("access-control-request-method", "GET")
+        .send(&c.app)
+        .await;
+    assert_eq!(p.status, StatusCode::NO_CONTENT);
+    assert!(!p.headers.contains_key("access-control-allow-credentials"));
+}
+
+#[tokio::test]
+async fn cors_not_on_settings_routes() {
+    let c = ctx();
+    c.allow(&["https://widget.example"]).await;
+    let (cookie, _) = seed_session(&c.state);
+    for uri in [
+        "/api/v1/settings/api",
+        "/api/v1/tokens",
+        "/api/v1/settings/appearance",
+    ] {
+        let r = Req::new(Method::GET, uri)
+            .cookie(&cookie)
+            .header("origin", "https://widget.example")
+            .send(&c.app)
+            .await;
+        assert!(
+            !r.headers.contains_key("access-control-allow-origin"),
+            "{uri}"
+        );
+        let p = Req::new(Method::OPTIONS, uri)
+            .header("origin", "https://widget.example")
+            .header("access-control-request-method", "GET")
+            .send(&c.app)
+            .await;
+        assert_ne!(p.status, StatusCode::NO_CONTENT, "{uri}");
+        assert!(
+            !p.headers.contains_key("access-control-allow-origin"),
+            "{uri}"
+        );
+    }
+}

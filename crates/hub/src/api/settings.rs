@@ -43,6 +43,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/settings/security/strength",
             get(get_strength).put(put_strength),
         )
+        .route("/api/v1/settings/api", get(get_api).put(put_api))
         .layer(middleware::map_response(super::no_store))
 }
 
@@ -383,6 +384,95 @@ async fn put_strength(
     st.registry.kick_all();
     tracing::info!(?strength, "collector encryption strength changed");
     Ok(Json(StrengthBody { strength }).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Public API: Prometheus switch and widget CORS origins
+
+/// Setting holding [`ApiSettings`] as one JSON object.
+pub const API_SETTING: &str = "api";
+const MAX_ORIGINS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiSettings {
+    pub prometheus_enabled: bool,
+    /// Normalised `scheme://host[:port]` origins allowed to call the public
+    /// API from a browser.
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for ApiSettings {
+    fn default() -> Self {
+        ApiSettings {
+            prometheus_enabled: true,
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+/// The stored API settings; defaults when unset or unreadable. Read per
+/// request, so a change applies at once.
+pub fn stored_api(store: &dyn store::Store) -> store::Result<ApiSettings> {
+    Ok(match store.get_setting(API_SETTING)? {
+        None => ApiSettings::default(),
+        Some(v) => serde_json::from_value(v).unwrap_or_else(|_| {
+            tracing::warn!("stored api settings are malformed; using defaults");
+            ApiSettings::default()
+        }),
+    })
+}
+
+/// [`stored_api`] off the async threads.
+pub(crate) async fn load_api(st: &AppState) -> store::Result<ApiSettings> {
+    store::blocking(st.store.clone(), |s| stored_api(s)).await
+}
+
+/// `scheme://host[:port]` with scheme http or https and nothing else.
+/// Returns the normalised form (lower-case host, default port dropped).
+fn parse_origin(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !matches!(scheme, "http" | "https")
+        || rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', '\\'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    url.host_str().filter(|h| !h.is_empty())?;
+    Some(url.origin().ascii_serialization())
+}
+
+async fn get_api(State(st): State<AppState>) -> Result<Response, Response> {
+    Ok(Json(load_api(&st).await.map_err(internal)?).into_response())
+}
+
+async fn put_api(
+    State(st): State<AppState>,
+    JsonBody(body): JsonBody<ApiSettings>,
+) -> Result<Response, Response> {
+    let invalid = || error(StatusCode::BAD_REQUEST, "invalid_origin");
+    if body.allowed_origins.len() > MAX_ORIGINS {
+        return Err(invalid());
+    }
+    let mut origins: Vec<String> = Vec::new();
+    for raw in &body.allowed_origins {
+        let o = parse_origin(raw).ok_or_else(invalid)?;
+        if !origins.contains(&o) {
+            origins.push(o);
+        }
+    }
+    let new = ApiSettings {
+        prometheus_enabled: body.prometheus_enabled,
+        allowed_origins: origins,
+    };
+    let value = serde_json::to_value(&new).map_err(internal)?;
+    store::blocking(st.store.clone(), move |s| {
+        s.set_setting(API_SETTING, &value)
+    })
+    .await
+    .map_err(internal)?;
+    Ok(Json(new).into_response())
 }
 
 #[cfg(test)]

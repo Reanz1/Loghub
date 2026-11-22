@@ -13,8 +13,10 @@ use crate::state::AppState;
 use crate::{ingest, live, web};
 
 pub mod collectors;
+pub mod cors;
 pub mod dashboard;
 pub mod logs;
+pub mod prometheus;
 pub mod public;
 pub mod settings;
 pub mod stream;
@@ -34,17 +36,27 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             require_session,
         ));
-    let public = Router::new()
+    // Token management: session or token, never CORS.
+    let token_routes = Router::new()
         .merge(tokens::router())
+        .layer(middleware::from_fn_with_state(state.clone(), require_api))
+        .layer(middleware::map_response(no_store));
+    // Read API for widgets: outermost CORS layer, so a preflight (which has
+    // no Authorization header) is answered before `require_api`. Add new
+    // widget-readable routes to this group.
+    let public = Router::new()
         .merge(public::router())
         .merge(logs::router())
         .merge(stream::router())
+        .merge(prometheus::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_api))
-        .layer(middleware::map_response(no_store));
+        .layer(middleware::map_response(no_store))
+        .layer(middleware::from_fn_with_state(state.clone(), cors::cors));
     Router::new()
         .merge(auth::router())
         .merge(ingest::router())
         .merge(protected)
+        .merge(token_routes)
         .merge(public)
         .merge(web::router())
         .layer(middleware::map_response(security_headers))
