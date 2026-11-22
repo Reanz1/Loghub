@@ -13,6 +13,7 @@
   import TokenList from '../components/api/TokenList.svelte';
   import NewTokenDialog from '../components/api/NewTokenDialog.svelte';
   import Examples from '../components/api/Examples.svelte';
+  import { exampleToken } from '../lib/examples';
   import ApiDocs from '../components/api/ApiDocs.svelte';
 
   let tokens = $state<ApiToken[]>([]);
@@ -31,8 +32,8 @@
   let saving = $state(false);
 
   const sorted = $derived(sortTokens(tokens, now));
-  /** The examples read the summary and metrics: only a token that may do so goes into them. */
-  const fits = $derived(!!justMade && justMade.info.scopes.some((s) => s === 'read:metrics' || s === 'admin'));
+  /** Only a token limited to read:metrics goes into the examples (they end up in dashboard configs). */
+  const exToken = $derived(justMade ? exampleToken({ scopes: justMade.info.scopes, secret: justMade.secret }) : null);
 
   async function loadTokens() {
     try {
@@ -205,9 +206,9 @@
 
   <Examples
     hubUrl={location.origin}
-    token={fits ? justMade!.secret : null}
-    tokenName={fits ? justMade!.info.name : null}
-    tokenUnfit={!!justMade && !fits}
+    token={exToken}
+    tokenName={exToken ? justMade!.info.name : null}
+    tokenUnfit={!!justMade && !exToken}
   />
 
   <ApiDocs />

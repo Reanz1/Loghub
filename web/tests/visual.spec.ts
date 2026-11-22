@@ -840,6 +840,7 @@ test('api page: tokens, docs, try it, examples', async ({ page, context, playwri
   // browser logs that 400 as a console error; it is expected here.
   const history = card('/api/v1/metrics/history');
   await history.locator('summary').click();
+  await expect(history.locator('.op-desc')).toContainText('one guest or one source, oldest first.');
   await history.getByRole('button', { name: 'Try it' }).click();
   await expect(history.locator('[data-try-result]')).toContainText('HTTP 400 Bad Request');
   await expect(history.locator('.receipt-body')).toContainText('"error"');
@@ -904,6 +905,22 @@ test('api page: tokens, docs, try it, examples', async ({ page, context, playwri
   ]);
   await contrast(page, '.api-examples');
   await contrast(page, '.api-docs');
+
+  // A broader token never goes into the examples.
+  await page.getByRole('button', { name: 'New token' }).click();
+  const broad = `Broad ${Date.now()}`;
+  await dlg.getByLabel('Name').fill(broad);
+  await dlg.getByRole('checkbox', { name: /read:logs/ }).check();
+  await dlg.getByRole('button', { name: 'Make token' }).click();
+  const broadSecret = ((await dlg.locator('#nt-secret').textContent()) ?? '').trim();
+  expect(broadSecret).toMatch(/^lht_/);
+  await dlg.getByRole('button', { name: 'Done' }).click();
+  await expect(ex.locator('.ex-intro')).toContainText('Widgets only need read:metrics — make a separate token for them.');
+  await expect(ex).not.toContainText(broadSecret);
+  await expect(ex.getByRole('tabpanel')).toContainText('YOUR_TOKEN');
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('button', { name: `Revoke ${broad}` }).click();
+  await expect(page.getByRole('button', { name: `Revoke ${broad}` })).toHaveCount(0);
 
   // Revoked, the token is refused at once.
   page.once('dialog', (d) => void d.accept());

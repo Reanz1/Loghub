@@ -22,6 +22,15 @@ export interface ExampleInput {
   token?: string | null;
 }
 
+/**
+ * The secret to put in the examples: only a token whose scopes are exactly
+ * `read:metrics`. A broader one (admin, read:logs) must not end up pasted
+ * into a dashboard's config; the examples keep the placeholder instead.
+ */
+export function exampleToken(made: { scopes: readonly string[]; secret: string } | null): string | null {
+  return made && made.scopes.length === 1 && made.scopes[0] === 'read:metrics' ? made.secret : null;
+}
+
 export interface ExampleBlock {
   /** File name or what the block is, e.g. `configuration.yaml`. */
   title: string;
@@ -55,14 +64,15 @@ const lines = (...l: string[]) => l.join('\n') + '\n';
 
 export function homeAssistantYaml(i: ExampleInput): string {
   const { hub } = parts(i);
-  const sensor = (name: string, id: string, template: string, pct = false) => [
+  const sensor = (name: string, id: string, template: string, peak?: string) => [
     `      - name: "${name}"`,
     `        unique_id: ${id}`,
+    // A peak is null while no host reports fresh figures: unavailable, not 0.
+    ...(peak ? [`        availability: "{{ value_json.${peak} is not none }}"`] : []),
     `        value_template: "${template}"`,
-    ...(pct ? ['        unit_of_measurement: "%"'] : []),
+    ...(peak ? ['        unit_of_measurement: "%"'] : []),
     '        state_class: measurement',
   ];
-  const peak = (k: string) => `{{ value_json.${k}.pct if value_json.${k} else 0 }}`;
   return lines(
     '# configuration.yaml: Loghub sensors (RESTful integration).',
     `# ${SCOPE_LINE} The Authorization value comes from secrets.yaml.`,
@@ -78,8 +88,8 @@ export function homeAssistantYaml(i: ExampleInput): string {
     '    sensor:',
     ...sensor('Loghub running guests', 'loghub_guests_running', '{{ value_json.guests.running }}'),
     ...sensor('Loghub containers down', 'loghub_containers_down', '{{ value_json.containers.down }}'),
-    ...sensor('Loghub highest CPU', 'loghub_cpu_max', peak('cpu_max'), true),
-    ...sensor('Loghub highest RAM', 'loghub_mem_max', peak('mem_max'), true),
+    ...sensor('Loghub highest CPU', 'loghub_cpu_max', '{{ value_json.cpu_max.pct }}', 'cpu_max'),
+    ...sensor('Loghub highest RAM', 'loghub_mem_max', '{{ value_json.mem_max.pct }}', 'mem_max'),
     ...sensor('Loghub errors last hour', 'loghub_errors_1h', '{{ value_json.errors_1h }}'),
   );
 }
@@ -89,15 +99,32 @@ export function homeAssistantSecrets(i: ExampleInput): string {
   return lines(`# secrets.yaml, next to configuration.yaml. ${SCOPE_LINE}`, `loghub_auth: "Bearer ${token}"`);
 }
 
-const MAPPINGS: [field: string, label: string, format: string][] = [
-  ['guests.running', 'Running guests', 'number'],
-  ['containers.down', 'Containers down', 'number'],
-  ['cpu_max.pct', 'Highest CPU', 'percent'],
-  ['mem_max.pct', 'Highest RAM', 'percent'],
-  ['errors_1h', 'Errors last hour', 'number'],
+const MAPPINGS: [field: string, label: string, peak: boolean][] = [
+  ['guests.running', 'Running guests', false],
+  ['containers.down', 'Containers down', false],
+  ['cpu_max.pct', 'Highest CPU', true],
+  ['mem_max.pct', 'Highest RAM', true],
+  ['errors_1h', 'Errors last hour', false],
 ];
+/**
+ * customapi mappings (Homepage; Dashy's widget takes the same). A peak is
+ * null while no host reports fresh figures, and `format: percent` would show
+ * that as "NaN%", so peaks are text with a "%" suffix and null remapped to "-".
+ */
 const mappings = (pad: string) =>
-  MAPPINGS.flatMap(([f, l, fmt]) => [`${pad}- field: ${f}`, `${pad}  label: ${l}`, `${pad}  format: ${fmt}`]);
+  MAPPINGS.flatMap(([f, l, peak]) =>
+    peak
+      ? [
+          `${pad}- field: ${f}`,
+          `${pad}  label: ${l}`,
+          `${pad}  format: text`,
+          `${pad}  suffix: "%"`,
+          `${pad}  remap:`,
+          `${pad}    - value: null`,
+          `${pad}      to: "-"`,
+        ]
+      : [`${pad}- field: ${f}`, `${pad}  label: ${l}`, `${pad}  format: number`],
+  );
 
 export function homepageYaml(i: ExampleInput): string {
   const { hub, token } = parts(i);

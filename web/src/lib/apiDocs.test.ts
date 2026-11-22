@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   firstSentence,
+  opText,
   groupOperations,
   inlineCode,
   parseSse,
@@ -192,5 +193,28 @@ describe('statusText', () => {
     expect(statusText(400)).toBe('Bad Request');
     expect(statusText(403)).toBe('Forbidden');
     expect(statusText(599)).toBe('');
+  });
+});
+
+describe('opText', () => {
+  it('splits a description into its title and the rest', () => {
+    expect(opText('', 'Counts and peaks. Required scope: read:metrics.')).toEqual({
+      title: 'Counts and peaks.',
+      rest: 'Required scope: read:metrics.',
+    });
+  });
+
+  it('keeps the whole description when the summary is not its start', () => {
+    // utoipa takes the summary from the doc comment's first line, which can
+    // stop part way through the description's first sentence.
+    const summary = 'Up to one hour of CPU/RAM points for one guest or one source.';
+    const description = 'Up to one hour of CPU/RAM points for one guest or one source, oldest first. Required scope: read:metrics.';
+    expect(opText(summary, description)).toEqual({ title: summary, rest: description });
+  });
+
+  it('drops a description that only repeats the summary', () => {
+    expect(opText('Summary.', 'Summary.')).toEqual({ title: 'Summary.', rest: '' });
+    expect(opText('Summary.', 'Summary. More.')).toEqual({ title: 'Summary.', rest: 'More.' });
+    expect(opText('Summary.', '')).toEqual({ title: 'Summary.', rest: '' });
   });
 });

@@ -84,10 +84,18 @@ sections:
               format: number
             - field: cpu_max.pct
               label: Highest CPU
-              format: percent
+              format: text
+              suffix: "%"
+              remap:
+                - value: null
+                  to: "-"
             - field: mem_max.pct
               label: Highest RAM
-              format: percent
+              format: text
+              suffix: "%"
+              remap:
+                - value: null
+                  to: "-"
             - field: errors_1h
               label: Errors last hour
               format: number
@@ -117,12 +125,14 @@ rest:
         state_class: measurement
       - name: "Loghub highest CPU"
         unique_id: loghub_cpu_max
-        value_template: "{{ value_json.cpu_max.pct if value_json.cpu_max else 0 }}"
+        availability: "{{ value_json.cpu_max is not none }}"
+        value_template: "{{ value_json.cpu_max.pct }}"
         unit_of_measurement: "%"
         state_class: measurement
       - name: "Loghub highest RAM"
         unique_id: loghub_mem_max
-        value_template: "{{ value_json.mem_max.pct if value_json.mem_max else 0 }}"
+        availability: "{{ value_json.mem_max is not none }}"
+        value_template: "{{ value_json.mem_max.pct }}"
         unit_of_measurement: "%"
         state_class: measurement
       - name: "Loghub errors last hour"
@@ -165,10 +175,18 @@ exports[`buildExamples > matches the snapshots > homepage · services.yaml 1`] =
               format: number
             - field: cpu_max.pct
               label: Highest CPU
-              format: percent
+              format: text
+              suffix: "%"
+              remap:
+                - value: null
+                  to: "-"
             - field: mem_max.pct
               label: Highest RAM
-              format: percent
+              format: text
+              suffix: "%"
+              remap:
+                - value: null
+                  to: "-"
             - field: errors_1h
               label: Errors last hour
               format: number

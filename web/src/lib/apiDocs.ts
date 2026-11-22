@@ -264,3 +264,15 @@ const STATUS: Record<number, string> = {
 };
 /** The reason phrase (HTTP/2 responses carry none of their own). */
 export const statusText = (code: number): string => STATUS[code] ?? '';
+
+/**
+ * An operation's card text: a title (the summary, else the description's
+ * first sentence) and the rest of the description. utoipa takes the summary
+ * from the doc comment's first line, which need not be a prefix of the
+ * description; then the whole description is the rest.
+ */
+export function opText(summary: string, description: string): { title: string; rest: string } {
+  const title = summary || firstSentence(description);
+  if (!description || description === title) return { title, rest: '' };
+  return { title, rest: description.startsWith(title) ? description.slice(title.length).trim() : description };
+}

@@ -10,7 +10,7 @@
    */
   import { onDestroy } from 'svelte';
   import { apiResponse } from '../../lib/api';
-  import { firstSentence, inlineCode, parseSse, prettyBody, statusText, tryUrl, type Operation, type SseEvent } from '../../lib/apiDocs';
+  import { inlineCode, opText, parseSse, prettyBody, statusText, tryUrl, type Operation, type SseEvent } from '../../lib/apiDocs';
 
   let { op }: { op: Operation } = $props();
 
@@ -24,8 +24,9 @@
   const STREAM_WAIT_MS = 20_000;
 
   const domId = $derived(`op-${op.id.replace(/[^A-Za-z0-9_-]/g, '-')}`);
-  const title = $derived(op.summary || firstSentence(op.description));
-  const rest = $derived(op.description && op.description !== title ? op.description.slice(title.length).trim() : '');
+  const text_ = $derived(opText(op.summary, op.description));
+  const title = $derived(text_.title);
+  const rest = $derived(text_.rest);
   const methodClass = $derived(`method-${op.method.toLowerCase()}`);
   const scopeClass = $derived(op.scope ? `scope-${op.scope.replace(/[^a-z]+/g, '-')}` : '');
 

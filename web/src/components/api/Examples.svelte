@@ -68,8 +68,8 @@
     {#if token}
       These carry the token you just made{tokenName ? `, “${tokenName}”` : ''}. It is gone from this page when you leave it.
     {:else if tokenUnfit}
-      The token you just made has no <code>read:metrics</code>, so these show <code>{TOKEN_PLACEHOLDER}</code>: put a
-      token with <code>read:metrics</code> in its place.
+      Widgets only need <code>read:metrics</code> — make a separate token for them. These show
+      <code>{TOKEN_PLACEHOLDER}</code> instead of the token you just made.
     {:else}
       Put a token with <code>read:metrics</code> in place of <code>{TOKEN_PLACEHOLDER}</code>, or make one above and these
       fill it in.

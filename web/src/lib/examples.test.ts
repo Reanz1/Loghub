@@ -4,6 +4,7 @@ import {
   TOKEN_PLACEHOLDER,
   browserFetchJs,
   buildExamples,
+  exampleToken,
   dashyYaml,
   glanceYaml,
   homeAssistantSecrets,
@@ -124,6 +125,29 @@ describe('examples: YAML shape', () => {
     expect(homeAssistantSecrets({ hubUrl, token: TOKEN })).toContain(`loghub_auth: "Bearer ${TOKEN}"`);
   });
 
+  it('Home Assistant: the peaks are unavailable, not 0, when no host reports', () => {
+    const y = homeAssistantYaml(input);
+    expect(yamlShape(y).paths).toContain('rest.-.sensor.-.availability');
+    expect(y).toContain('availability: "{{ value_json.cpu_max is not none }}"');
+    expect(y).toContain('availability: "{{ value_json.mem_max is not none }}"');
+    expect(y).toContain('value_template: "{{ value_json.cpu_max.pct }}"');
+  });
+
+  it('Homepage and Dashy: a missing peak shows a dash, not NaN%', () => {
+    // Homepage's getValue gives null for cpu_max.pct when cpu_max is null, and
+    // its percent format turns null into "NaN%"; text + remap + suffix does not.
+    for (const y of [homepageYaml(input), dashyYaml(input)]) {
+      expect(y).not.toContain('format: percent');
+      for (const f of ['cpu_max.pct', 'mem_max.pct']) {
+        const at = y.indexOf(`- field: ${f}\n`);
+        const item = y.slice(at, y.indexOf('- field:', at + 1));
+        expect(item).toContain('format: text');
+        expect(item).toContain('suffix: "%"');
+        expect(item).toMatch(/remap:\n\s+- value: null\n\s+to: "-"/);
+      }
+    }
+  });
+
   it('Homepage: a customapi widget with the five mappings, all shown', () => {
     const y = homepageYaml(input);
     const { paths } = yamlShape(y);
@@ -193,6 +217,17 @@ describe('examples: scripts', () => {
     const js = browserFetchJs(input);
     expect(js).toContain("fetch('https://192.0.2.10:8443/api/v1/summary'");
     expect(js).toContain(`Authorization: 'Bearer ${TOKEN_PLACEHOLDER}'`);
+  });
+});
+
+describe('exampleToken', () => {
+  it('fills in only a token that can read metrics and nothing else', () => {
+    expect(exampleToken(null)).toBeNull();
+    expect(exampleToken({ scopes: ['read:metrics'], secret: TOKEN })).toBe(TOKEN);
+    expect(exampleToken({ scopes: ['admin'], secret: TOKEN })).toBeNull();
+    expect(exampleToken({ scopes: ['read:metrics', 'read:logs'], secret: TOKEN })).toBeNull();
+    expect(exampleToken({ scopes: ['read:logs'], secret: TOKEN })).toBeNull();
+    expect(exampleToken({ scopes: [], secret: TOKEN })).toBeNull();
   });
 });
 
