@@ -1,0 +1,10 @@
+[package]
+name = "loghub-mask"
+description = "Secret masking engine shared by the Loghub hub and collector"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+loghub-proto = { path = "../proto" }
+regex.workspace = true

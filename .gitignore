@@ -1,0 +1,8 @@
+target/
+node_modules/
+web/dist/
+*.db*
+.superpowers/
+web/test-results/
+web/tests/__screenshots__/
+.taste-skill/

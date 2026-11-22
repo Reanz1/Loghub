@@ -1,0 +1,47 @@
+[Unit]
+Description=Loghub collector (container logs and CPU/RAM stats to the hub)
+Documentation=https://github.com/loghub/loghub
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=loghub-collector
+Group=loghub-collector
+# docker and systemd-journal are added by install.sh when those groups exist.
+ExecStart=/usr/local/bin/loghub-collector run --config /etc/loghub/collector.toml
+Restart=on-failure
+RestartSec=5
+# 2 = bad config, 3 = hub rejected the token: retrying cannot help.
+RestartPreventExitStatus=2 3
+
+# State (log cursors, outbox) lives here; it is the only writable path.
+StateDirectory=loghub-collector
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/loghub-collector
+
+# Hardening. The Docker socket is in /run, which ProtectSystem=strict keeps
+# readable; no DynamicUser, so the socket group membership stays stable.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+UMask=0077
+# Hard ceiling: the offline buffer is 50 MiB; this caps everything else too.
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

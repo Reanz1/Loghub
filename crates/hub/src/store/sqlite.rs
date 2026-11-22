@@ -1,0 +1,722 @@
+//! SQLite implementation of [`Store`]. One connection behind a mutex; all SQL
+//! uses bound parameters.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use crate::now_ms;
+use loghub_proto::{
+    ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
+};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+
+use super::{
+    AdminRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample, LatestMetrics,
+    Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId, SourceRow, SourceSample, Store,
+    StoreError, StoredLine,
+};
+
+/// Index + 1 is the `user_version` after applying the entry.
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_init.sql"),
+    include_str!("migrations/002_log_retention.sql"),
+];
+/// Rows deleted per statement by `prune_logs_before`, so the connection
+/// lock is released between batches and ingest keeps flowing.
+const PRUNE_BATCH: i64 = 5000;
+
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn user_version(&self) -> Result<u32> {
+        Ok(self
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// Row count of `table` (a fixed name from a test).
+    #[cfg(test)]
+    pub(crate) fn count_rows(&self, table: &str) -> i64 {
+        self.conn()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current = self_version(conn)? as usize;
+    if current > MIGRATIONS.len() {
+        return Err(StoreError::Corrupt(format!(
+            "database schema version {current} is newer than supported {}",
+            MIGRATIONS.len()
+        )));
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Map unique/primary-key violations to `AlreadyExists`.
+fn map_unique(e: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(f, _) = &e
+        && f.code == ErrorCode::ConstraintViolation
+        && matches!(
+            f.extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+        )
+    {
+        return StoreError::AlreadyExists;
+    }
+    StoreError::Sqlite(e)
+}
+
+fn enum_str<T: serde::Serialize>(v: &T) -> Result<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(StoreError::Corrupt(format!("enum not a string: {other}"))),
+    }
+}
+
+fn enum_from<T: serde::de::DeserializeOwned>(s: String) -> Result<T> {
+    Ok(serde_json::from_value(serde_json::Value::String(s))?)
+}
+
+fn level_to_int(l: Level) -> i64 {
+    match l {
+        Level::Error => 0,
+        Level::Warn => 1,
+        Level::Info => 2,
+        Level::Debug => 3,
+        Level::Unknown => 4,
+    }
+}
+
+fn level_from_int(i: i64) -> Result<Level> {
+    Ok(match i {
+        0 => Level::Error,
+        1 => Level::Warn,
+        2 => Level::Info,
+        3 => Level::Debug,
+        4 => Level::Unknown,
+        _ => return Err(StoreError::Corrupt(format!("bad level {i}"))),
+    })
+}
+
+fn stream_to_int(s: Stream) -> i64 {
+    match s {
+        Stream::Stdout => 0,
+        Stream::Stderr => 1,
+        Stream::Journal => 2,
+        Stream::File => 3,
+    }
+}
+
+fn stream_from_int(i: i64) -> Result<Stream> {
+    Ok(match i {
+        0 => Stream::Stdout,
+        1 => Stream::Stderr,
+        2 => Stream::Journal,
+        3 => Stream::File,
+        _ => return Err(StoreError::Corrupt(format!("bad stream {i}"))),
+    })
+}
+
+fn origin_to_int(o: Origin) -> i64 {
+    match o {
+        Origin::Collector => 0,
+        Origin::Proxmox => 1,
+    }
+}
+
+fn host_row(r: &Row<'_>) -> rusqlite::Result<HostRow> {
+    Ok(HostRow {
+        id: HostId(r.get(0)?),
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        proxmox_node: r.get(3)?,
+        proxmox_vmid: r.get(4)?,
+        status: r.get(5)?,
+        color_tag: r.get(6)?,
+    })
+}
+
+const COLLECTOR_COLS: &str = "id, host_id, created_ms, last_seen_ms, version, cipher";
+
+fn collector_row(r: &Row<'_>) -> rusqlite::Result<CollectorRow> {
+    Ok(CollectorRow {
+        id: CollectorId(r.get(0)?),
+        host_id: HostId(r.get(1)?),
+        created_ms: r.get(2)?,
+        last_seen_ms: r.get(3)?,
+        version: r.get(4)?,
+        cipher: r.get(5)?,
+    })
+}
+
+struct RawSource {
+    id: i64,
+    key: String,
+    name: String,
+    kind: String,
+    stack: Option<String>,
+    logs_available: bool,
+    unavailable_reason: Option<String>,
+    state: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_latest(
+    tx: &rusqlite::Transaction<'_>,
+    owner_kind: &str,
+    owner_id: &str,
+    origin: Origin,
+    ts_ms: i64,
+    cpu: f32,
+    mem: f32,
+    cpu_docker: Option<f32>,
+) -> rusqlite::Result<()> {
+    // Ignore out-of-order samples older than what is stored.
+    tx.execute(
+        "INSERT INTO metric_latest (owner_kind, owner_id, origin, ts_ms, cpu_pct, mem_pct, cpu_docker_pct)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (owner_kind, owner_id, origin) DO UPDATE SET
+           ts_ms = excluded.ts_ms, cpu_pct = excluded.cpu_pct,
+           mem_pct = excluded.mem_pct, cpu_docker_pct = excluded.cpu_docker_pct
+         WHERE excluded.ts_ms >= metric_latest.ts_ms",
+        params![
+            owner_kind,
+            owner_id,
+            origin_to_int(origin),
+            ts_ms,
+            f64::from(cpu),
+            f64::from(mem),
+            cpu_docker.map(f64::from)
+        ],
+    )?;
+    Ok(())
+}
+
+impl Store for SqliteStore {
+    fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for g in guests {
+            let kind = match g.kind {
+                GuestKind::Qemu => "qemu",
+                GuestKind::Lxc => "lxc",
+            };
+            tx.execute(
+                "INSERT INTO hosts (id, name, kind, proxmox_node, proxmox_vmid, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (proxmox_node, proxmox_vmid) DO UPDATE SET
+                   name = excluded.name, kind = excluded.kind, status = excluded.status",
+                params![new_id(), g.name, kind, g.node, g.vmid, g.status],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn create_standalone_host(&self, name: &str) -> Result<HostId> {
+        let id = new_id();
+        self.conn().execute(
+            "INSERT INTO hosts (id, name, kind) VALUES (?1, ?2, 'standalone')",
+            params![id, name],
+        )?;
+        Ok(HostId(id))
+    }
+
+    fn list_hosts(&self) -> Result<Vec<HostRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, name, kind, proxmox_node, proxmox_vmid, status, color_tag
+             FROM hosts ORDER BY name, id",
+        )?;
+        let rows = st
+            .query_map([], host_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    fn create_collector(&self, host: &HostId, token_hash: &[u8; 32]) -> Result<CollectorId> {
+        let id = new_id();
+        self.conn()
+            .execute(
+                "INSERT INTO collectors (id, host_id, token_hash, created_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![id, host.0, token_hash.as_slice(), now_ms()],
+            )
+            .map_err(map_unique)?;
+        Ok(CollectorId(id))
+    }
+
+    fn collector_by_token(&self, hash: &[u8; 32]) -> Result<Option<CollectorRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {COLLECTOR_COLS} FROM collectors WHERE token_hash = ?1"),
+                params![hash.as_slice()],
+                collector_row,
+            )
+            .optional()?)
+    }
+
+    fn touch_collector(
+        &self,
+        id: &CollectorId,
+        version: &str,
+        cipher: &str,
+        ts_ms: i64,
+    ) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE collectors SET version = ?2, cipher = ?3, last_seen_ms = ?4 WHERE id = ?1",
+            params![id.0, version, cipher, ts_ms],
+        )?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn list_collectors(&self) -> Result<Vec<CollectorRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {COLLECTOR_COLS} FROM collectors ORDER BY created_ms, id"
+        ))?;
+        let rows = st
+            .query_map([], collector_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    fn delete_collector(&self, id: &CollectorId) -> Result<()> {
+        let n = self
+            .conn()
+            .execute("DELETE FROM collectors WHERE id = ?1", params![id.0])?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn upsert_sources(
+        &self,
+        host: &HostId,
+        sources: &[SourceInfo],
+    ) -> Result<Vec<(String, SourceId)>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut out = Vec::with_capacity(sources.len());
+        for s in sources {
+            let id: i64 = tx.query_row(
+                "INSERT INTO sources (host_id, key, name, kind, stack, logs_available, unavailable_reason, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (host_id, key) DO UPDATE SET
+                   name = excluded.name, stack = excluded.stack, state = excluded.state,
+                   logs_available = excluded.logs_available,
+                   unavailable_reason = excluded.unavailable_reason
+                 RETURNING id",
+                params![
+                    host.0,
+                    s.key,
+                    s.name,
+                    enum_str(&s.kind)?,
+                    s.stack,
+                    s.logs_available,
+                    s.unavailable_reason,
+                    enum_str(&s.state)?
+                ],
+                |r| r.get(0),
+            )?;
+            out.push((s.key.clone(), SourceId(id)));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn source_exists(&self, id: SourceId) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM sources WHERE id = ?1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, key, name, kind, stack, logs_available, unavailable_reason, state
+             FROM sources WHERE host_id = ?1 ORDER BY id",
+        )?;
+        let raw: Vec<RawSource> = st
+            .query_map(params![host.0], |r| {
+                Ok(RawSource {
+                    id: r.get(0)?,
+                    key: r.get(1)?,
+                    name: r.get(2)?,
+                    kind: r.get(3)?,
+                    stack: r.get(4)?,
+                    logs_available: r.get(5)?,
+                    unavailable_reason: r.get(6)?,
+                    state: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        raw.into_iter()
+            .map(|r| {
+                Ok(SourceRow {
+                    id: SourceId(r.id),
+                    info: SourceInfo {
+                        key: r.key,
+                        name: r.name,
+                        kind: enum_from::<SourceKind>(r.kind)?,
+                        stack: r.stack,
+                        logs_available: r.logs_available,
+                        unavailable_reason: r.unavailable_reason,
+                        state: enum_from::<SourceState>(r.state)?,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn insert_lines(&self, lines: &[(SourceId, LogLine)]) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut ids = Vec::with_capacity(lines.len());
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO log_lines (source_id, ts_ms, level, stream, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (sid, l) in lines {
+                st.execute(params![
+                    sid.0,
+                    l.ts_ms,
+                    level_to_int(l.level),
+                    stream_to_int(l.stream),
+                    l.text
+                ])?;
+                ids.push(tx.last_insert_rowid());
+            }
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    fn logs_before(
+        &self,
+        source: SourceId,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<StoredLine>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, source_id, ts_ms, level, stream, text FROM log_lines
+             WHERE source_id = ?1 AND (?2 IS NULL OR id < ?2)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let raw: Vec<(i64, i64, i64, i64, i64, String)> = st
+            .query_map(params![source.0, before, limit], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = raw
+            .into_iter()
+            .map(|(id, sid, ts_ms, level, stream, text)| {
+                Ok(StoredLine {
+                    id,
+                    source_id: SourceId(sid),
+                    ts_ms,
+                    level: level_from_int(level)?,
+                    stream: stream_from_int(stream)?,
+                    text,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    fn prune_logs_before(&self, cutoff_ms: i64) -> Result<u64> {
+        let mut total = 0u64;
+        loop {
+            let n = self.conn().execute(
+                "DELETE FROM log_lines WHERE id IN
+                   (SELECT id FROM log_lines WHERE ts_ms < ?1 LIMIT ?2)",
+                params![cutoff_ms, PRUNE_BATCH],
+            )?;
+            total += n as u64;
+            if (n as i64) < PRUNE_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
+    fn mark_missing_guests_removed(&self, present: &[(String, u32)]) -> Result<u64> {
+        let present: std::collections::HashSet<(&str, u32)> =
+            present.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let linked: Vec<(String, String, u32)> = {
+            let mut st = tx.prepare(
+                "SELECT id, proxmox_node, proxmox_vmid FROM hosts
+                 WHERE proxmox_node IS NOT NULL AND proxmox_vmid IS NOT NULL
+                   AND status <> 'removed'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut n = 0u64;
+        for (id, node, vmid) in linked {
+            if !present.contains(&(node.as_str(), vmid)) {
+                tx.execute(
+                    "UPDATE hosts SET status = 'removed' WHERE id = ?1",
+                    params![id],
+                )?;
+                n += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    fn record_metrics(
+        &self,
+        host: &HostId,
+        origin: Origin,
+        m: &HostMetrics,
+        containers: &[(SourceId, ContainerMetrics)],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        upsert_latest(
+            &tx, "host", &host.0, origin, m.ts_ms, m.cpu_pct, m.mem_pct, None,
+        )?;
+        for (sid, c) in containers {
+            let owner = sid.0.to_string();
+            upsert_latest(
+                &tx,
+                "source",
+                &owner,
+                origin,
+                c.ts_ms,
+                c.cpu_pct,
+                c.mem_pct,
+                Some(c.cpu_docker_pct),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn latest_metrics(&self) -> Result<LatestMetrics> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT owner_kind, owner_id, origin, ts_ms, cpu_pct, mem_pct, cpu_docker_pct
+             FROM metric_latest",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+            ))
+        })?;
+        let mut out = LatestMetrics::default();
+        for row in rows {
+            let (kind, owner, origin, ts_ms, cpu, mem, docker) = row?;
+            #[allow(clippy::cast_possible_truncation)]
+            let (cpu, mem, docker) = (cpu as f32, mem as f32, docker.map(|d| d as f32));
+            match kind.as_str() {
+                "host" => {
+                    let e: &mut PerOrigin<HostSample> = out.hosts.entry(HostId(owner)).or_default();
+                    let s = HostSample {
+                        ts_ms,
+                        cpu_pct: cpu,
+                        mem_pct: mem,
+                    };
+                    if origin == 0 {
+                        e.collector = Some(s)
+                    } else {
+                        e.proxmox = Some(s)
+                    }
+                }
+                "source" => {
+                    let id = owner
+                        .parse::<i64>()
+                        .map_err(|_| StoreError::Corrupt(format!("bad source owner {owner}")))?;
+                    let e: &mut PerOrigin<SourceSample> =
+                        out.sources.entry(SourceId(id)).or_default();
+                    let s = SourceSample {
+                        ts_ms,
+                        cpu_pct: cpu,
+                        cpu_docker_pct: docker.unwrap_or(0.0),
+                        mem_pct: mem,
+                    };
+                    if origin == 0 {
+                        e.collector = Some(s)
+                    } else {
+                        e.proxmox = Some(s)
+                    }
+                }
+                other => return Err(StoreError::Corrupt(format!("bad owner_kind {other}"))),
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+            .transpose()
+    }
+
+    fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        self.conn().execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+            params![key, json],
+        )?;
+        Ok(())
+    }
+
+    fn admin(&self) -> Result<Option<AdminRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT username, password_hash FROM admin WHERE id = 1",
+                [],
+                |r| {
+                    Ok(AdminRow {
+                        username: r.get(0)?,
+                        password_hash: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn create_admin(&self, username: &str, password_hash: &str) -> Result<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO admin (id, username, password_hash) VALUES (1, ?1, ?2)",
+                params![username, password_hash],
+            )
+            .map_err(map_unique)?;
+        Ok(())
+    }
+
+    fn create_session(&self, s: &SessionRow) -> Result<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO sessions (id_hash, csrf, created_ms, expires_ms, last_seen_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    s.id_hash.as_slice(),
+                    s.csrf,
+                    s.created_ms,
+                    s.expires_ms,
+                    s.last_seen_ms
+                ],
+            )
+            .map_err(map_unique)?;
+        Ok(())
+    }
+
+    fn session(&self, id_hash: &[u8; 32]) -> Result<Option<SessionRow>> {
+        let raw: Option<(Vec<u8>, String, i64, i64, i64)> = self
+            .conn()
+            .query_row(
+                "SELECT id_hash, csrf, created_ms, expires_ms, last_seen_ms
+                 FROM sessions WHERE id_hash = ?1",
+                params![id_hash.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        raw.map(|(h, csrf, created_ms, expires_ms, last_seen_ms)| {
+            Ok(SessionRow {
+                id_hash: h
+                    .try_into()
+                    .map_err(|_| StoreError::Corrupt("session id_hash not 32 bytes".into()))?,
+                csrf,
+                created_ms,
+                expires_ms,
+                last_seen_ms,
+            })
+        })
+        .transpose()
+    }
+
+    fn touch_session(&self, id_hash: &[u8; 32], ts_ms: i64, expires_ms: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE sessions SET last_seen_ms = ?2, expires_ms = ?3 WHERE id_hash = ?1",
+            params![id_hash.as_slice(), ts_ms, expires_ms],
+        )?;
+        Ok(())
+    }
+
+    fn delete_session(&self, id_hash: &[u8; 32]) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM sessions WHERE id_hash = ?1",
+            params![id_hash.as_slice()],
+        )?;
+        Ok(())
+    }
+}
+
+fn self_version(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}

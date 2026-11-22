@@ -1,0 +1,653 @@
+/*
+ * Papercraft: a handmade tabletop diorama filmed by a camera. One soft key
+ * light from the top left, so every shadow falls to the bottom right.
+ * Materials: walnut table (out of focus), denim felt board with running
+ * stitches, corrugated kraft trays, card stock boxes, masking tape,
+ * label-maker tape, stickers and rubber stamps.
+ *
+ * Contrast: text never sits on texture alone. Every surface that carries text
+ * has a solid colour of its own; textures over it are faint fibre images that
+ * darken it by at most a few percent, so the AA ratios hold on every stock.
+ */
+:root[data-style='papercraft'] {
+  --casl: 1;
+  --ground: #4a3324;
+  --text: #1f1c18;
+  --muted: #554e47;
+  --negative: #a3231b;
+  --focus: #1f1c18;
+  --selection: rgba(255, 207, 74, 0.6);
+
+  --felt: #2d4a62;
+  --felt-ink: #f4efe4;
+  --felt-muted: #d3dbe3;
+  --kraft: #c09668;
+  --kraft-ink: #1f150b;
+  --card: #f4f3ee;
+  --tape: rgba(234, 222, 186, 0.92);
+
+  --fill-ok: #7aa872;
+  --fill-high: #e8b93a;
+  --fill-critical: #d2503f;
+
+  --shadow-rest: 2px 3px 2px rgba(35, 20, 5, 0.36), 8px 12px 16px -3px rgba(35, 20, 5, 0.34);
+  --shadow-lift: 14px 22px 30px -4px rgba(35, 20, 5, 0.42), 30px 46px 60px -12px rgba(35, 20, 5, 0.32);
+  --jagged: polygon(
+    0 12%, 3px 0, 7px 14%, 11px 2%, 14px 10%, calc(100% - 13px) 4%, calc(100% - 9px) 15%, calc(100% - 5px) 0,
+    100% 12%, calc(100% - 2px) 50%, 100% 88%, calc(100% - 6px) 100%, calc(100% - 10px) 88%, calc(100% - 14px) 97%,
+    13px 92%, 9px 100%, 5px 86%, 1px 98%, 2px 50%
+  );
+}
+
+[data-style='papercraft'] .stock-white { --stock: #f4f3ee; }
+[data-style='papercraft'] .stock-sky { --stock: #d9e6ef; }
+[data-style='papercraft'] .stock-mint { --stock: #dcebd9; }
+[data-style='papercraft'] .stock-butter { --stock: #f2e7c4; }
+[data-style='papercraft'] .stock-rose { --stock: #f2dcd7; }
+
+/* ---------- camera ---------- */
+[data-style='papercraft'] .stage-table {
+  background: var(--tex-table, none) center / cover no-repeat, var(--ground);
+}
+[data-style='papercraft'] .stage-vignette {
+  background: var(--tex-vignette, none) center / 100% 100% no-repeat;
+}
+[data-style='papercraft'] .stage-grain,
+[data-style='papercraft'] .sheet-grain {
+  background-image: var(--tex-grain, none);
+  opacity: 0.6;
+}
+[data-style='papercraft'] .sheet-grain {
+  z-index: 3;
+}
+
+/* ---------- shared materials ---------- */
+[data-style='papercraft'] .paper,
+[data-style='papercraft'] .side-card,
+[data-style='papercraft'] .card {
+  background-color: var(--card);
+  background-image: var(--tex-paper, none);
+  border-radius: 2px;
+  box-shadow: var(--shadow-rest);
+  color: var(--text);
+}
+/* Masking tape holding a sheet to the board. */
+[data-style='papercraft'] .paper::before,
+[data-style='papercraft'] .side-card::before,
+[data-style='papercraft'] .entry-card::before {
+  content: '';
+  position: absolute;
+  top: -11px;
+  left: 50%;
+  width: 104px;
+  height: 24px;
+  margin-left: -52px;
+  background-color: var(--tape);
+  background-image: var(--tex-tape, none);
+  background-size: cover;
+  clip-path: var(--jagged);
+  rotate: -2.5deg;
+  opacity: 0.92;
+}
+[data-style='papercraft'] .paper::before {
+  left: 28px;
+  margin-left: 0;
+  rotate: -4deg;
+}
+[data-style='papercraft'] .side-card {
+  rotate: -0.7deg;
+}
+
+/* buttons: card stock with a real edge */
+[data-style='papercraft'] .btn {
+  border-radius: 3px;
+  background-color: #fbfaf6;
+  background-image: var(--tex-paper, none);
+  color: var(--text);
+  box-shadow: 1px 2px 0 rgba(60, 40, 20, 0.35), 2px 4px 6px rgba(40, 25, 10, 0.22);
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+[data-style='papercraft'] .btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 2px 3px 0 rgba(60, 40, 20, 0.35), 4px 7px 10px rgba(40, 25, 10, 0.24);
+}
+[data-style='papercraft'] .btn:active:not(:disabled) {
+  transform: translate(1px, 2px);
+  box-shadow: 0 0 0 rgba(60, 40, 20, 0.35), 1px 1px 2px rgba(40, 25, 10, 0.25);
+}
+[data-style='papercraft'] .btn-primary {
+  background-color: #26221e;
+  color: #f7f3ea;
+}
+[data-style='papercraft'] .btn-quiet {
+  background: transparent;
+  box-shadow: none;
+  text-decoration: underline 1.5px;
+  text-underline-offset: 3px;
+}
+[data-style='papercraft'] .btn-quiet:hover:not(:disabled),
+[data-style='papercraft'] .btn-quiet:active:not(:disabled) {
+  box-shadow: none;
+}
+[data-style='papercraft'] .btn:disabled {
+  color: var(--muted);
+  box-shadow: none;
+}
+[data-style='papercraft'] .btn-toggle[aria-pressed='true'] {
+  background-color: #dfe8d3;
+  box-shadow: inset 1px 2px 3px rgba(40, 25, 10, 0.3);
+}
+[data-style='papercraft'] .btn-toggle[aria-pressed='true']::before {
+  content: '✓';
+  font-weight: 800;
+}
+
+[data-style='papercraft'] input[type='text'],
+[data-style='papercraft'] input[type='password'],
+[data-style='papercraft'] input[type='url'],
+[data-style='papercraft'] input[type='search'],
+[data-style='papercraft'] select {
+  border: 1px solid #9c9486;
+  border-radius: 2px;
+  background: #fffefa;
+  color: var(--text);
+}
+[data-style='papercraft'] input::placeholder {
+  color: #6a6259;
+}
+[data-style='papercraft'] input[type='checkbox'],
+[data-style='papercraft'] input[type='radio'] {
+  accent-color: #26221e;
+  width: 16px;
+  height: 16px;
+}
+[data-style='papercraft'] pre {
+  background: #ebe8df;
+}
+
+/* ---------- side nav: an index card ---------- */
+[data-style='papercraft'] .wordmark-mark path {
+  stroke: #1f1c18;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+[data-style='papercraft'] .wm-lid { fill: #f2e7c4; }
+[data-style='papercraft'] .wm-front { fill: #d9e6ef; }
+[data-style='papercraft'] .wm-side { fill: #a9bccb; }
+[data-style='papercraft'] .wm-lines { fill: none; }
+[data-style='papercraft'] .side-links a {
+  z-index: 0;
+}
+[data-style='papercraft'] .side-links a[aria-current='page']::before,
+[data-style='papercraft'] .side-links a:hover::before {
+  content: '';
+  position: absolute;
+  inset: 3px -2px 2px -6px;
+  z-index: -1;
+  background-color: var(--tape);
+  background-image: var(--tex-tape, none);
+  background-size: cover;
+  clip-path: var(--jagged);
+  rotate: -1deg;
+}
+[data-style='papercraft'] .side-links a:hover:not([aria-current='page'])::before {
+  opacity: 0.45;
+}
+
+/* ---------- felt board ---------- */
+[data-style='papercraft'] .felt {
+  --focus: #ffcf4a;
+  color: var(--felt-ink);
+  border-radius: 18px;
+  background-color: var(--felt);
+  background-image: var(--tex-felt, none);
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.07),
+    inset -3px -4px 8px rgba(0, 0, 0, 0.28),
+    3px 4px 0 rgba(15, 8, 2, 0.35),
+    10px 18px 34px rgba(15, 8, 2, 0.5);
+}
+/* running stitch around the edge */
+[data-style='papercraft'] .felt::before {
+  content: '';
+  position: absolute;
+  inset: 11px;
+  border-radius: 10px;
+  pointer-events: none;
+  background:
+    var(--tex-stitch, none) left top / 24px 10px repeat-x,
+    var(--tex-stitch, none) left bottom / 24px 10px repeat-x,
+    var(--tex-stitchV, none) left top / 10px 24px repeat-y,
+    var(--tex-stitchV, none) right top / 10px 24px repeat-y;
+}
+[data-style='papercraft'] .felt > * {
+  position: relative;
+}
+[data-style='papercraft'] .board-finding,
+[data-style='papercraft'] .page-lede,
+[data-style='papercraft'] .tool-label {
+  color: var(--felt-muted);
+}
+[data-style='papercraft'] .live-state {
+  border-radius: 999px;
+  background: #e9dcc0;
+  color: #1f1c18;
+  rotate: 3deg;
+  box-shadow: 1px 2px 2px rgba(0, 0, 0, 0.35);
+}
+[data-style='papercraft'] .live-state.is-live {
+  background: #2f6f45;
+  color: #fff;
+}
+[data-style='papercraft'] .tool-search input,
+[data-style='papercraft'] .tool-sort select {
+  border: 0;
+  background-color: var(--card);
+  background-image: var(--tex-paper, none);
+  box-shadow: 1px 2px 0 rgba(0, 0, 0, 0.3), 3px 5px 8px rgba(0, 0, 0, 0.25);
+}
+[data-style='papercraft'] .tool-check input {
+  accent-color: #f2e7c4;
+}
+[data-style='papercraft'] .board-empty a,
+[data-style='papercraft'] .board-error {
+  color: var(--felt-ink);
+}
+
+/* ---------- guest tray: corrugated cardboard ---------- */
+[data-style='papercraft'] .tray {
+  --focus: #1f1c18;
+  color: var(--kraft-ink);
+  border-radius: 6px;
+  /* The walls, seen from above: the two facing the light are lit, the two
+     turned away are in shade; mitred corners come from the borders. */
+  border: 10px solid;
+  border-color: #8d6439 #d1ad7f #d6b386 #966b3f;
+  background-color: var(--kraft);
+  background-image: var(--tex-kraft, none);
+  box-shadow:
+    inset 12px 14px 14px -8px rgba(60, 35, 10, 0.45),
+    0 0 0 1px #6e4b29,
+    3px 4px 0 #5a3d22,
+    8px 14px 18px rgba(5, 10, 20, 0.45),
+    18px 30px 44px -10px rgba(5, 10, 20, 0.4);
+}
+/* corrugated cut edge along the top and bottom walls */
+[data-style='papercraft'] .tray::before,
+[data-style='papercraft'] .tray::after {
+  content: '';
+  position: absolute;
+  left: -6px;
+  right: -6px;
+  height: 4px;
+  pointer-events: none;
+  background: var(--tex-flute, none) left center / 9px 5px repeat-x;
+  opacity: 0.85;
+}
+[data-style='papercraft'] .tray::before {
+  top: -10px;
+}
+[data-style='papercraft'] .tray::after {
+  bottom: -10px;
+}
+[data-style='papercraft'] .dymo {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px 6px 16px;
+  border-radius: 2px;
+  background: #171615;
+  color: #f4f4f2;
+  font-variation-settings: 'CASL' 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-shadow: 0 -1px 0 rgba(255, 255, 255, 0.22), 0 1px 0 #000;
+  rotate: -1.2deg;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 1px 2px 0 rgba(0, 0, 0, 0.45), 2px 4px 6px rgba(0, 0, 0, 0.3);
+}
+[data-style='papercraft'] .dymo::after {
+  content: '';
+  width: 0;
+  height: 0;
+  border: 5px solid transparent;
+  border-top: 6px solid currentColor;
+  border-bottom: 0;
+  transition: rotate 0.2s;
+}
+[data-style='papercraft'] .tray.is-collapsed .dymo::after {
+  rotate: -90deg;
+}
+[data-style='papercraft'] .dymo:focus-visible {
+  outline-color: #1f1c18;
+}
+[data-style='papercraft'] .tray-kind {
+  font-weight: 700;
+}
+[data-style='papercraft'] .sticker {
+  border-radius: 999px;
+  rotate: 2deg;
+  box-shadow: 1px 2px 1px rgba(40, 20, 0, 0.35);
+}
+[data-style='papercraft'] .sticker-online {
+  background: #2f6f45;
+  color: #fff;
+}
+[data-style='papercraft'] .sticker-offline {
+  background: #a3231b;
+  color: #fff;
+}
+[data-style='papercraft'] .sticker-none {
+  background: #f1ece0;
+  color: #1f1c18;
+}
+[data-style='papercraft'] .stamp.tray-stamp {
+  border: 0;
+  padding: 3px 10px;
+  opacity: 1;
+  border-radius: 3px;
+  background: #a3231b;
+  color: #fff;
+  rotate: -3deg;
+  box-shadow: 1px 2px 1px rgba(40, 20, 0, 0.35);
+}
+[data-style='papercraft'] .tray-note {
+  position: relative;
+  display: inline-block;
+  max-width: 44ch;
+  padding: 12px 16px;
+  margin: 6px 0 4px;
+  background-color: var(--card);
+  background-image: var(--tex-paper, none);
+  color: var(--text);
+  box-shadow: 1px 2px 2px rgba(40, 20, 0, 0.3);
+  rotate: -0.6deg;
+}
+[data-style='papercraft'] .tray-note a {
+  color: inherit;
+  font-weight: 700;
+}
+[data-style='papercraft'] .tray.is-stopped {
+  --kraft: #b5976f;
+}
+
+/* ---------- gauges: coloured tape in a pencil outline ---------- */
+[data-style='papercraft'] .g-track {
+  border: 1.2px solid rgba(31, 28, 24, 0.55);
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.28);
+}
+[data-style='papercraft'] .g-fill {
+  background-color: var(--fill-ok);
+  background-image: var(--tex-tape, none);
+  background-size: cover;
+  background-blend-mode: multiply;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 2px) 30%, 100% 55%, calc(100% - 3px) 80%, 100% 100%, 0 100%);
+}
+[data-style='papercraft'] .h-high .g-fill { background-color: var(--fill-high); }
+[data-style='papercraft'] .h-critical .g-fill { background-color: var(--fill-critical); }
+[data-style='papercraft'] .g-word {
+  border-radius: 2px;
+  rotate: -2deg;
+  letter-spacing: 0.02em;
+}
+[data-style='papercraft'] .h-high .g-word {
+  background: #f0c23b;
+  color: #1f1c18;
+}
+[data-style='papercraft'] .h-critical .g-word {
+  background: #a3231b;
+  color: #fff;
+}
+
+/* ---------- the folded box ---------- */
+[data-style='papercraft'] .fbox {
+  --focus: #1f1c18;
+  rotate: var(--tilt, 0deg);
+  transition: transform 0.18s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+[data-style='papercraft'] .fbox-shadow {
+  border-radius: 2px;
+  box-shadow: var(--shadow-rest);
+}
+[data-style='papercraft'] .fbox-lift {
+  box-shadow: var(--shadow-lift);
+}
+[data-style='papercraft'] .fbox:hover:not([data-out]) {
+  transform: translate3d(0, -2px, 0);
+}
+[data-style='papercraft'] .fbox:hover .fbox-lift {
+  opacity: 0.35;
+  transition: opacity 0.18s;
+}
+[data-style='papercraft'] .fbox:active {
+  transform: none;
+}
+/* lid seen from just above: the top face recedes up and to the right */
+[data-style='papercraft'] .fbox-lid {
+  display: block;
+  left: 0;
+  right: var(--lid);
+  top: 0;
+  height: var(--lid);
+  transform: skewX(-45deg);
+  transform-origin: 0 100%;
+  background-color: color-mix(in srgb, var(--stock) 72%, #fff);
+  background-image: var(--tex-paper, none);
+  border-radius: 2px 2px 0 0;
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.1);
+}
+[data-style='papercraft'] .fbox-notch {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 30px;
+  height: 7px;
+  margin-left: -15px;
+  border-radius: 0 0 15px 15px;
+  background: color-mix(in srgb, var(--stock) 55%, #3a2a1a);
+}
+/* the right side face, turned away from the light */
+[data-style='papercraft'] .fbox-side {
+  display: block;
+  right: 0;
+  top: var(--lid);
+  bottom: 0;
+  width: var(--lid);
+  transform: skewY(-45deg);
+  transform-origin: 0 0;
+  background-color: color-mix(in srgb, var(--stock) 62%, #2b1d10);
+  background-image: var(--tex-paper, none);
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.25);
+}
+[data-style='papercraft'] .fbox-front {
+  background-color: var(--stock);
+  background-image:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0) 42%, rgba(60, 40, 20, 0.05)),
+    var(--tex-paper, none);
+  border-radius: 0 0 2px 2px;
+  /* the card's cut edges: the left one catches the light, the bottom and the
+     crease into the side face fall into shade */
+  box-shadow:
+    inset 1px 0 0 rgba(255, 255, 255, 0.7),
+    inset 0 -1.5px 0 rgba(60, 40, 20, 0.2),
+    inset -1.5px 0 0 rgba(60, 40, 20, 0.28);
+}
+/* The tuck flap: folded down from the lid over the front. It tilts towards
+   the key light, so it is a little lighter; its lower edge is a real paper
+   edge that casts a thin shadow on the front; a thumb notch is cut into it. */
+[data-style='papercraft'] .face-flap {
+  margin: 0 -1px;
+  background-color: color-mix(in srgb, var(--stock) 74%, #fff);
+  background-image: linear-gradient(rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0) 70%), var(--tex-paper, none);
+  box-shadow:
+    inset 0 1.5px 0 rgba(60, 40, 20, 0.2),
+    inset 0 3px 0 rgba(255, 255, 255, 0.75),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.85),
+    0 1.5px 0 rgba(60, 40, 20, 0.28),
+    1px 4px 5px -1px rgba(40, 25, 10, 0.42);
+}
+[data-style='papercraft'] .flap-notch {
+  display: block;
+  position: absolute;
+  left: 50%;
+  bottom: -1px;
+  width: 34px;
+  height: 8px;
+  margin-left: -17px;
+  border-radius: 0 0 17px 17px;
+  background: color-mix(in srgb, var(--stock) 92%, #3a2a1a);
+  box-shadow: inset 0 3px 3px -1px rgba(40, 25, 10, 0.45);
+}
+/* a strip of warning tape over the corner when usage is high */
+[data-style='papercraft'] .fbox.band-high .fbox-front::after,
+[data-style='papercraft'] .fbox.band-critical .fbox-front::after {
+  content: '';
+  position: absolute;
+  top: 8px;
+  right: -16px;
+  width: 64px;
+  height: 16px;
+  background-color: var(--fill-high);
+  background-image: var(--tex-tape, none);
+  background-blend-mode: multiply;
+  clip-path: var(--jagged);
+  rotate: 38deg;
+}
+[data-style='papercraft'] .fbox.band-critical .fbox-front::after {
+  background-color: var(--fill-critical);
+}
+[data-style='papercraft'] .fbox:focus-visible {
+  outline-offset: 5px;
+}
+[data-style='papercraft'] .fbox.is-idle .fbox-front,
+[data-style='papercraft'] .fbox.is-idle .flap-notch {
+  background-color: color-mix(in srgb, var(--stock) 88%, #8a8070);
+}
+[data-style='papercraft'] .tag {
+  background-color: var(--tape);
+  background-image: var(--tex-tape, none);
+  background-size: cover;
+  clip-path: var(--jagged);
+  padding: 2px 10px;
+  rotate: 2deg;
+  color: var(--text);
+}
+[data-style='papercraft'] .stamp {
+  border: 2px solid currentColor;
+  border-radius: 4px;
+  color: #a3231b;
+  rotate: -7deg;
+  letter-spacing: 0.04em;
+  opacity: 0.9;
+}
+[data-style='papercraft'] .fbox-more {
+  background: #26221e;
+  color: #f7f3ea;
+  border-radius: 999px;
+}
+[data-style='papercraft'] .line.lvl-warn .txt {
+  color: #6e4500;
+}
+[data-style='papercraft'] .line.lvl-debug .txt {
+  color: var(--muted);
+}
+/* error lines: a fluorescent highlighter stroke */
+[data-style='papercraft'] .line.lvl-error .txt {
+  background-image: var(--tex-highlighter, linear-gradient(rgba(255, 96, 178, 0.42), rgba(255, 96, 178, 0.42)));
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+}
+
+/* ---------- the unfolded sheet ---------- */
+[data-style='papercraft'] .sheet-dialog {
+  --focus: #1f1c18;
+}
+[data-style='papercraft'] .sheet-scrim {
+  background: rgba(16, 10, 4, 0.36);
+}
+[data-style='papercraft'] .panel {
+  background-color: var(--stock);
+  background-image: var(--tex-paper, none);
+}
+/* The shadow the paper casts while it is carried: far and soft in the air,
+   close and darker as it is set down. */
+[data-style='papercraft'] .sheet-cast {
+  border-radius: 3px;
+  box-shadow: 22px 34px 50px rgba(10, 5, 0, 0.78), 5px 8px 12px rgba(10, 5, 0, 0.5);
+}
+[data-style='papercraft'] .box-print {
+  background: transparent;
+  box-shadow: none;
+}
+[data-style='papercraft'] .panel-top { border-radius: 3px 3px 0 0; }
+[data-style='papercraft'] .panel-bottom { border-radius: 0 0 3px 3px; box-shadow: 14px 22px 30px -12px rgba(10, 5, 0, 0.5); }
+[data-style='papercraft'] .panel-left { border-radius: 3px 0 0 3px; box-shadow: 6px 26px 40px -16px rgba(10, 5, 0, 0.5); }
+[data-style='papercraft'] .panel-right { border-radius: 0 3px 3px 0; box-shadow: 18px 26px 40px -12px rgba(10, 5, 0, 0.55); }
+/* the whole sheet's shadow on the board, once it lies flat */
+[data-style='papercraft'] .sheet::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  box-shadow: 4px 6px 0 rgba(10, 5, 0, 0.25), 24px 40px 70px -10px rgba(10, 5, 0, 0.6);
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+[data-style='papercraft'] .sheet-dialog[data-phase='open'] .sheet::before {
+  opacity: 1;
+}
+[data-style='papercraft'] .flap-print {
+  color: var(--muted);
+}
+/* faint crease marks where the box was folded: a valley and its lit edge */
+[data-style='papercraft'] .crease-top,
+[data-style='papercraft'] .crease-bottom {
+  background: linear-gradient(rgba(60, 40, 20, 0.13) 50%, rgba(255, 255, 255, 0.55) 50%);
+}
+[data-style='papercraft'] .crease-left,
+[data-style='papercraft'] .crease-right {
+  background: linear-gradient(90deg, rgba(60, 40, 20, 0.13) 50%, rgba(255, 255, 255, 0.55) 50%);
+}
+[data-style='papercraft'] .sheet-title {
+  font-size: 24px;
+}
+[data-style='papercraft'] .sheet-foot {
+  color: var(--muted);
+}
+[data-style='papercraft'] .sheet-more {
+  color: var(--text);
+}
+
+/* ---------- appearance swatches ---------- */
+[data-style='papercraft'] .style-swatch {
+  border-radius: 3px;
+}
+.swatch-papercraft {
+  background: #2d4a62;
+}
+.swatch-papercraft i {
+  background: #f2e7c4;
+  box-shadow: 2px 3px 3px rgba(0, 0, 0, 0.45);
+}
+.swatch-papercraft i:last-child {
+  background: #d9e6ef;
+}
+.swatch-minimal {
+  background: #fff;
+  box-shadow: inset 0 0 0 1px #d6d8db;
+}
+.swatch-minimal i {
+  background: #f4f6f8;
+  box-shadow: inset 0 0 0 1px #cdced1;
+}
+
+@media (max-width: 900px) {
+  [data-style='papercraft'] .felt {
+    padding: 26px 24px 40px;
+  }
+  [data-style='papercraft'] .felt::before {
+    inset: 7px;
+  }
+}

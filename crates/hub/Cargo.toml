@@ -1,0 +1,54 @@
+[package]
+name = "loghub-hub"
+description = "Loghub hub: central server storing logs and metrics"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "loghub_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "loghub-hub"
+path = "src/main.rs"
+
+[dependencies]
+loghub-mask = { path = "../mask" }
+loghub-proto = { path = "../proto" }
+loghub-tls = { path = "../tls" }
+argon2.workspace = true
+axum = { workspace = true, features = ["ws"] }
+# `tls-rustls-no-provider`: rustls glue without aws-lc-rs; the ring config from
+# loghub-tls is passed in explicitly.
+axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
+base64.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+# umask(2) at startup; already in the tree via tokio.
+libc.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
+# Debug builds read `web/dist` at runtime; release builds embed it.
+rust-embed.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std", "ansi"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+loghub-collector = { path = "../collector" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "__rustls-tls"] }
+tower = { workspace = true, features = ["util"] }

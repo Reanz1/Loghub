@@ -1,0 +1,382 @@
+// Screenshots and checks of the dashboard in both styles, against the dev
+// stack started by `scripts/dev-stack.sh up` (credentials from its state file).
+import { execFileSync } from 'node:child_process';
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Locator, type Page } from '@playwright/test';
+
+const SHOTS = join(import.meta.dirname, '__screenshots__');
+mkdirSync(SHOTS, { recursive: true });
+
+// The dev stack knows where its state lives.
+const statePath = execFileSync(join(import.meta.dirname, '../../scripts/dev-stack.sh'), ['state-path'], {
+  encoding: 'utf8',
+}).trim();
+const creds = JSON.parse(readFileSync(statePath, 'utf8')) as {
+  username: string;
+  password: string;
+};
+
+test.describe.configure({ mode: 'serial' });
+
+let errors: string[] = [];
+test.beforeEach(({ page }) => {
+  errors = [];
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  page.on('pageerror', (e) => errors.push(String(e)));
+});
+test.afterEach(() => {
+  expect(errors, 'console errors').toEqual([]);
+});
+
+async function login(page: Page) {
+  await page.goto('/');
+  await page.getByLabel('Username').fill(creds.username);
+  await page.getByLabel('Password').fill(creds.password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.locator('[data-box]').first()).toBeVisible();
+}
+
+async function setStyle(page: Page, style: 'papercraft' | 'minimal') {
+  await page.evaluate(async (style) => {
+    const s = await (await fetch('/api/v1/auth/state')).json();
+    const r = await fetch('/api/v1/settings/appearance', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': s.csrf },
+      body: JSON.stringify({ style, reduce_motion: false }),
+    });
+    if (!r.ok) throw new Error(`appearance ${r.status}`);
+  }, style);
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-style', style);
+  await expect(page.locator('[data-box]').first()).toBeVisible();
+}
+
+/** The box of the chattiest demo container, once it shows log lines. */
+async function demoBox(page: Page, name = 'loghub-demo-media') {
+  const box = page.locator('[data-box]', { hasText: name });
+  await expect(box.locator('[data-line]').first()).toBeVisible({ timeout: 20_000 });
+  return box;
+}
+
+async function contrast(page: Page, include?: string) {
+  let b = new AxeBuilder({ page }).withRules(['color-contrast']);
+  if (include) b = b.include(include);
+  const r = await b.analyze();
+  const where = r.violations.flatMap((v) => v.nodes.map((n) => `${n.target.join(' ')}: ${n.failureSummary}`));
+  expect(where, 'color-contrast violations').toEqual([]);
+}
+
+/**
+ * axe cannot judge text over background images (it reports them as
+ * "incomplete"), and Papercraft puts faint paper textures under text. This
+ * check measures every text run under `scope` against the solid colours
+ * stacked beneath it, darkened by 8 % for the worst texture fibre, with the
+ * highlighter's pink added under error lines, and requires WCAG AA.
+ */
+async function texturedContrast(page: Page, scope: string) {
+  const failures = await page.evaluate((scope) => {
+    type C = [number, number, number, number];
+    const parse = (s: string): C => {
+      const srgb = s.match(/color\(srgb ([^)]+)\)/);
+      const m = srgb ?? s.match(/rgba?\(([^)]+)\)/);
+      if (!m) return [0, 0, 0, 0];
+      const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number);
+      const k = srgb ? 255 : 1;
+      return [p[0] * k, p[1] * k, p[2] * k, p.length > 3 ? p[3] : 1];
+    };
+    const over = (top: C, under: C): C => {
+      const a = top[3] + under[3] * (1 - top[3]);
+      if (a === 0) return [0, 0, 0, 0];
+      const ch = (i: number) => (top[i] * top[3] + under[i] * under[3] * (1 - top[3])) / a;
+      return [ch(0), ch(1), ch(2), a];
+    };
+    const lum = (c: C) => {
+      const f = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+    };
+    const out: string[] = [];
+    const root = document.querySelector(scope);
+    if (!root) return [`no ${scope}`];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const seen = new Set<Element>();
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const el = n.parentElement;
+      if (!el || seen.has(el) || !n.textContent?.trim()) continue;
+      seen.add(el);
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1 || el.closest('[aria-hidden="true"], .sr-only')) continue;
+      const x = Math.min(innerWidth - 1, Math.max(0, r.left + Math.min(r.width / 2, 20)));
+      const y = Math.min(innerHeight - 1, Math.max(0, r.top + r.height / 2));
+      const stack = document.elementsFromPoint(x, y);
+      // Skip text that is scrolled out of view or covered by something else.
+      if (!stack[0] || !(stack[0] === el || el.contains(stack[0]) || stack[0].contains(el))) continue;
+      let bg: C = [0, 0, 0, 0];
+      for (const e of stack) {
+        const cs = getComputedStyle(e);
+        if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+        bg = over(bg, parse(cs.backgroundColor));
+        if (bg[3] >= 0.999) break;
+      }
+      bg = over(bg, [255, 255, 255, 1]);
+      if (el.closest('.lvl-error .txt')) bg = over([255, 96, 178, 0.5], bg);
+      bg = [bg[0] * 0.92, bg[1] * 0.92, bg[2] * 0.92, 1];
+      const fg = over(parse(getComputedStyle(el).color), bg);
+      const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+      const ratio = (hi + 0.05) / (lo + 0.05);
+      const size = parseFloat(getComputedStyle(el).fontSize);
+      const bold = Number(getComputedStyle(el).fontWeight) >= 700;
+      const need = size >= 24 || (bold && size >= 18.66) ? 3 : 4.5;
+      if (ratio < need) out.push(`${ratio.toFixed(2)} < ${need}: "${n.textContent.trim().slice(0, 40)}" (${el.className})`);
+    }
+    return out;
+  }, scope);
+  expect(failures, `contrast over textures in ${scope}`).toEqual([]);
+}
+
+/** Lets fonts and generated textures settle before a screenshot. */
+async function foldBack(page: Page, dialog: Locator, box: Locator) {
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(box).toBeFocused();
+}
+
+async function settle(page: Page) {
+  await page.evaluate(() => document.fonts.ready);
+  const html = page.locator('html');
+  if ((await html.getAttribute('data-style')) === 'papercraft') {
+    await expect(html).toHaveAttribute('data-textures', 'ready');
+  }
+  await page.waitForTimeout(400);
+}
+
+test('papercraft: folded, unfolding, unfolded, keyboard and focus', async ({ page }) => {
+  await login(page);
+  await setStyle(page, 'papercraft');
+  const box = await demoBox(page);
+  await page.mouse.move(900, 300);
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'papercraft-folded.png') });
+  await contrast(page);
+  await texturedContrast(page, '.felt');
+
+  // Frames of the unfold: freeze every animation and scrub through the move.
+  await box.click();
+  for (const t of [120, 250, 400, 480, 600, 700, 800]) {
+    await page.evaluate((t) => {
+      for (const a of document.getAnimations()) {
+        a.pause();
+        a.currentTime = t;
+      }
+    }, t);
+    const name = t === 480 ? 'papercraft-unfolding.png' : `papercraft-unfold-${t}.png`;
+    await page.screenshot({ path: join(SHOTS, name) });
+  }
+  await page.evaluate(() => document.getAnimations().forEach((a) => a.play()));
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toHaveAttribute('aria-modal', 'true');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'papercraft-unfolded.png') });
+  await contrast(page, 'dialog');
+  await texturedContrast(page, 'dialog');
+
+  // Focus stays in the sheet.
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press('Tab');
+    expect(await page.evaluate(() => !!document.activeElement?.closest('dialog'))).toBe(true);
+  }
+
+  // Esc folds it back and focus returns to the box.
+  await foldBack(page, dialog, box);
+
+  // Enter and Space open it from the keyboard.
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await foldBack(page, dialog, box);
+  await page.keyboard.press(' ');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(box).toBeFocused();
+
+  // Frame times during a real unfold (reported, not asserted).
+  await page.evaluate(() => {
+    const w = window as unknown as { __frames: number[] };
+    w.__frames = [];
+    let last = performance.now();
+    const end = last + 1000;
+    const tick = (t: number) => {
+      w.__frames.push(t - last);
+      last = t;
+      if (t < end) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await box.click();
+  await page.waitForTimeout(1100);
+  const frames = await page.evaluate(() => (window as unknown as { __frames: number[] }).__frames.slice(1));
+  const mean = frames.reduce((a, b) => a + b, 0) / frames.length;
+  const worst = Math.max(...frames);
+  writeFileSync(
+    join(SHOTS, 'frame-times.json'),
+    JSON.stringify({ frames: frames.length, mean_ms: +mean.toFixed(2), worst_ms: +worst.toFixed(2) }, null, 2),
+  );
+  console.log(`unfold frame time: mean ${mean.toFixed(2)} ms, worst ${worst.toFixed(2)} ms over ${frames.length} frames`);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+});
+
+test('minimal style', async ({ page }) => {
+  await login(page);
+  await setStyle(page, 'minimal');
+  const box = await demoBox(page);
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'minimal.png') });
+  await contrast(page);
+  await box.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'minimal-unfolded.png') });
+  await contrast(page, 'dialog');
+  await foldBack(page, dialog, box);
+  await setStyle(page, 'papercraft');
+});
+
+test('reduced motion: fade, no drift', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await login(page);
+  await expect(page.locator('html')).toHaveAttribute('data-motion', 'reduce');
+  const box = await demoBox(page);
+  await page.mouse.move(100, 100);
+  await page.mouse.move(1300, 800);
+  await settle(page);
+  // No camera drift: the background layer does not move with the pointer.
+  const t = await page.evaluate(() => {
+    const el = document.querySelector('[data-camera]');
+    return el ? getComputedStyle(el).transform : 'none';
+  });
+  expect(['none', 'matrix(1, 0, 0, 1, 0, 0)']).toContain(t);
+  await box.click();
+  // Every animation the unfold started is a fade of at most 150 ms.
+  const longest = await page.evaluate(() =>
+    Math.max(0, ...document.getAnimations().map((a) => Number(a.effect?.getComputedTiming().endTime ?? 0))),
+  );
+  expect(longest).toBeLessThanOrEqual(150);
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'reduced-motion.png') });
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+});
+
+test('phone 390px', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page);
+  await demoBox(page);
+  await settle(page);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await contrast(page);
+  await page.screenshot({ path: join(SHOTS, 'phone-390px-screen.png') });
+  // The whole page in one picture. A fullPage capture draws fixed layers
+  // (vignette, grain) only over the first screen, which leaves a false seam,
+  // so make the viewport as tall as the page instead.
+  const height = await page.evaluate(() => document.documentElement.scrollHeight);
+  await page.setViewportSize({ width: 390, height });
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'phone-390px.png') });
+});
+
+test('sheet: close during unfold, live lines, load older, skipped lines', async ({ page }) => {
+  test.setTimeout(150_000);
+  await login(page);
+  const box = await demoBox(page, 'loghub-demo-web');
+  const dialog = page.getByRole('dialog');
+
+  // Esc about 100 ms into the unfold: it finishes, folds back, and the box is
+  // back in its slot with focus.
+  await box.click();
+  await page.waitForTimeout(100);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(box).toBeVisible();
+  await expect(box).not.toHaveAttribute('data-out');
+  await expect(box).toBeFocused();
+
+  await box.click();
+  await expect(dialog).toHaveAttribute('data-phase', 'open');
+  const list = dialog.locator('.ll');
+  const follow = dialog.getByRole('button', { name: 'Follow' });
+  const count = async () => Number((await dialog.locator('.sheet-foot .num').textContent())?.match(/\d+/)?.[0]);
+  /** Id of the row 100 px below the top of the list. */
+  const rowAt = () =>
+    list.evaluate((el) => {
+      const y = el.getBoundingClientRect().top + 100;
+      const row = [...el.querySelectorAll('[data-line]')].find((li) => {
+        const b = li.getBoundingClientRect();
+        return b.top <= y && b.bottom > y;
+      });
+      return row?.getAttribute('data-line') ?? null;
+    });
+  const noDuplicates = async () => {
+    const ids = await list.evaluate((el) => [...el.querySelectorAll('[data-line]')].map((li) => li.getAttribute('data-line')));
+    expect(new Set(ids).size, 'duplicate line ids').toBe(ids.length);
+  };
+
+  // The Follow toggle is not undone by the next scroll event at the bottom.
+  await expect(follow).toHaveAttribute('aria-pressed', 'true');
+  await follow.click();
+  await expect(follow).toHaveAttribute('aria-pressed', 'false');
+  await list.evaluate((el) => el.dispatchEvent(new Event('scroll')));
+  await page.waitForTimeout(1500);
+  await expect(follow).toHaveAttribute('aria-pressed', 'false');
+
+  // Scrolled up, new lines arrive below without moving what is being read.
+  await follow.click();
+  await expect(follow).toHaveAttribute('aria-pressed', 'true');
+  await page.waitForTimeout(300);
+  await list.evaluate((el) => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 200;
+  });
+  await expect(follow).toHaveAttribute('aria-pressed', 'false');
+  let before = await rowAt();
+  const n0 = await count();
+  await expect.poll(count, { timeout: 15_000 }).toBeGreaterThan(n0);
+  expect(await rowAt()).toBe(before);
+  await noDuplicates();
+
+  // "Load older" prepends lines and keeps the reading position.
+  await list.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await page.waitForTimeout(200);
+  before = await rowAt();
+  const n1 = await count();
+  await dialog.getByRole('button', { name: 'Load older lines' }).click();
+  await expect.poll(count, { timeout: 10_000 }).toBeGreaterThan(n1);
+  await page.waitForTimeout(200);
+  expect(await rowAt()).toBe(before);
+  await noDuplicates();
+
+  // A burst above the live rate shows "+N more"; "Show them" fetches them.
+  const more = dialog.locator('.sheet-more');
+  await expect(more).toBeVisible({ timeout: 45_000 });
+  await expect(box).toContainText(/\+\d+ more/);
+  const n2 = await count();
+  await more.getByRole('button', { name: 'Show them' }).click();
+  await expect(more).toBeHidden();
+  expect(await count()).toBeGreaterThan(n2);
+  await noDuplicates();
+
+  await foldBack(page, dialog, box);
+});

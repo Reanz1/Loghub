@@ -1,0 +1,282 @@
+/*
+ * Minimal: the same layout and information on flat surfaces. A tinted frame
+ * holds the sidebar; the work sits on one white sheet with a hairline edge.
+ * No textures, no 3D, no parallax; a box expands with a simple transition.
+ */
+:root[data-style='minimal'] {
+  --casl: 0;
+  --ground: #f4f6f7;
+  --surface: #ffffff;
+  --raised: #f4f6f8;
+  --active: #e7eaec;
+  --border: #e3e6e9;
+  --control: #c4c7cb;
+  --text: #131416;
+  --muted: #5a5c5e;
+  --negative: #c4242a;
+  --focus: #1b6c80;
+  --selection: #cfe6ec;
+  --fill-ok: #1b6c80;
+  --fill-high: #b07a0a;
+  --fill-critical: #c4242a;
+}
+
+[data-style='minimal'] .stage-vignette,
+[data-style='minimal'] .stage-grain,
+[data-style='minimal'] .sheet-grain {
+  display: none;
+}
+[data-style='minimal'] .side-card {
+  padding-top: 14px;
+}
+[data-style='minimal'] .wordmark-mark path {
+  fill: none;
+  stroke: #131416;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+[data-style='minimal'] .side-links a {
+  border-radius: 6px;
+}
+[data-style='minimal'] .side-links a:hover {
+  background: var(--active);
+}
+[data-style='minimal'] .side-links a[aria-current='page'] {
+  background: var(--active);
+}
+[data-style='minimal'] .felt {
+  margin: 8px 8px 8px 0;
+  min-height: calc(100vh - 16px);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+[data-style='minimal'] .paper,
+[data-style='minimal'] .card {
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+[data-style='minimal'] .felt .paper {
+  background: var(--raised);
+  box-shadow: none;
+}
+[data-style='minimal'] .board-finding,
+[data-style='minimal'] .page-lede,
+[data-style='minimal'] .tool-label,
+[data-style='minimal'] .tray-kind {
+  color: var(--muted);
+}
+
+/* controls */
+[data-style='minimal'] .btn {
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--control);
+  color: var(--text);
+}
+[data-style='minimal'] .btn:hover:not(:disabled) {
+  background: var(--raised);
+}
+[data-style='minimal'] .btn-primary {
+  background: #1d1f20;
+  color: #fff;
+  box-shadow: none;
+}
+[data-style='minimal'] .btn-primary:hover:not(:disabled) {
+  background: #35383a;
+}
+[data-style='minimal'] .btn-quiet {
+  background: transparent;
+  box-shadow: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+[data-style='minimal'] .btn:disabled {
+  color: var(--muted);
+}
+[data-style='minimal'] .btn-toggle[aria-pressed='true'] {
+  background: var(--active);
+  box-shadow: inset 0 0 0 1px #9a9ea3;
+}
+[data-style='minimal'] .btn-toggle[aria-pressed='true']::before {
+  content: '✓';
+}
+[data-style='minimal'] input[type='text'],
+[data-style='minimal'] input[type='password'],
+[data-style='minimal'] input[type='url'],
+[data-style='minimal'] input[type='search'],
+[data-style='minimal'] select {
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+[data-style='minimal'] input::placeholder {
+  color: #6b6b6b;
+}
+[data-style='minimal'] input[type='checkbox'],
+[data-style='minimal'] input[type='radio'] {
+  accent-color: #1d1f20;
+}
+[data-style='minimal'] pre {
+  background: var(--raised);
+  border-radius: 6px;
+}
+[data-style='minimal'] .live-state {
+  border-radius: 999px;
+  background: var(--active);
+  color: var(--muted);
+}
+[data-style='minimal'] .live-state.is-live {
+  background: #dcfae5;
+  color: #04250e;
+}
+
+/* trays and boxes */
+[data-style='minimal'] .tray {
+  border-radius: 12px;
+  background: var(--raised);
+}
+[data-style='minimal'] .dymo {
+  padding: 0;
+  background: none;
+  font-size: var(--fs-section);
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+[data-style='minimal'] .dymo::after {
+  content: '';
+  border: 4px solid transparent;
+  border-top: 5px solid currentColor;
+  border-bottom: 0;
+}
+[data-style='minimal'] .tray.is-collapsed .dymo::after {
+  rotate: -90deg;
+}
+[data-style='minimal'] .sticker,
+[data-style='minimal'] .tray-stamp {
+  border-radius: 999px;
+  background: #ebedee;
+  color: #353736;
+}
+[data-style='minimal'] .sticker-online {
+  background: #dcfae5;
+  color: #04250e;
+}
+[data-style='minimal'] .sticker-offline,
+[data-style='minimal'] .tray-stamp {
+  background: #ffedea;
+  color: #831c1e;
+}
+[data-style='minimal'] .tray-note a {
+  color: inherit;
+}
+[data-style='minimal'] .g-track {
+  height: 6px;
+  border-radius: 3px;
+  background: #e3e6e9;
+}
+[data-style='minimal'] .g-fill {
+  border-radius: 3px;
+  background: var(--fill-ok);
+}
+[data-style='minimal'] .h-high .g-fill { background: var(--fill-high); }
+[data-style='minimal'] .h-critical .g-fill { background: var(--fill-critical); }
+[data-style='minimal'] .g-word {
+  border-radius: 4px;
+}
+[data-style='minimal'] .h-high .g-word {
+  background: #fffbeb;
+  color: #92400e;
+}
+[data-style='minimal'] .h-critical .g-word {
+  background: #ffedea;
+  color: #831c1e;
+}
+[data-style='minimal'] .fbox {
+  --lid: 0px;
+}
+[data-style='minimal'] .fbox-front {
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+[data-style='minimal'] .fbox:hover .fbox-front {
+  box-shadow: inset 0 0 0 1px #b9bdc2;
+}
+[data-style='minimal'] .fbox.band-high .fbox-front {
+  box-shadow: inset 0 0 0 1px #e0b65a, inset 3px 0 0 #b07a0a;
+}
+[data-style='minimal'] .fbox.band-critical .fbox-front {
+  box-shadow: inset 0 0 0 1px #eba1a3, inset 3px 0 0 #c4242a;
+}
+[data-style='minimal'] .tag {
+  border-radius: 4px;
+  background: #ebedee;
+  color: #353736;
+}
+[data-style='minimal'] .stamp {
+  border-radius: 4px;
+  background: #ebedee;
+  color: #353736;
+}
+[data-style='minimal'] .stamp.tray-stamp {
+  background: #ffedea;
+  color: #831c1e;
+}
+[data-style='minimal'] .fbox-more {
+  border-radius: 999px;
+  background: var(--active);
+  color: var(--text);
+}
+[data-style='minimal'] .line.lvl-warn .txt {
+  color: #8a4b08;
+}
+[data-style='minimal'] .line.lvl-debug .txt {
+  color: var(--muted);
+}
+[data-style='minimal'] .line.lvl-error .txt {
+  background: #ffe1dc;
+  color: #6f1418;
+  border-radius: 2px;
+}
+
+/* sheet: one flat panel, no creases */
+[data-style='minimal'] .sheet-scrim {
+  background: rgba(19, 20, 22, 0.32);
+}
+[data-style='minimal'] .sheet {
+  --flap-x: 0px;
+}
+[data-style='minimal'] .box-print,
+[data-style='minimal'] .sheet-cast {
+  display: none;
+}
+[data-style='minimal'] .face-flap {
+  padding-bottom: 0;
+}
+[data-style='minimal'] .sheet-panels {
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border), 0 20px 50px rgba(0, 0, 0, 0.18);
+}
+[data-style='minimal'] .panel {
+  visibility: hidden;
+}
+[data-style='minimal'] .crease,
+[data-style='minimal'] .flap-print {
+  display: none;
+}
+[data-style='minimal'] .sheet-head {
+  box-shadow: 0 1px 0 var(--border);
+}
+[data-style='minimal'] .sheet-foot {
+  box-shadow: 0 -1px 0 var(--border);
+  color: var(--muted);
+}
+[data-style='minimal'] .sheet-more {
+  color: var(--text);
+}

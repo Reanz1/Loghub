@@ -1,0 +1,67 @@
+//! HTTP API assembly. Browser routes sit behind [`require_session`]; the
+//! collector ingest socket authenticates with its own bearer token. Unknown
+//! paths fall through to [`web`]. Every response carries the security
+//! headers.
+
+use axum::http::{HeaderValue, header};
+use axum::response::Response;
+use axum::{Router, middleware};
+
+use crate::auth::{self, require_session};
+use crate::state::AppState;
+use crate::{ingest, live, web};
+
+pub mod collectors;
+pub mod dashboard;
+pub mod logs;
+pub mod settings;
+
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+/// Every hub route: auth, ingest, the session-protected API and live socket,
+/// and the web UI fallback.
+pub fn router(state: AppState) -> Router {
+    let protected = Router::new()
+        .merge(collectors::router())
+        .merge(settings::router())
+        .merge(dashboard::router())
+        .merge(logs::router())
+        .merge(live::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
+    Router::new()
+        .merge(auth::router())
+        .merge(ingest::router())
+        .merge(protected)
+        .merge(web::router())
+        .layer(middleware::map_response(security_headers))
+        .with_state(state)
+}
+
+/// `map_response` layer body: `Cache-Control: no-store`.
+pub(crate) async fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// `map_response` layer body: the security headers, on every response.
+pub(crate) async fn security_headers(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    res
+}
