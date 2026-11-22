@@ -148,19 +148,48 @@ fn concrete(path: &str) -> String {
     path.replace("{id}", "1")
 }
 
-/// Without credentials a mounted route answers 401 (`require_api` or
-/// `require_session` runs before the handler); a path or method missing from
-/// the router gives the web fallback's 404/405 instead.
+/// Probes each route of ROUTES with a logged-in session (every scope, CSRF
+/// header set), so the request passes auth and reaches the method router.
+/// A path missing from the router gives the web fallback's 404 (no
+/// `Cache-Control: no-store`); a method missing from the path gives 405.
+/// Handler answers (200, 400, 404 for an unknown id) carry `no-store`.
+/// Without auth a wrong method would be 401 (the auth layers wrap the 405
+/// fallback), so the probe must be authenticated.
 #[tokio::test]
 async fn openapi_routes_are_mounted() {
-    let app = app();
+    let state = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+    let (cookie, csrf) = common::seed_session(&state);
+    let app = loghub_hub::api::router(state);
+    let send = |m: Method, uri: String| {
+        let req = Req::new(m, &uri)
+            .cookie(&cookie)
+            .csrf(&csrf)
+            .json(json!({}));
+        let app = app.clone();
+        async move { req.send(&app).await }
+    };
     for (path, method, _) in ROUTES {
         let m: Method = method.to_uppercase().parse().unwrap();
-        let r = Req::new(m, &concrete(path)).send(&app).await;
-        assert_eq!(r.status, 401, "{method} {path} is not mounted: {}", r.text);
+        let mut uri = concrete(path);
+        if *path == "/api/v1/stream" {
+            // A bad event name makes the handler answer 400 instead of streaming.
+            uri.push_str("?events=bogus");
+        }
+        let r = send(m, uri).await;
+        assert_ne!(r.status, 405, "{method} {path}: method not mounted");
+        assert!(
+            r.no_store(),
+            "{method} {path}: not answered by a handler ({} {})",
+            r.status,
+            r.text
+        );
     }
-    let miss = Req::new(Method::GET, "/api/v1/nope").send(&app).await;
-    assert_eq!(miss.status, 404, "control: unknown path is a router miss");
+    // Controls: an unmounted path and an unmounted method are told apart.
+    let miss = send(Method::GET, "/api/v1/nope".into()).await;
+    assert_eq!(miss.status, 404);
+    assert!(!miss.no_store(), "fallback 404 must differ from handlers");
+    let wrong = send(Method::DELETE, "/api/v1/summary".into()).await;
+    assert_eq!(wrong.status, 405);
 }
 
 #[tokio::test]
