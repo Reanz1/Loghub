@@ -1,31 +1,52 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FADE_MS, MAX_MS, PANEL_ORDER, fold, modeFor, plan, totalMs, unfold, type FoldMode } from './fold';
+import {
+  CARRIED,
+  FADE_MS,
+  HINGE_ORDER,
+  MAX_MS,
+  faceLight,
+  fold,
+  hingeAngle,
+  lightFrames,
+  modeFor,
+  openProgress,
+  plan,
+  totalMs,
+  unfold,
+  type FoldMode,
+  type PanelId,
+} from './fold';
 
 const modes: FoldMode[] = ['paper', 'simple', 'fade'];
 
 describe('fold plan', () => {
-  it('fits every move in 900 ms', () => {
+  it('fits every move in 1100 ms', () => {
     for (const m of modes) {
       for (const d of ['unfold', 'fold'] as const) expect(totalMs(plan(m, d))).toBeLessThanOrEqual(MAX_MS);
     }
   });
 
-  it('paper unfold: lift, then travel, then panels one after another, then content', () => {
+  it('paper unfold: lift, then travel, then the rows, then the column, then content', () => {
     const s = plan('paper', 'unfold');
     const at = (p: string) => s.find((x) => x.part === p)!;
     expect(at('lift').delay).toBe(0);
     expect(at('moveIn').delay).toBeGreaterThan(0);
-    const panels = PANEL_ORDER.map((p) => at(`open:${p}`));
-    expect(panels[0].delay).toBeGreaterThanOrEqual(at('moveIn').delay + at('moveIn').duration);
-    for (let i = 1; i < panels.length; i++) expect(panels[i].delay).toBeGreaterThan(panels[i - 1].delay);
-    const lastPanel = panels[panels.length - 1];
-    expect(at('contentIn').delay).toBeGreaterThanOrEqual(lastPanel.delay + lastPanel.duration - 60);
+    const [top, bottom, right] = HINGE_ORDER.map((h) => at(`open:${h}`));
+    // The packet has nearly arrived before the first flap opens.
+    expect(top.delay).toBeGreaterThanOrEqual(at('moveIn').delay + at('moveIn').duration - 30);
+    expect(bottom.delay).toBeGreaterThan(top.delay);
+    // The column swings as one piece: only once both rows have (all but) settled.
+    expect(right.delay).toBeGreaterThanOrEqual(top.delay + top.duration);
+    expect(right.delay).toBeGreaterThanOrEqual(bottom.delay + bottom.duration - 30);
+    expect(at('contentIn').delay).toBeGreaterThanOrEqual(right.delay + right.duration - 60);
   });
 
-  it('paper fold closes the panels in reverse and lands the box last', () => {
+  it('paper fold closes the column first, then the rows, and lands the box last', () => {
     const s = plan('paper', 'fold');
     const order = s.filter((x) => x.part.startsWith('close:')).sort((a, b) => a.delay - b.delay);
-    expect(order.map((x) => x.part)).toEqual(['close:right', 'close:left', 'close:bottom', 'close:top']);
+    expect(order.map((x) => x.part)).toEqual(['close:right', 'close:bottom', 'close:top']);
+    const right = order[0];
+    expect(order[1].delay).toBeGreaterThanOrEqual(right.delay + right.duration - 40);
     expect(s.at(-1)!.part).toBe('drop');
   });
 
@@ -39,6 +60,44 @@ describe('fold plan', () => {
 
   it('minimal expands without rotating panels', () => {
     expect(plan('simple', 'unfold').some((x) => x.part.startsWith('open:'))).toBe(false);
+  });
+
+  it('opens each fold from folded to flat with a small springy overshoot', () => {
+    for (const h of HINGE_ORDER) {
+      const a = (p: number) => hingeAngle(h, 'unfold', p);
+      expect(Math.abs(a(0))).toBe(180);
+      expect(a(1)).toBeCloseTo(0, 6);
+      const path = Array.from({ length: 101 }, (_, i) => a(i / 100));
+      const past = path.filter((x) => Math.sign(x) === -Math.sign(a(0)) && Math.abs(x) > 0.5);
+      expect(past.length).toBeGreaterThan(0);
+      expect(Math.max(...path.map(Math.abs).slice(80))).toBeLessThan(9);
+      // Folding back never swings through the layers below.
+      const back = Array.from({ length: 101 }, (_, i) => hingeAngle(h, 'fold', i / 100));
+      expect(back[0]).toBeCloseTo(0, 6);
+      expect(Math.abs(back[100])).toBe(180);
+      for (let i = 1; i < back.length; i++) expect(Math.abs(back[i])).toBeGreaterThanOrEqual(Math.abs(back[i - 1]));
+    }
+    expect(openProgress(0)).toBe(0);
+    expect(openProgress(1)).toBeCloseTo(1, 9);
+  });
+
+  it('shades a flap by its angle to the top-left light, and not at all once flat', () => {
+    expect(faceLight([0, 0, 1])).toEqual({ shade: 0, shine: 0 });
+    // turned towards the light (up and left): paler; away: darker
+    expect(faceLight([-0.5, -0.5, 0.707]).shine).toBeGreaterThan(0);
+    expect(faceLight([0.6, 0.6, 0.5]).shade).toBeGreaterThan(0.2);
+    for (const panel of Object.keys(CARRIED) as PanelId[]) {
+      for (const h of HINGE_ORDER) {
+        const { row, col } = CARRIED[panel];
+        if (row !== h && col !== h) continue;
+        const f = lightFrames(panel, h, 'unfold');
+        // the visible inside of a panel ends flat and unshaded
+        if (h === 'right' || !col) {
+          expect(f.in.shade.at(-1)!.opacity).toBe(0);
+          expect(f.in.shine.at(-1)!.opacity).toBe(0);
+        }
+      }
+    }
   });
 
   it('picks the mode from data-style and data-motion', () => {
@@ -61,38 +120,74 @@ describe('unfold and fold', () => {
 
   function build() {
     const box = el('button', {}, el('span', { 'data-front': '' }), el('span', { 'data-lift-shadow': '' }));
-    const panels = ['mid', ...PANEL_ORDER].map((p) => el('div', { 'data-panel': p }, el('i', { 'data-shade': '' })));
+    const face = (id: string) => el('div', { 'data-face': id }, el('i', { 'data-shade': '' }), el('i', { 'data-shine': '' }));
+    const leaf = (p: PanelId) => el('div', p === 'l1' ? { 'data-base': '' } : {}, face(`${p}-in`), face(`${p}-out`));
+    const col = (p: PanelId) => el('div', { 'data-hinge': 'right' }, leaf(p));
     const root = el(
       'dialog',
       {},
       el('div', { 'data-scrim': '' }),
-      el('div', { 'data-sheet': '' }, ...panels, el('div', { 'data-print': '' }), el('div', { 'data-content': '' })),
+      el(
+        'div',
+        { 'data-sheet': '' },
+        el('div', { 'data-cast': '' }),
+        leaf('l1'),
+        col('r1'),
+        el('div', { 'data-hinge': 'top' }, leaf('l0'), col('r0')),
+        el('div', { 'data-hinge': 'bottom' }, leaf('l2'), col('r2')),
+        el('div', { 'data-print': '' }),
+        el('div', { 'data-creases': '' }),
+        el('div', { 'data-content': '' }),
+      ),
     );
-    const calls: { el: Element; opts: KeyframeAnimationOptions }[] = [];
-    const animate = vi.fn(function (this: Element, _f: Keyframe[], opts: KeyframeAnimationOptions) {
-      calls.push({ el: this, opts });
+    const calls: { el: Element; opts: KeyframeAnimationOptions; frames: Keyframe[] }[] = [];
+    const animate = vi.fn(function (this: Element, frames: Keyframe[], opts: KeyframeAnimationOptions) {
+      calls.push({ el: this, opts, frames });
       return { finished: Promise.resolve(), cancel: vi.fn() } as unknown as Animation;
     });
     Element.prototype.animate = animate as unknown as Element['animate'];
     return { box, root, calls };
   }
 
-  it('animates every panel and its shade in paper mode', () => {
+  it('turns every hinge and shades every moving face in paper mode', () => {
     const { box, root, calls } = build();
     const anims = unfold(box, root, 'paper');
     expect(anims.length).toBe(calls.length);
-    for (const p of PANEL_ORDER) {
-      const panel = root.querySelector(`[data-panel="${p}"]`)!;
-      expect(calls.some((c) => c.el === panel)).toBe(true);
-      expect(calls.some((c) => c.el === panel.querySelector('[data-shade]'))).toBe(true);
+    const hinges = [...root.querySelectorAll('[data-hinge]')];
+    expect(hinges.length).toBe(5);
+    for (const h of hinges) expect(calls.some((c) => c.el === h)).toBe(true);
+    for (const p of ['l0', 'r0', 'r1', 'l2', 'r2']) {
+      for (const side of ['in', 'out']) {
+        const f = root.querySelector(`[data-face="${p}-${side}"]`)!;
+        expect(calls.some((c) => c.el === f.querySelector('[data-shade]'))).toBe(true);
+        expect(calls.some((c) => c.el === f.querySelector('[data-shine]'))).toBe(true);
+      }
     }
+    // the base never moves
+    expect(calls.some((c) => c.el.hasAttribute('data-base'))).toBe(false);
     for (const c of calls) expect(Number(c.opts.delay) + Number(c.opts.duration)).toBeLessThanOrEqual(MAX_MS);
+    // only transform and opacity are animated
+    for (const c of calls) {
+      for (const f of c.frames) {
+        expect(Object.keys(f).filter((k) => k !== 'offset').every((k) => k === 'transform' || k === 'opacity')).toBe(true);
+      }
+    }
+  });
+
+  it('lets later moves of one element take over without filling backwards', () => {
+    const { box, root, calls } = build();
+    unfold(box, root, 'paper');
+    const cast = calls.filter((c) => c.el.hasAttribute('data-cast'));
+    expect(cast.length).toBe(4);
+    expect(cast.map((c) => c.opts.fill)).toEqual(['both', 'forwards', 'forwards', 'forwards']);
+    // the box lifts (transform) and goes out (opacity): both fill backwards
+    expect(calls.filter((c) => c.el === box).every((c) => c.opts.fill === 'both')).toBe(true);
   });
 
   it('fade mode touches no panel and no transform', () => {
     const { box, root, calls } = build();
     unfold(box, root, 'fade');
-    expect(calls.some((c) => c.el.hasAttribute('data-panel'))).toBe(false);
+    expect(calls.some((c) => c.el.hasAttribute('data-hinge') || c.el.closest('[data-face]'))).toBe(false);
   });
 
   it('fold shows the box again', () => {

@@ -1,28 +1,39 @@
 /**
  * Fold and unfold choreography for a log box and its full sheet.
  *
- * Papercraft ("paper"): the box lifts (its shadow grows), the sheet takes its
- * place and travels to the centre (FLIP), then the folded panels rotate open
- * along their creases one after another, each leaving the shade it had while
- * folded, and the content settles in. Folding plays it back. Minimal
- * ("simple"): the sheet grows out of the box. Reduced motion ("fade"): a
- * 150 ms fade, nothing travels.
+ * Papercraft ("paper"): the sheet is a map fold, two columns by three rows.
+ * Folded, the right column lies over the left one and the double strip is
+ * letter-folded into rows, the bottom row up and then the top row down, so
+ * the box on the board is the outside of the top-left panel. On a click the
+ * box lifts (its shadow grows), the folded sheet takes its place and travels
+ * to the centre (FLIP), then the top row opens, then the bottom row (each with
+ * both columns), then the right column swings open. Each flap shades by its
+ * angle to the top-left key light, overshoots flat a little and settles.
+ * Folding plays it back. Minimal ("simple"): the sheet grows out of the box.
+ * Reduced motion ("fade"): a 150 ms fade, nothing travels.
  *
  * Everything is created at once with delays, so the whole move is a fixed
- * list of Web Animations on transform and opacity only.
+ * list of Web Animations on transform and opacity only. Curves that CSS
+ * easing cannot express (the springy hinge, the shading that follows it) are
+ * sampled into keyframes.
  *
  * Markup the functions expect inside the sheet root (the dialog):
  *   [data-scrim]                    dims the board
  *   [data-sheet]                    the paper that travels
- *     [data-panel="mid|top|bottom|left|right"], each with an optional [data-shade]
- *     [data-content]                text and controls, shown once open
+ *     [data-cast]                   its shadow, the size of the whole sheet
+ *     [data-base]                   the panel that stays put (where the box lands)
+ *     [data-hinge="top|bottom|right"]   the folds ("right" may occur once per row)
+ *     [data-face="<panel>-in|out"]  panel faces, each with [data-shade] and [data-shine]
+ *     [data-print]                  the box's print, on the outside of the top flap
+ *     [data-content], [data-creases]    shown once open
  * and inside the box: [data-front] (the panel the sheet grows from) and an
  * optional [data-lift-shadow].
  */
 
 export type FoldMode = 'paper' | 'simple' | 'fade';
 export type Direction = 'unfold' | 'fold';
-export type Panel = 'top' | 'bottom' | 'left' | 'right';
+/** The folds of the sheet: the top and bottom rows and the right column. */
+export type Hinge = 'top' | 'bottom' | 'right';
 export type Part =
   | 'lift'
   | 'drop'
@@ -34,12 +45,10 @@ export type Part =
   | 'sheetOut'
   | 'moveIn'
   | 'moveOut'
-  | `open:${Panel}`
-  | `close:${Panel}`
+  | `open:${Hinge}`
+  | `close:${Hinge}`
   | 'contentIn'
-  | 'contentOut'
-  | 'printIn'
-  | 'printOut';
+  | 'contentOut';
 
 export interface Step {
   part: Part;
@@ -48,14 +57,13 @@ export interface Step {
   easing: string;
 }
 
-export const MAX_MS = 900;
+export const MAX_MS = 1100;
 export const FADE_MS = 150;
-/** Order the panels open in; folding closes them in reverse. */
-export const PANEL_ORDER: readonly Panel[] = ['top', 'bottom', 'left', 'right'];
+/** Order the folds open in; folding closes them in reverse. */
+export const HINGE_ORDER: readonly Hinge[] = ['top', 'bottom', 'right'];
 
 const EASE_LIFT = 'cubic-bezier(.2,.7,.3,1)';
 const EASE_MOVE = 'cubic-bezier(.45,0,.2,1)';
-const EASE_PANEL = 'cubic-bezier(.33,.6,.25,1)';
 const EASE_OUT = 'cubic-bezier(.2,0,0,1)';
 
 const step = (part: Part, delay: number, duration: number, easing = EASE_OUT): Step => ({
@@ -89,27 +97,30 @@ export function plan(mode: FoldMode, dir: Direction): Step[] {
           step('boxIn', 220, 1, 'linear'),
         ];
   }
+  // Hinges are sampled (linear here, the curve is in the keyframes).
   if (dir === 'unfold') {
     return [
       step('lift', 0, 140, EASE_LIFT),
       step('scrimIn', 120, 300),
-      step('sheetIn', 120, 120),
+      step('sheetIn', 120, 90),
       step('moveIn', 120, 280, EASE_MOVE),
-      step('boxOut', 240, 1, 'linear'),
-      ...PANEL_ORDER.map((p, i) => step(`open:${p}`, 400 + i * 75, 190, EASE_PANEL)),
-      step('printOut', 700, 90),
-      step('contentIn', 780, 120),
+      step('boxOut', 220, 1, 'linear'),
+      step('open:top', 380, 240, 'linear'),
+      step('open:bottom', 480, 240, 'linear'),
+      step('open:right', 700, 280, 'linear'),
+      step('contentIn', 940, 140),
     ];
   }
   return [
     step('contentOut', 0, 100),
-    step('printIn', 60, 100),
-    ...[...PANEL_ORDER].reverse().map((p, i) => step(`close:${p}`, 60 + i * 70, 170, EASE_PANEL)),
-    step('moveOut', 440, 280, EASE_MOVE),
-    step('scrimOut', 440, 280),
-    step('sheetOut', 660, 60),
-    step('boxIn', 660, 1, 'linear'),
-    step('drop', 720, 140, EASE_LIFT),
+    step('close:right', 60, 240, 'linear'),
+    step('close:bottom', 270, 200, 'linear'),
+    step('close:top', 390, 200, 'linear'),
+    step('moveOut', 560, 280, EASE_MOVE),
+    step('scrimOut', 560, 280),
+    step('sheetOut', 820, 60),
+    step('boxIn', 820, 1, 'linear'),
+    step('drop', 860, 140, EASE_LIFT),
   ];
 }
 
@@ -123,72 +134,225 @@ export function modeFor(root: HTMLElement | undefined = globalThis.document?.doc
   return root?.dataset.style === 'minimal' ? 'simple' : 'paper';
 }
 
-// Folded angle of each panel about its crease. Folded, the sheet is the box:
-// the top panel stands back as the lid and the right one as the side face
-// (both turned 90° away from the camera, so the perspective shows them the way
-// the folded box does), while bottom and left lie folded flat behind the
-// front, hidden by backface-visibility until they swing round.
-const FOLDED: Record<Panel, string> = {
-  top: 'rotateX(90deg)',
-  right: 'rotateY(90deg)',
-  bottom: 'rotateX(-180deg)',
-  left: 'rotateY(-180deg)',
-};
-const SETTLE: Record<Panel, string> = {
-  top: 'rotateX(-5deg)',
-  right: 'rotateY(-5deg)',
-  bottom: 'rotateX(5deg)',
-  left: 'rotateY(5deg)',
-};
-// Shade on each panel as it opens (folded, half way, flat), from the top-left
-// key light: the lid faces the light, the side and the hidden flaps face away,
-// and each darkens as it turns edge-on before it lies flat in the light.
-const SHADE: Record<Panel, [number, number, number]> = {
-  top: [0.04, 0.32, 0],
-  right: [0.42, 0.58, 0],
-  bottom: [0.6, 0.42, 0],
-  left: [0.6, 0.34, 0],
-};
-const CAST_LIFTED = 'translate3d(40px,60px,0) scale(1.04)';
-// Same as the resting transform of .sheet-cast in app.css, so handing the
-// element back after the move changes nothing on screen.
-const CAST_DOWN = 'translate3d(6px, 10px, 0)';
-const FLAT = 'rotateX(0deg) rotateY(0deg)';
-const LIFTED = 'translate3d(0,-6px,0) scale(1.025)';
-const REST = 'translate3d(0,0,0) scale(1)';
+// ---------- the paper model ----------
 
-interface Geometry {
-  /** Sheet transform that lays its middle panel exactly over the box front. */
-  flip: string;
-  origin: string;
+interface HingeSpec {
+  axis: 'X' | 'Y';
+  /** Angle when folded. The flap turns towards the camera to get there. */
+  folded: number;
+  /**
+   * Offset when folded, px: depth keeps the layers apart (and in order: the
+   * bottom row lies under the top one), x and y are the hand-folded slop that
+   * lets the lower layers show along the bottom and right edges.
+   */
+  slop: [number, number, number];
+}
+export const HINGES: Record<Hinge, HingeSpec> = {
+  top: { axis: 'X', folded: -180, slop: [-1.5, -2, 4.6] },
+  bottom: { axis: 'X', folded: 180, slop: [1.5, 2.5, 2.6] },
+  right: { axis: 'Y', folded: -180, slop: [1, 1.5, 1.2] },
+};
+
+/** The six panels: the left column l0..l2 and the right column r0..r2, top down. */
+export type PanelId = 'l0' | 'l1' | 'l2' | 'r0' | 'r1' | 'r2';
+/** Which folds carry each panel: the row it is in, then the column. */
+export const CARRIED: Record<PanelId, { row?: 'top' | 'bottom'; col?: 'right' }> = {
+  l0: { row: 'top' },
+  r0: { row: 'top', col: 'right' },
+  l1: {},
+  r1: { col: 'right' },
+  l2: { row: 'bottom' },
+  r2: { row: 'bottom', col: 'right' },
+};
+
+const smooth = (p: number) => (p < 0.5 ? 4 * p * p * p : 1 - (-2 * p + 2) ** 3 / 2);
+const clamp01 = (p: number) => Math.min(1, Math.max(0, p));
+
+/** How far a flap has opened (0 folded, 1 flat), with a springy overshoot. */
+export function openProgress(p: number): number {
+  p = clamp01(p);
+  const k = 0.68;
+  const over = 0.035;
+  if (p <= k) return (1 + over) * smooth(p / k);
+  const r = (p - k) / (1 - k);
+  // Hermite falloff (flat at both ends) times half a wobble: past flat, back
+  // a little under, then still.
+  return 1 + over * (1 - r) ** 2 * (1 + 2 * r) * Math.cos(1.5 * Math.PI * r);
+}
+
+/** Angle of a hinge at progress `p` (0..1) of its open or close step, degrees. */
+export function hingeAngle(h: Hinge, dir: Direction, p: number): number {
+  const opened = dir === 'unfold' ? openProgress(p) : 1 - smooth(clamp01(p));
+  return HINGES[h].folded * (1 - opened);
+}
+
+function hingeTransform(h: Hinge, angle: number): string {
+  const { axis, folded, slop } = HINGES[h];
+  const k = Math.min(1, Math.abs(angle / folded));
+  const [x, y, z] = slop.map((v) => (v * k).toFixed(2));
+  return `translate3d(${x}px,${y}px,${z}px) rotate${axis}(${angle.toFixed(2)}deg)`;
+}
+
+const LIGHT = (() => {
+  const v = [-0.42, -0.58, 0.7];
+  const n = Math.hypot(...v);
+  return v.map((x) => x / n) as [number, number, number];
+})();
+const AMBIENT = 0.42;
+
+/** World normal of a panel's inside face, from its row and column angles. */
+function normal(rowDeg: number, colDeg: number): [number, number, number] {
+  const ar = (rowDeg * Math.PI) / 180;
+  const ac = (colDeg * Math.PI) / 180;
+  return [Math.sin(ac), -Math.cos(ac) * Math.sin(ar), Math.cos(ac) * Math.cos(ar)];
 }
 
 /**
- * In paper mode the middle panel lands on the box front, and the box's print
- * is laid on it at the box's own size, scaled up to fill it; otherwise the
+ * Light on a face against a flat face: shade (a dark wash) when it is turned
+ * away from the key light, shine (a pale one) when it is turned towards it.
+ */
+export function faceLight(n: [number, number, number]): { shade: number; shine: number } {
+  const lit = (d: number) => AMBIENT + (1 - AMBIENT) * Math.max(0, d);
+  const rel = lit(n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]) / lit(LIGHT[2]);
+  return {
+    shade: +Math.min(0.6, Math.max(0, (1 - rel) * 0.7)).toFixed(3),
+    shine: +Math.min(0.45, Math.max(0, (rel - 1) * 1.5)).toFixed(3),
+  };
+}
+
+const SAMPLES = 16;
+const samples = (n = SAMPLES) => Array.from({ length: n + 1 }, (_, i) => i / n);
+
+/** Angle of the other fold carrying a panel while `h` moves: still folded if it opens later. */
+function heldAngle(other: Hinge | undefined, h: Hinge): number {
+  if (!other || other === h) return 0;
+  return HINGE_ORDER.indexOf(other) > HINGE_ORDER.indexOf(h) ? HINGES[other].folded : 0;
+}
+
+/** Shade and shine keyframes of both faces of `panel` while hinge `h` moves. */
+export function lightFrames(
+  panel: PanelId,
+  h: Hinge,
+  dir: Direction,
+): Record<'in' | 'out', { shade: Keyframe[]; shine: Keyframe[] }> {
+  const { row, col } = CARRIED[panel];
+  const out = { in: { shade: [] as Keyframe[], shine: [] as Keyframe[] }, out: { shade: [] as Keyframe[], shine: [] as Keyframe[] } };
+  for (const p of samples()) {
+    const a = hingeAngle(h, dir, p);
+    const rowDeg = row === h ? a : heldAngle(row, h);
+    const colDeg = col === h ? a : heldAngle(col, h);
+    const n = normal(rowDeg, colDeg);
+    for (const [face, m] of [
+      ['in', n],
+      ['out', [-n[0], -n[1], -n[2]]],
+    ] as const) {
+      const l = faceLight(m as [number, number, number]);
+      out[face].shade.push({ opacity: l.shade, offset: p });
+      out[face].shine.push({ opacity: l.shine, offset: p });
+    }
+  }
+  return out;
+}
+
+/** Panels a fold carries. */
+const carriedBy = (h: Hinge) =>
+  (Object.keys(CARRIED) as PanelId[]).filter((p) => CARRIED[p].row === h || CARRIED[p].col === h);
+
+// The shadow the sheet casts, as the part of the full sheet's shadow that is
+// unfolded so far: the middle-left panel when folded, then the left column
+// growing up and down, then the whole sheet.
+const footprint = (open: number, lifted: boolean) => {
+  const [y, sx, sy] = [
+    [33.333, 0.5, 0.3333],
+    [0, 0.5, 0.6667],
+    [0, 0.5, 1],
+    [0, 1, 1],
+  ][open];
+  const [dx, dy] = lifted ? [34, 52] : [6, 10];
+  return `translate3d(${dx}px,${dy}px,0px) translate(0%,${y}%) scale(${sx},${sy})`;
+};
+
+const LIFTED = 'translate3d(0,-6px,0) scale(1.025)';
+const REST = 'translate3d(0,0,0) scale(1)';
+const LIFT_SCALE = 1.025;
+const LIFT_Y = -6;
+
+interface Geometry {
+  /** Sheet transform that lays its base panel exactly over the (lifted) box front. */
+  flip: string;
+  origin: string;
+  /** Print transform keyframes for moveIn (from the box to the centre). */
+  print: Keyframe[] | null;
+  /**
+   * Where the sheet rests while its right column is still folded: shifted
+   * right by a quarter of its width, so the folded part sits in the middle
+   * of the screen, as in the hands of whoever opens it.
+   */
+  held: string;
+}
+
+/**
+ * In paper mode the base panel lands on the box front, tilted and lifted like
+ * the box, and the box's print is laid on the top flap at the box's own size,
+ * scaled so it never distorts while the sheet changes shape; otherwise the
  * whole sheet lands on the box.
  */
 function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometry {
-  const target = (box.querySelector<HTMLElement>('[data-front]') ?? box).getBoundingClientRect();
-  const midEl = mode === 'paper' ? paper.querySelector<HTMLElement>('[data-panel="mid"]') : null;
-  const mid = (midEl ?? paper).getBoundingClientRect();
-  const print = paper.querySelector<HTMLElement>('[data-print]');
-  if (print && mode === 'paper' && target.width > 0) {
-    const k = mid.width / target.width;
-    print.style.width = `${target.width}px`;
-    print.style.height = `${mid.height / k}px`;
-    print.style.transform = `scale(${k.toFixed(4)})`;
+  const front = box.querySelector<HTMLElement>('[data-front]') ?? box;
+  const fr = front.getBoundingClientRect();
+  const br = box.getBoundingClientRect();
+  // Size without the tilt (the bounding box of a turned element is larger).
+  const fw = front.offsetWidth || fr.width;
+  const fh = front.offsetHeight || fr.height;
+  let cx = fr.left + fr.width / 2;
+  let cy = fr.top + fr.height / 2;
+  let lift = 1;
+  if (mode === 'paper') {
+    const bx = br.left + br.width / 2;
+    const by = br.top + br.height / 2;
+    cx = bx + (cx - bx) * LIFT_SCALE;
+    cy = by + (cy - by) * LIFT_SCALE + LIFT_Y;
+    lift = LIFT_SCALE;
   }
+  const tilt = parseFloat(getComputedStyle(box).rotate) || 0;
+  const baseEl = mode === 'paper' ? paper.querySelector<HTMLElement>('[data-base]') : null;
+  const base = (baseEl ?? paper).getBoundingClientRect();
   const sheet = paper.getBoundingClientRect();
-  const mcx = mid.left + mid.width / 2;
-  const mcy = mid.top + mid.height / 2;
-  const sx = target.width / Math.max(1, mid.width);
-  const sy = target.height / Math.max(1, mid.height);
-  const tx = target.left + target.width / 2 - mcx;
-  const ty = target.top + target.height / 2 - mcy;
+  const mcx = base.left + base.width / 2;
+  const mcy = base.top + base.height / 2;
+  const sx = (fw * lift) / Math.max(1, base.width);
+  const sy = (fh * lift) / Math.max(1, base.height);
+
+  let print: Keyframe[] | null = null;
+  const printEl = paper.querySelector<HTMLElement>('[data-print]');
+  if (printEl && mode === 'paper' && fw > 0 && fh > 0) {
+    const cw = base.width;
+    const ch = base.height;
+    // `f` is how folded-away the sheet is: 1 on the box, 0 in the centre.
+    // The print keeps its proportions and stays inside the flap.
+    const at = (f: number) => {
+      const px = 1 + (sx - 1) * f;
+      const py = 1 + (sy - 1) * f;
+      const u = Math.min((px * cw) / fw, (py * ch) / fh);
+      return `scale(${(u / px).toFixed(4)},${(u / py).toFixed(4)}) translate(-50%,-50%)`;
+    };
+    printEl.style.width = `${fw}px`;
+    printEl.style.height = `${fh}px`;
+    printEl.style.transform = at(0);
+    // moveIn eases with EASE_MOVE; with the same effect easing the offsets
+    // below are in eased progress, so each keyframe sits where the sheet is.
+    print = samples(12).map((e) => ({ transform: at(1 - e), offset: e }));
+  }
+  const shift = mode === 'paper' ? sheet.width / 4 : 0;
+  // Same function list as the flip, so the two interpolate function by function.
+  const held = `translate3d(${shift.toFixed(1)}px,0px,0) rotate(0deg) scale(1,1)`;
   return {
-    flip: `translate3d(${tx.toFixed(1)}px,${ty.toFixed(1)}px,0) scale(${sx.toFixed(4)},${sy.toFixed(4)})`,
+    held: mode === 'paper' ? held : 'none',
+    flip:
+      `translate3d(${(cx - mcx).toFixed(1)}px,${(cy - mcy).toFixed(1)}px,0) ` +
+      `rotate(${tilt.toFixed(3)}deg) scale(${sx.toFixed(4)},${sy.toFixed(4)})`,
     origin: `${(mcx - sheet.left).toFixed(1)}px ${(mcy - sheet.top).toFixed(1)}px`,
+    print,
   };
 }
 
@@ -201,6 +365,7 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
     if (el) out.push({ el, frames });
   };
   const liftShadow = q('[data-lift-shadow]', box);
+  const castOpen = (h: Hinge) => HINGE_ORDER.indexOf(h) + 1;
   switch (part) {
     case 'lift':
       add(box, [{ transform: REST }, { transform: LIFTED }]);
@@ -229,42 +394,55 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
       add(paper, [{ opacity: 1 }, { opacity: 0 }]);
       break;
     case 'moveIn':
-      if (geo) add(paper, [{ transform: geo.flip }, { transform: 'none' }]);
-      add(q('[data-cast]'), [{ transform: CAST_LIFTED }, { transform: CAST_DOWN }]);
+      if (geo) add(paper, [{ transform: geo.flip }, { transform: geo.held }]);
+      add(q('[data-cast]'), [{ transform: footprint(0, true) }, { transform: footprint(0, false) }]);
+      if (geo?.print) add(q('[data-print]'), geo.print);
       break;
     case 'moveOut':
-      if (geo) add(paper, [{ transform: 'none' }, { transform: geo.flip }]);
-      add(q('[data-cast]'), [{ transform: CAST_DOWN }, { transform: CAST_LIFTED }]);
-      break;
-    case 'printIn':
-      add(q('[data-print]'), [{ opacity: 0 }, { opacity: 1 }]);
-      break;
-    case 'printOut':
-      add(q('[data-print]'), [{ opacity: 1 }, { opacity: 0 }]);
+      if (geo) add(paper, [{ transform: geo.held }, { transform: geo.flip }]);
+      add(q('[data-cast]'), [{ transform: footprint(0, false) }, { transform: footprint(0, true) }]);
+      if (geo?.print) {
+        add(
+          q('[data-print]'),
+          [...geo.print].reverse().map((k) => ({ transform: k.transform, offset: 1 - Number(k.offset) })),
+        );
+      }
       break;
     case 'contentIn':
       add(q('[data-content]'), [
         { opacity: 0, transform: 'translate3d(0,6px,0)' },
         { opacity: 1, transform: 'translate3d(0,0,0)' },
       ]);
+      add(q('[data-creases]'), [{ opacity: 0 }, { opacity: 1 }]);
       break;
     case 'contentOut':
       add(q('[data-content]'), [{ opacity: 1 }, { opacity: 0 }]);
+      add(q('[data-creases]'), [{ opacity: 1 }, { opacity: 0 }]);
       break;
     default: {
-      const [verb, p] = part.split(':') as ['open' | 'close', Panel];
-      const panel = q(`[data-panel="${p}"]`);
-      const opening = [
-        { transform: FOLDED[p], offset: 0 },
-        { transform: SETTLE[p], offset: 0.82 },
-        { transform: FLAT, offset: 1 },
-      ];
-      const closing = [{ transform: FLAT }, { transform: FOLDED[p] }];
-      add(panel, verb === 'open' ? opening : closing);
-      const shade = panel?.querySelector('[data-shade]') ?? null;
-      const [folded, half, flat] = SHADE[p];
-      const s = [{ opacity: folded }, { opacity: half, offset: 0.5 }, { opacity: flat }];
-      add(shade, verb === 'open' ? s : [...s].reverse().map((f, i) => (i === 1 ? f : { opacity: f.opacity })));
+      const [verb, h] = part.split(':') as ['open' | 'close', Hinge];
+      const dir: Direction = verb === 'open' ? 'unfold' : 'fold';
+      const turn = samples().map((p) => ({ transform: hingeTransform(h, hingeAngle(h, dir, p)), offset: p }));
+      for (const el of paper.querySelectorAll(`[data-hinge="${h}"]`)) add(el, turn);
+      for (const panel of carriedBy(h)) {
+        const light = lightFrames(panel, h, dir);
+        for (const face of ['in', 'out'] as const) {
+          const f = q(`[data-face="${panel}-${face}"]`);
+          if (!f) continue;
+          add(f.querySelector('[data-shade]'), light[face].shade);
+          add(f.querySelector('[data-shine]'), light[face].shine);
+        }
+      }
+      const [from, to] = verb === 'open' ? [castOpen(h) - 1, castOpen(h)] : [castOpen(h), castOpen(h) - 1];
+      add(q('[data-cast]'), [{ transform: footprint(from, false) }, { transform: footprint(to, false) }]);
+      if (h === 'right' && geo && geo.held !== 'none') {
+        // The sheet slides back to the middle as its right column swings out.
+        const k = samples().map((p) => {
+          const o = dir === 'unfold' ? clamp01(openProgress(p)) : 1 - smooth(p);
+          return { offset: p, transform: geo.held.replace(/^translate3d\(([-\d.]+)px/, (_, x) => `translate3d(${(Number(x) * (1 - o)).toFixed(1)}px`) };
+        });
+        add(paper, k);
+      }
     }
   }
   return out;
@@ -280,40 +458,45 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   }
   const anims: Animation[] = [];
   const layers = new Set<HTMLElement>();
+  // An element may be moved by several steps (the cast, a flap's shading).
+  // Only its first move fills backwards; the later ones take over when they
+  // start, so the earlier one holds until then.
+  const seen = new Set<string>();
+  const ids = new Map<Element, number>();
   for (const s of steps) {
     for (const t of targets(s.part, box, root, paper, geo)) {
-      if (t.el instanceof HTMLElement && t.frames.some((f) => 'transform' in f)) layers.add(t.el);
+      const props = ['transform', 'opacity'].filter((p) => t.frames.some((f) => p in f));
+      if (!ids.has(t.el)) ids.set(t.el, ids.size);
+      const keys = props.map((p) => `${ids.get(t.el)}:${p}`);
+      const first = keys.some((k) => !seen.has(k));
+      keys.forEach((k) => seen.add(k));
+      if (t.el instanceof HTMLElement && props.includes('transform')) layers.add(t.el);
       anims.push(
         t.el.animate(t.frames, {
           delay: s.delay,
           duration: s.duration,
           easing: s.easing,
-          fill: 'both',
+          fill: first ? 'both' : 'forwards',
         }),
       );
     }
   }
-  // Promote only what moves, only while it moves.
-  for (const el of layers) el.style.willChange = 'transform, opacity';
+  // Promote only what moves, only while it moves. (Not opacity: that would
+  // flatten the hinges' 3D.)
+  for (const el of layers) el.style.willChange = 'transform';
   void done(anims).then(() => {
     for (const el of layers) el.style.willChange = '';
   });
   if (dir === 'unfold') {
     // Every part of the sheet ends in its own resting style, so hand each
     // element back as soon as its last move ends: it stops being a layer and
-    // its text is drawn sharp at full size while the other panels still open.
+    // its text is drawn sharp at full size while the other flaps still open.
     const byEl = new Map<Element, Animation[]>();
     anims.forEach((a) => {
       const el = (a.effect as KeyframeEffect | null)?.target;
       if (el && el !== box && !box.contains(el)) byEl.set(el, [...(byEl.get(el) ?? []), a]);
     });
     for (const [el, list] of byEl) {
-      // Not the box print: it ends hidden, which is not its resting style.
-      const endsHidden = list.some((a) => {
-        const kf = (a.effect as KeyframeEffect).getKeyframes();
-        return Number(kf[kf.length - 1]?.opacity ?? 1) === 0;
-      });
-      if (endsHidden) continue;
       void done(list).then(() => {
         if (list.some((a) => a.playState !== 'finished')) return;
         for (const a of list) a.cancel();

@@ -10,7 +10,8 @@
   import LogList from './LogList.svelte';
   import { apiFetch } from '../lib/api';
   import { kindLabel, sourceStale, stockFor } from '../lib/board';
-  import { done, fold, release, unfold, PANEL_ORDER } from '../lib/fold';
+  import { done, fold, release, unfold, type PanelId } from '../lib/fold';
+  import { crinkleUrl } from '../lib/textures';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import { mergeRows } from '../lib/virtual';
   import type { Host, LogRow, Source } from '../lib/types';
@@ -32,6 +33,11 @@
   const stock = $derived(stockFor(source.stack));
   const stale = $derived(sourceStale(host, source));
   const titleId = $derived(`sheet-title-${source.id}`);
+  // The same creases as the box on the board (its outside), and the sheet's
+  // own across the inside, continuous over the panels.
+  const crinkle = $derived(crinkleUrl(source.id, { w: 340, h: 210, count: 5, strength: 1.3 }));
+  const crinkleIn = $derived(crinkleUrl(source.id + 7919, { w: 1040, h: 840, count: 15, strength: 0.9 }));
+  const crinkleOut = $derived(crinkleUrl(source.id + 104729, { w: 520, h: 280, count: 4 }));
 
   // Live lines from the store join the sheet's own, longer buffer.
   $effect(() => {
@@ -148,6 +154,22 @@
   }
 </script>
 
+{#snippet leaf(id: PanelId)}
+  <div class="leaf leaf-{id}" data-base={id === 'l1' ? '' : undefined}>
+    <div class="face face-in" data-face="{id}-in"><i class="shade" data-shade></i><i class="shine" data-shine></i></div>
+    {#if id !== 'l1'}
+      <div class="face face-out" data-face="{id}-out">
+        {#if id === 'l0'}
+          <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} {stale} /></span>
+        {:else if id === 'r1'}
+          <span class="flap-print">{host.name}, {kindLabel(host)}</span>
+        {/if}
+        <i class="shade" data-shade></i><i class="shine" data-shine></i>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 <dialog
   bind:this={dlg}
   class="sheet-dialog"
@@ -162,22 +184,42 @@
   {onkeydown}
 >
   <div class="sheet-scrim" data-scrim aria-hidden="true"></div>
-  <div class="sheet stock-{stock}" data-sheet>
+  <div
+    class="sheet stock-{stock}"
+    data-sheet
+    style:--crinkle={crinkle}
+    style:--crinkle-in={crinkleIn}
+    style:--crinkle-out={crinkleOut}
+  >
     <div class="sheet-cast" data-cast aria-hidden="true"></div>
+    <!-- A map fold, two columns by three rows. Folded: the right column over
+         the left, then the bottom row up and the top row down over the middle
+         left panel, which stays put. -->
     <div class="sheet-panels" aria-hidden="true">
-      <div class="panel panel-mid" data-panel="mid">
-        <span class="fbox-front box-print" data-print><BoxFace {source} lines={rows} {skipped} {stale} /></span>
-      </div>
-      {#each PANEL_ORDER as p (p)}
-        <div class="panel panel-{p}" data-panel={p}>
-          {#if p === 'left'}<span class="flap-print">{host.name}, {kindLabel(host)}</span>{/if}
-          <i class="panel-shade" data-shade></i>
+      <div class="fold">
+        {@render leaf('l1')}
+        <div class="hinge hinge-col hinge-mid" data-hinge="right">{@render leaf('r1')}</div>
+        <div class="hinge hinge-row hinge-top" data-hinge="top">
+          {@render leaf('l0')}
+          <div class="hinge hinge-col" data-hinge="right">{@render leaf('r0')}</div>
         </div>
-      {/each}
-      <span class="crease crease-top"></span>
-      <span class="crease crease-bottom"></span>
-      <span class="crease crease-left"></span>
-      <span class="crease crease-right"></span>
+        <div class="hinge hinge-row hinge-bottom" data-hinge="bottom">
+          {@render leaf('l2')}
+          <div class="hinge hinge-col" data-hinge="right">{@render leaf('r2')}</div>
+        </div>
+      </div>
+    </div>
+    <!-- What the folds left in the paper: a valley and a ridge line each. The
+         rows were folded as a double layer, so their creases turn from valley
+         to ridge where they cross the column crease. -->
+    <div class="sheet-creases" data-creases aria-hidden="true">
+      <i class="crease crease-v"></i>
+      <i class="crease crease-h crease-h1 is-valley"></i>
+      <i class="crease crease-h crease-h1 is-ridge"></i>
+      <i class="crease crease-h crease-h2 is-valley"></i>
+      <i class="crease crease-h crease-h2 is-ridge"></i>
+      <i class="crease-x crease-x1"></i>
+      <i class="crease-x crease-x2"></i>
     </div>
     <div class="sheet-content" data-content>
       <header class="sheet-head">

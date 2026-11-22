@@ -263,11 +263,8 @@
   background: var(--surface);
   box-shadow: 0 0 0 1px var(--border), 0 20px 50px rgba(0, 0, 0, 0.18);
 }
-[data-style='minimal'] .panel {
-  visibility: hidden;
-}
-[data-style='minimal'] .crease,
-[data-style='minimal'] .flap-print {
+[data-style='minimal'] .fold,
+[data-style='minimal'] .sheet-creases {
   display: none;
 }
 [data-style='minimal'] .sheet-head {

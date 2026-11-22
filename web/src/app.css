@@ -469,8 +469,7 @@ th {
 .fbox[data-out] {
   visibility: hidden;
 }
-.fbox-lid,
-.fbox-side,
+.fbox-ply,
 .fbox-shadow,
 .fbox-lift {
   position: absolute;
@@ -483,8 +482,7 @@ th {
 .fbox-lift {
   opacity: 0;
 }
-.fbox-lid,
-.fbox-side {
+.fbox-ply {
   display: none;
 }
 .fbox-front {
@@ -532,11 +530,12 @@ th {
   padding: 1px 8px;
   white-space: nowrap;
 }
-/* the box's print, laid on the sheet while it travels and unfolds */
+/* the box's print, on the outside of the sheet's top flap; fold.ts sizes it
+   and keeps it centred and in proportion while the sheet changes shape */
 .box-print {
   position: absolute;
-  left: 0;
-  top: 0;
+  left: 50%;
+  top: 50%;
   transform-origin: 0 0;
   min-height: 0;
   pointer-events: none;
@@ -548,12 +547,10 @@ th {
 }
 .sheet-cast {
   position: absolute;
-  left: var(--flap-x);
-  right: var(--flap-x);
-  top: var(--flap-top);
-  bottom: var(--flap-bottom);
+  inset: 0;
   pointer-events: none;
-  /* resting offset of the set-down shadow; fold.ts CAST_DOWN must match */
+  transform-origin: 0 0;
+  /* resting offset of the set-down shadow; fold.ts footprint() must match */
   transform: translate3d(6px, 10px, 0);
 }
 .fbox-meters {
@@ -640,98 +637,142 @@ th {
 .sheet-panels {
   position: absolute;
   inset: 0;
-  /* The camera looks from above and to the right, like at the folded boxes:
-     a lid standing back shows above the front, a side face to its right. */
-  perspective: 1800px;
-  perspective-origin: 140% -80%;
+  /* The camera looks down from above the sheet and a little to the left, so
+     a flap standing up shows its face and the right column, swinging open,
+     shows the inside of the paper. */
+  perspective: 2200px;
+  perspective-origin: 42% 10%;
 }
-.panel {
+/* The map fold: nested hinges, each turning about its crease. The middle
+   left panel is the base and never moves. */
+.fold,
+.hinge,
+.leaf {
   position: absolute;
-  backface-visibility: hidden;
+  transform-style: preserve-3d;
 }
-.panel-mid {
-  left: var(--flap-x);
-  right: var(--flap-x);
-  top: var(--flap-top);
-  bottom: var(--flap-bottom);
+.fold {
+  inset: 0;
 }
-.panel-top {
-  left: var(--flap-x);
-  right: var(--flap-x);
+.hinge-row {
+  left: 0;
+  width: 100%;
+  height: calc(100% / 3);
+}
+.hinge-top {
   top: 0;
-  height: var(--flap-top);
   transform-origin: 50% 100%;
 }
-.panel-bottom {
-  left: var(--flap-x);
-  right: var(--flap-x);
-  bottom: 0;
-  height: var(--flap-bottom);
-  transform-origin: 50% 0%;
+.hinge-bottom {
+  top: calc(200% / 3);
+  transform-origin: 50% 0;
 }
-.panel-left {
+.hinge-col {
+  left: 50%;
+  top: 0;
+  width: 50%;
+  height: 100%;
+  transform-origin: 0 50%;
+}
+.hinge-mid {
+  top: calc(100% / 3);
+  height: calc(100% / 3);
+}
+.leaf {
   left: 0;
   top: 0;
-  bottom: 0;
-  width: var(--flap-x);
-  transform-origin: 100% 50%;
+  width: 50%;
+  height: 100%;
 }
-.panel-right {
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: var(--flap-x);
-  transform-origin: 0% 50%;
+.hinge-col > .leaf {
+  width: 100%;
 }
-.panel-shade {
+.leaf-l1 {
+  top: calc(100% / 3);
+  height: calc(100% / 3);
+}
+.face {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  backface-visibility: hidden;
+}
+/* children animate on their own layers; they hide with their face */
+.face > * {
+  backface-visibility: hidden;
+}
+/* the outside of the paper; turned so it reads upright when folded */
+.face-out {
+  transform: rotateX(180deg);
+}
+.hinge-col .face-out {
+  transform: rotateY(180deg);
+}
+.shade,
+.shine {
   position: absolute;
   inset: 0;
   opacity: 0;
-  background: #1a120a;
+  pointer-events: none;
+}
+.shade {
+  /* paper in a flap never turns quite flat: the wash is uneven */
+  background: radial-gradient(130% 150% at 35% 25%, rgba(26, 18, 10, 0.72), #1a120a);
+}
+.shine {
+  background: radial-gradient(130% 150% at 30% 20%, #fffaf0, rgba(255, 250, 240, 0.6));
 }
 .flap-print {
   position: absolute;
   left: 50%;
   top: 50%;
   translate: -50% -50%;
-  rotate: -90deg;
   white-space: nowrap;
   font-size: 13px;
   font-weight: 650;
 }
-.crease {
+.sheet-creases {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.crease,
+.crease-x {
   position: absolute;
   pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.2s;
 }
-/* the marks the folds left, once the sheet lies flat */
-.sheet-dialog[data-phase='open'] .crease {
-  opacity: 1;
-}
-.crease-top {
-  top: var(--flap-top);
-  left: var(--flap-x);
-  right: var(--flap-x);
-  height: 2px;
-}
-.crease-bottom {
-  bottom: var(--flap-bottom);
-  left: var(--flap-x);
-  right: var(--flap-x);
-  height: 2px;
-}
-.crease-left {
-  left: var(--flap-x);
+.crease-v {
+  left: calc(50% - 6px);
   top: 0;
   bottom: 0;
-  width: 2px;
+  width: 12px;
 }
-.crease-right {
-  right: var(--flap-x);
-  top: 0;
-  bottom: 0;
-  width: 2px;
+.crease-h {
+  height: 12px;
+  width: 50%;
+}
+.crease-h1 {
+  top: calc(100% / 3 - 6px);
+}
+.crease-h2 {
+  top: calc(200% / 3 - 6px);
+}
+.crease-h.is-valley {
+  left: 0;
+}
+.crease-h.is-ridge {
+  left: 50%;
+}
+.crease-x {
+  left: calc(50% - 9px);
+  width: 18px;
+  height: 18px;
+}
+.crease-x1 {
+  top: calc(100% / 3 - 9px);
+}
+.crease-x2 {
+  top: calc(200% / 3 - 9px);
 }
 .sheet-content {
   position: absolute;

@@ -401,17 +401,27 @@
   color: #fff;
 }
 
-/* ---------- the folded box ---------- */
+/* ---------- the folded box: a sheet folded into a flat packet ----------
+   The top layer is the outside of the sheet (a warmer, slightly darker tone
+   than the inside). Its top and right edges are folds, rounded where the
+   paper wraps round: the top one rolls towards the key light, the right one
+   away from it. The bottom is the free edge of the top flap; it lifts a hair
+   and the lower layers show under it, never quite in line. */
 [data-style='papercraft'] .fbox {
   --focus: #1f1c18;
+  --lid: 0px;
+  --out: color-mix(in srgb, var(--stock) 84%, #cbb48e);
+  padding: 0 4px 5px 0;
   rotate: var(--tilt, 0deg);
   transition: transform 0.18s cubic-bezier(0.2, 0.7, 0.3, 1);
 }
 [data-style='papercraft'] .fbox-shadow {
-  border-radius: 2px;
+  inset: 1px 1px 2px 0;
+  border-radius: 3px 5px 3px 2px;
   box-shadow: var(--shadow-rest);
 }
 [data-style='papercraft'] .fbox-lift {
+  inset: 0 2px 3px 0;
   box-shadow: var(--shadow-lift);
 }
 [data-style='papercraft'] .fbox:hover:not([data-out]) {
@@ -424,81 +434,98 @@
 [data-style='papercraft'] .fbox:active {
   transform: none;
 }
-/* lid seen from just above: the top face recedes up and to the right */
-[data-style='papercraft'] .fbox-lid {
+/* the layers under the top flap */
+[data-style='papercraft'] .fbox-ply {
   display: block;
-  left: 0;
-  right: var(--lid);
-  top: 0;
-  height: var(--lid);
-  transform: skewX(-45deg);
-  transform-origin: 0 100%;
-  background-color: color-mix(in srgb, var(--stock) 72%, #fff);
+  inset: 0 4px 5px 0;
   background-image: var(--tex-paper, none);
-  border-radius: 2px 2px 0 0;
-  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.1);
 }
-[data-style='papercraft'] .fbox-notch {
-  position: absolute;
-  left: 50%;
-  bottom: 0;
-  width: 30px;
-  height: 7px;
-  margin-left: -15px;
-  border-radius: 0 0 15px 15px;
-  background: color-mix(in srgb, var(--stock) 55%, #3a2a1a);
-}
-/* the right side face, turned away from the light */
-[data-style='papercraft'] .fbox-side {
-  display: block;
-  right: 0;
-  top: var(--lid);
-  bottom: 0;
-  width: var(--lid);
-  transform: skewY(-45deg);
-  transform-origin: 0 0;
-  background-color: color-mix(in srgb, var(--stock) 62%, #2b1d10);
-  background-image: var(--tex-paper, none);
-  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.25);
-}
-[data-style='papercraft'] .fbox-front {
-  background-color: var(--stock);
-  background-image:
-    linear-gradient(135deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0) 42%, rgba(60, 40, 20, 0.05)),
+/* the next layer down: a cut edge, a thin lit lip in the top flap's shadow */
+[data-style='papercraft'] .fbox-ply-1 {
+  translate: var(--ply1-x, 1px) var(--ply1-y, 1.5px);
+  rotate: var(--ply1-r, 0deg);
+  border-radius: 2px 6px 1px 1px;
+  background-color: color-mix(in srgb, var(--out) 88%, #fff);
+  /* the top flap's loose corner stands off it at the bottom left */
+  background-image: radial-gradient(40px 14px at 0 100%, rgba(40, 25, 10, 0.32), rgba(40, 25, 10, 0)),
     var(--tex-paper, none);
-  border-radius: 0 0 2px 2px;
-  /* the card's cut edges: the left one catches the light, the bottom and the
-     crease into the side face fall into shade */
   box-shadow:
-    inset 1px 0 0 rgba(255, 255, 255, 0.7),
-    inset 0 -1.5px 0 rgba(60, 40, 20, 0.2),
-    inset -1.5px 0 0 rgba(60, 40, 20, 0.28);
+    inset 0 -1px 0 rgba(70, 50, 30, 0.22),
+    inset -1px 0 0 rgba(70, 50, 30, 0.3),
+    0 0.6px 0 rgba(70, 50, 30, 0.4);
 }
-/* The tuck flap: folded down from the lid over the front. It tilts towards
-   the key light, so it is a little lighter; its lower edge is a real paper
-   edge that casts a thin shadow on the front; a thumb notch is cut into it. */
-[data-style='papercraft'] .face-flap {
-  margin: 0 -1px;
-  background-color: color-mix(in srgb, var(--stock) 74%, #fff);
-  background-image: linear-gradient(rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0) 70%), var(--tex-paper, none);
+/* the bottom row, folded up underneath: its lower edge is a fold, rounded
+   and turned away from the light */
+[data-style='papercraft'] .fbox-ply-2 {
+  translate: var(--ply2-x, 2px) var(--ply2-y, 3px);
+  rotate: var(--ply2-r, 0deg);
+  border-radius: 2px 5px 5px 2px / 2px 5px 4px 2px;
+  background-color: color-mix(in srgb, var(--out) 76%, #5a4a34);
   box-shadow:
-    inset 0 1.5px 0 rgba(60, 40, 20, 0.2),
-    inset 0 3px 0 rgba(255, 255, 255, 0.75),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.85),
-    0 1.5px 0 rgba(60, 40, 20, 0.28),
-    1px 4px 5px -1px rgba(40, 25, 10, 0.42);
+    inset 0 -2.5px 2px -0.5px rgba(50, 32, 15, 0.42),
+    inset -2px 0 2px -1px rgba(50, 32, 15, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.4);
 }
-[data-style='papercraft'] .flap-notch {
-  display: block;
+[data-style='papercraft'] .fbox-front,
+[data-style='papercraft'] .leaf-l0 .face-out {
+  background-color: var(--out);
+  background-image:
+    linear-gradient(
+      rgba(110, 80, 50, 0.4),
+      rgba(255, 255, 255, 0.95) 1px,
+      rgba(255, 255, 255, 0.75) 2.5px,
+      rgba(255, 255, 255, 0.25) 5px,
+      rgba(255, 255, 255, 0) 8px,
+      rgba(60, 40, 20, 0.06) 10px,
+      rgba(60, 40, 20, 0) 14px
+    ),
+    linear-gradient(
+      to left,
+      rgba(60, 40, 22, 0.5),
+      rgba(60, 40, 22, 0.26) 1.5px,
+      rgba(60, 40, 22, 0.12) 4px,
+      rgba(60, 40, 22, 0.04) 8px,
+      rgba(60, 40, 22, 0) 12px
+    ),
+    var(--crinkle, none),
+    radial-gradient(120% 90% at 28% 22%, rgba(255, 255, 255, 0.24), rgba(255, 255, 255, 0) 62%),
+    linear-gradient(162deg, rgba(60, 40, 20, 0) 52%, rgba(60, 40, 20, 0.07)),
+    var(--tex-paper, none);
+  background-size: 100% 14px, 12px 100%, 100% 100%, 100% 100%, 100% 100%, auto;
+  background-position: top, right, 0 0, 0 0, 0 0, 0 0;
+  background-repeat: no-repeat, no-repeat, no-repeat, no-repeat, no-repeat, repeat;
+  border-radius: 4px 7px 5px 1.5px / 4px 7px 3px 1.5px;
+  /* the cut left edge and the free edge's lip catch the light; the free
+     edge stands a hair off the layer below and shades it */
+  box-shadow:
+    inset 1px 0 0 rgba(255, 255, 255, 0.6),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.5),
+    0 1px 0.8px rgba(40, 25, 10, 0.36),
+    0 2px 3px -1px rgba(40, 25, 10, 0.24);
+}
+[data-style='papercraft'] .fbox:hover .fbox-front {
+  box-shadow:
+    inset 1px 0 0 rgba(255, 255, 255, 0.6),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.5),
+    0 1.6px 1.2px rgba(40, 25, 10, 0.38),
+    0 3px 4px -1px rgba(40, 25, 10, 0.26);
+}
+/* the top flap's loose corner, bottom left, curls up into the light */
+[data-style='papercraft'] .fbox-front::before {
+  content: '';
   position: absolute;
-  left: 50%;
-  bottom: -1px;
-  width: 34px;
-  height: 8px;
-  margin-left: -17px;
-  border-radius: 0 0 17px 17px;
-  background: color-mix(in srgb, var(--stock) 92%, #3a2a1a);
-  box-shadow: inset 0 3px 3px -1px rgba(40, 25, 10, 0.45);
+  left: 0;
+  bottom: 0;
+  width: 46px;
+  height: 26px;
+  pointer-events: none;
+  border-bottom-left-radius: 1.5px;
+  background: linear-gradient(30deg, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.18) 30%, rgba(255, 255, 255, 0) 58%);
+}
+/* the name and stack, printed across the top with a printed rule under them */
+[data-style='papercraft'] .face-flap {
+  background: linear-gradient(rgba(60, 40, 20, 0.22), rgba(60, 40, 20, 0.22)) 14px 100% / calc(100% - 28px) 1px
+    no-repeat;
 }
 /* a strip of warning tape over the corner when usage is high */
 [data-style='papercraft'] .fbox.band-high .fbox-front::after,
@@ -521,9 +548,8 @@
 [data-style='papercraft'] .fbox:focus-visible {
   outline-offset: 5px;
 }
-[data-style='papercraft'] .fbox.is-idle .fbox-front,
-[data-style='papercraft'] .fbox.is-idle .flap-notch {
-  background-color: color-mix(in srgb, var(--stock) 88%, #8a8070);
+[data-style='papercraft'] .fbox.is-idle {
+  --out: color-mix(in srgb, var(--stock) 74%, #a79c88);
 }
 [data-style='papercraft'] .tag {
   background-color: var(--tape);
@@ -560,38 +586,79 @@
   background-repeat: no-repeat;
 }
 
-/* ---------- the unfolded sheet ---------- */
+/* ---------- the unfolded sheet ----------
+   The same paper, opened: the inside is the plain stock, the outside the
+   warmer tone of the box. Once flat, every panel still leans a little its
+   own way and the creases stay in it as relief. */
 [data-style='papercraft'] .sheet-dialog {
   --focus: #1f1c18;
 }
 [data-style='papercraft'] .sheet-scrim {
   background: rgba(16, 10, 4, 0.36);
 }
-[data-style='papercraft'] .panel {
+[data-style='papercraft'] .sheet {
+  --flap-x: 30px;
+  --out: color-mix(in srgb, var(--stock) 84%, #cbb48e);
+  width: min(1040px, calc(100vw - 56px));
+  height: min(840px, calc(100vh - 48px));
+}
+[data-style='papercraft'] .face-in {
   background-color: var(--stock);
-  background-image: var(--tex-paper, none);
+  background-image: var(--lean, none), var(--crinkle-in, none), var(--tex-paper, none);
+  background-size: 100% 100%, 200% 300%, auto;
+  background-position: 0 0, var(--at, 0 0), 0 0;
+  background-repeat: no-repeat, no-repeat, repeat;
+}
+/* each panel leans: lit where it rises from a valley, shaded where it runs
+   down into one */
+[data-style='papercraft'] .leaf-l0 .face-in {
+  --at: 0% 0%;
+  --lean: linear-gradient(176deg, rgba(255, 255, 255, 0.224), rgba(255, 255, 255, 0) 45%, rgba(60, 40, 20, 0.07));
+}
+[data-style='papercraft'] .leaf-r0 .face-in {
+  --at: 100% 0%;
+  --lean: linear-gradient(98deg, rgba(60, 40, 20, 0.056), rgba(255, 255, 255, 0.14) 40%, rgba(255, 255, 255, 0) 80%);
+}
+[data-style='papercraft'] .leaf-l1 .face-in {
+  --at: 0% 50%;
+  --lean: linear-gradient(8deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0) 50%, rgba(60, 40, 20, 0.063));
+}
+[data-style='papercraft'] .leaf-r1 .face-in {
+  --at: 100% 50%;
+  --lean: linear-gradient(190deg, rgba(60, 40, 20, 0.07), rgba(60, 40, 20, 0) 45%, rgba(255, 255, 255, 0.14));
+}
+[data-style='papercraft'] .leaf-l2 .face-in {
+  --at: 0% 100%;
+  --lean: linear-gradient(185deg, rgba(255, 255, 255, 0.196), rgba(255, 255, 255, 0) 55%, rgba(60, 40, 20, 0.056));
+}
+[data-style='papercraft'] .leaf-r2 .face-in {
+  --at: 100% 100%;
+  --lean: linear-gradient(80deg, rgba(60, 40, 20, 0.07), rgba(60, 40, 20, 0) 50%, rgba(255, 255, 255, 0.112));
+}
+[data-style='papercraft'] .face-out {
+  background-color: var(--out);
+  background-image: var(--crinkle-out, none), var(--tex-paper, none);
+  background-size: 100% 100%, auto;
+  /* a paper edge, so the layers of the packet read apart */
+  box-shadow: inset 0 0 0 1px rgba(90, 65, 40, 0.2);
 }
 /* The shadow the paper casts while it is carried: far and soft in the air,
    close and darker as it is set down. */
 [data-style='papercraft'] .sheet-cast {
   border-radius: 3px;
-  box-shadow: 22px 34px 50px rgba(10, 5, 0, 0.78), 5px 8px 12px rgba(10, 5, 0, 0.5);
+  box-shadow: 22px 34px 50px rgba(10, 5, 0, 0.7), 5px 8px 12px rgba(10, 5, 0, 0.45);
 }
 [data-style='papercraft'] .box-print {
   background: transparent;
   box-shadow: none;
 }
-[data-style='papercraft'] .panel-top { border-radius: 3px 3px 0 0; }
-[data-style='papercraft'] .panel-bottom { border-radius: 0 0 3px 3px; box-shadow: 14px 22px 30px -12px rgba(10, 5, 0, 0.5); }
-[data-style='papercraft'] .panel-left { border-radius: 3px 0 0 3px; box-shadow: 6px 26px 40px -16px rgba(10, 5, 0, 0.5); }
-[data-style='papercraft'] .panel-right { border-radius: 0 3px 3px 0; box-shadow: 18px 26px 40px -12px rgba(10, 5, 0, 0.55); }
 /* the whole sheet's shadow on the board, once it lies flat */
 [data-style='papercraft'] .sheet::before {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: 3px;
-  box-shadow: 4px 6px 0 rgba(10, 5, 0, 0.25), 24px 40px 70px -10px rgba(10, 5, 0, 0.6);
+  box-shadow: 3px 5px 0 rgba(10, 5, 0, 0.22), 24px 40px 70px -10px rgba(10, 5, 0, 0.55);
   opacity: 0;
   transition: opacity 0.2s;
 }
@@ -601,14 +668,43 @@
 [data-style='papercraft'] .flap-print {
   color: var(--muted);
 }
-/* faint crease marks where the box was folded: a valley and its lit edge */
-[data-style='papercraft'] .crease-top,
-[data-style='papercraft'] .crease-bottom {
-  background: linear-gradient(rgba(60, 40, 20, 0.13) 50%, rgba(255, 255, 255, 0.55) 50%);
+/* Creases, lit from the top left. A valley: shade on the near slope, light
+   on the far one. A ridge: the other way round. */
+[data-style='papercraft'] .crease-v {
+  background: linear-gradient(
+    90deg,
+    rgba(60, 40, 20, 0) 0,
+    rgba(60, 40, 20, 0.05) 28%,
+    rgba(60, 40, 20, 0.17) 47%,
+    rgba(255, 255, 255, 0.62) 54%,
+    rgba(255, 255, 255, 0.16) 72%,
+    rgba(255, 255, 255, 0) 100%
+  );
 }
-[data-style='papercraft'] .crease-left,
-[data-style='papercraft'] .crease-right {
-  background: linear-gradient(90deg, rgba(60, 40, 20, 0.13) 50%, rgba(255, 255, 255, 0.55) 50%);
+[data-style='papercraft'] .crease-h.is-valley {
+  background: linear-gradient(
+    rgba(60, 40, 20, 0) 0,
+    rgba(60, 40, 20, 0.05) 28%,
+    rgba(60, 40, 20, 0.17) 47%,
+    rgba(255, 255, 255, 0.62) 54%,
+    rgba(255, 255, 255, 0.16) 72%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+[data-style='papercraft'] .crease-h.is-ridge {
+  background: linear-gradient(
+    rgba(255, 255, 255, 0) 0,
+    rgba(255, 255, 255, 0.16) 28%,
+    rgba(255, 255, 255, 0.62) 46%,
+    rgba(60, 40, 20, 0.17) 53%,
+    rgba(60, 40, 20, 0.05) 72%,
+    rgba(60, 40, 20, 0) 100%
+  );
+}
+/* where two creases cross the paper is worn */
+[data-style='papercraft'] .crease-x {
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(60, 40, 20, 0.16), rgba(60, 40, 20, 0.06) 55%, rgba(60, 40, 20, 0));
 }
 [data-style='papercraft'] .sheet-title {
   font-size: 24px;
@@ -649,5 +745,10 @@
   }
   [data-style='papercraft'] .felt::before {
     inset: 7px;
+  }
+  [data-style='papercraft'] .sheet {
+    --flap-x: 12px;
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
   }
 }
