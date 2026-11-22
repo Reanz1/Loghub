@@ -106,7 +106,15 @@ impl Ctx {
         let mut db = common::source("docker:db", Some("data"));
         db.state = SourceState::Exited;
         let api = common::source("docker:api", Some("web"));
-        let ids = st.upsert_sources(&host, &[api, db]).unwrap();
+        let mut loop_ = common::source("docker:loop", None);
+        loop_.state = SourceState::Restarting;
+        let mut paused = common::source("docker:paused", None);
+        paused.state = SourceState::Paused;
+        let mut created = common::source("docker:created", None);
+        created.state = SourceState::Created;
+        let ids = st
+            .upsert_sources(&host, &[api, db, loop_, paused, created])
+            .unwrap();
         let api_id = ids.iter().find(|(k, _)| k == "docker:api").unwrap().1;
         let mut recent = common::line("docker:api", Level::Error, "boom");
         recent.ts_ms = now - 10 * MIN_MS;
@@ -131,9 +139,9 @@ async fn summary_counts_and_maxima() {
     assert_eq!(j["guests"]["running"], 2);
     assert_eq!(j["guests"]["stopped"], 1);
     assert_eq!(j["guests"]["removed"], 0);
-    assert_eq!(j["containers"]["total"], 2);
+    assert_eq!(j["containers"]["total"], 5);
     assert_eq!(j["containers"]["running"], 1);
-    assert_eq!(j["containers"]["down"], 1);
+    assert_eq!(j["containers"]["down"], 2);
     assert_eq!(j["collectors"]["online"], 0);
     assert_eq!(j["collectors"]["offline"], 0);
     assert_eq!(j["cpu_max"]["name"], "ct-c");
@@ -148,7 +156,7 @@ async fn summary_counts_and_maxima() {
         .map(|v| v.as_str().unwrap())
         .collect();
     down.sort();
-    assert_eq!(down, ["db", "vm-b"]);
+    assert_eq!(down, ["db", "loop", "vm-b"]);
     assert!(j["ts_ms"].as_i64().unwrap() > 0);
 }
 
@@ -182,7 +190,7 @@ async fn guests_and_guest_by_id() {
     let d = guests.iter().find(|g| g["name"] == "docker-main").unwrap();
     assert_eq!(d["kind"], "standalone");
     let srcs = d["sources"].as_array().unwrap();
-    assert_eq!(srcs.len(), 2);
+    assert_eq!(srcs.len(), 5);
     let api = srcs.iter().find(|s| s["name"] == "api").unwrap();
     assert_eq!(api["errors_1h"], 1);
     assert_eq!(api["state"], "running");
@@ -203,7 +211,7 @@ async fn containers_flat_list_has_guest_name() {
     let r = c.get("/api/v1/containers").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let list = r.json["containers"].as_array().unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 5);
     let db = list.iter().find(|s| s["name"] == "db").unwrap();
     assert_eq!(db["guest"], "docker-main");
     assert!(db["guest_id"].is_string());

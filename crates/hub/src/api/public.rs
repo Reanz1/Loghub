@@ -150,7 +150,7 @@ pub(crate) fn summary(st: &AppState, now: i64) -> Result<SummaryView, StoreError
             c.total += 1;
             match s.state {
                 SourceState::Running => c.running += 1,
-                SourceState::Exited => {
+                SourceState::Exited | SourceState::Restarting => {
                     c.down += 1;
                     down.push(s.name.clone());
                 }
