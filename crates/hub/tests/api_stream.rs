@@ -331,3 +331,32 @@ async fn summary_is_built_once_for_two_streams() {
     assert_eq!(b.event().await.0, "summary");
     assert_eq!(c.state.summary_cache.builds(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn change_shows_in_next_summary() {
+    let c = ctx();
+    let mut a = c.open("", M).await;
+    let mut b = c.open("", M).await;
+    assert_eq!(a.event().await.1["guests"]["total"], 0);
+    assert_eq!(b.event().await.1["guests"]["total"], 0);
+    c.state
+        .store
+        .upsert_proxmox_guests(&[loghub_hub::store::ProxmoxGuest {
+            node: "pve1".into(),
+            vmid: 101,
+            kind: loghub_hub::store::GuestKind::Qemu,
+            name: "vm-a".into(),
+            status: "running".into(),
+            cpu_pct: None,
+            mem_pct: None,
+        }])
+        .unwrap();
+    c.state.live.send(LiveEvent::InventoryChanged).unwrap();
+    assert_eq!(a.event().await.0, "inventory");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let (n, d) = a.event().await;
+    assert_eq!(
+        (n.as_str(), d["guests"]["total"].clone()),
+        ("summary", 1.into())
+    );
+}

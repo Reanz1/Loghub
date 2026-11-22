@@ -162,6 +162,7 @@ async fn stream(
         collector_ts,
         first: true,
         dirty: false,
+        dirty_gen: 0,
         last_summary: Instant::now(),
         check: tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY),
     };
@@ -191,11 +192,22 @@ enum Who {
 }
 
 /// The newest summary, shared by all streams so K widgets cost one build
-/// per [`SUMMARY_EVERY`], not K.
+/// per [`SUMMARY_EVERY`], not K. An entry is reused only if it is young and
+/// was built after the change that made the caller ask.
 #[derive(Default)]
 pub struct SummaryCache {
-    slot: Mutex<Option<(Instant, Arc<SummaryView>)>>,
+    slot: Mutex<Option<Cached>>,
+    /// Bumped on every change a stream sees.
+    generation: AtomicU64,
     builds: AtomicU64,
+}
+
+struct Cached {
+    /// Taken before the build started.
+    at: Instant,
+    /// Generation read before the build started.
+    generation: u64,
+    view: Arc<SummaryView>,
 }
 
 impl SummaryCache {
@@ -204,22 +216,35 @@ impl SummaryCache {
         self.builds.load(Ordering::Relaxed)
     }
 
-    /// The cached summary if younger than [`SUMMARY_EVERY`], else a fresh
-    /// one. Concurrent callers wait for one build.
-    async fn get(&self, st: &AppState) -> Option<Arc<SummaryView>> {
+    /// Records a change; returns its generation, to pass to [`get`](Self::get).
+    fn bump(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// A summary built at or after generation `min_gen` and less than
+    /// [`SUMMARY_EVERY`] ago, else a fresh one. Concurrent callers wait for
+    /// one build.
+    async fn get(&self, st: &AppState, min_gen: u64) -> Option<Arc<SummaryView>> {
         let mut slot = self.slot.lock().await;
-        if let Some((at, v)) = slot.as_ref()
-            && at.elapsed() < SUMMARY_EVERY
+        if let Some(c) = slot.as_ref()
+            && c.generation >= min_gen
+            && c.at.elapsed() < SUMMARY_EVERY
         {
-            return Some(v.clone());
+            return Some(c.view.clone());
         }
+        let at = Instant::now();
+        let generation = self.generation.load(Ordering::SeqCst);
         let (s, now) = (st.clone(), now_ms());
         match spawn_blocking_resume(move || summary(&s, now)).await {
             Ok(v) => {
                 self.builds.fetch_add(1, Ordering::Relaxed);
-                let v = Arc::new(v);
-                *slot = Some((Instant::now(), v.clone()));
-                Some(v)
+                let view = Arc::new(v);
+                *slot = Some(Cached {
+                    at,
+                    generation,
+                    view: view.clone(),
+                });
+                Some(view)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "stream: cannot build summary");
@@ -241,6 +266,8 @@ struct Conn {
     first: bool,
     /// Something changed since the last summary.
     dirty: bool,
+    /// Generation of the newest change this stream saw.
+    dirty_gen: u64,
     last_summary: Instant,
     /// Ticks every [`PING_EVERY`]: time to re-check the credential.
     check: tokio::time::Interval,
@@ -271,7 +298,7 @@ impl Conn {
                     Ok(ev) => self.on_event(ev),
                     Err(RecvError::Lagged(n)) => {
                         tracing::debug!(missed = n, "stream: subscriber lagged; resync");
-                        self.dirty = true;
+                        self.mark_dirty();
                         Some(Event::default().event("resync").data("{}"))
                     }
                     Err(RecvError::Closed) => return None,
@@ -292,10 +319,15 @@ impl Conn {
         }
     }
 
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_gen = self.st.summary_cache.bump();
+    }
+
     async fn summary(&mut self) -> Option<Event> {
         self.dirty = false;
         self.last_summary = Instant::now();
-        let v = self.st.summary_cache.get(&self.st).await?;
+        let v = self.st.summary_cache.get(&self.st, self.dirty_gen).await?;
         Some(event("summary", &*v))
     }
 
@@ -307,10 +339,10 @@ impl Conn {
             Who::Token(id) => {
                 let id = *id;
                 let now = now_ms();
-                match store::blocking(self.st.store.clone(), |s| s.list_api_tokens()).await {
-                    Ok(rows) => rows
-                        .iter()
-                        .any(|r| r.id == id && !r.revoked && r.expires_ms.is_none_or(|e| now < e)),
+                match store::blocking(self.st.store.clone(), move |s| s.api_token_by_id(id)).await {
+                    Ok(row) => {
+                        row.is_some_and(|r| !r.revoked && r.expires_ms.is_none_or(|e| now < e))
+                    }
                     Err(_) => true,
                 }
             }
@@ -338,7 +370,7 @@ impl Conn {
                 host_metrics: m,
                 sources,
             } => {
-                self.dirty = true;
+                self.mark_dirty();
                 if !self.wanted.metrics {
                     return None;
                 }
@@ -367,11 +399,40 @@ impl Conn {
                 ))
             }
             LiveEvent::InventoryChanged => {
-                self.dirty = true;
+                self.mark_dirty();
                 self.wanted
                     .inventory
                     .then(|| event("inventory", &json!({})))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{GuestKind, ProxmoxGuest, SqliteStore};
+
+    #[tokio::test]
+    async fn cache_rebuilds_for_a_newer_change() {
+        let st = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+        let cache = &st.summary_cache;
+        assert_eq!(cache.get(&st, 0).await.unwrap().guests.total, 0);
+        st.store
+            .upsert_proxmox_guests(&[ProxmoxGuest {
+                node: "pve1".into(),
+                vmid: 101,
+                kind: GuestKind::Qemu,
+                name: "vm-a".into(),
+                status: "running".into(),
+                cpu_pct: None,
+                mem_pct: None,
+            }])
+            .unwrap();
+        // Young and nothing newer asked for: the cached body is reused.
+        assert_eq!(cache.get(&st, 0).await.unwrap().guests.total, 0);
+        let g = cache.bump();
+        assert_eq!(cache.get(&st, g).await.unwrap().guests.total, 1);
+        assert_eq!(cache.builds(), 2);
     }
 }

@@ -864,6 +864,18 @@ impl Store for SqliteStore {
         raw.map(api_token_row).transpose()
     }
 
+    fn api_token_by_id(&self, id: i64) -> Result<Option<ApiTokenRow>> {
+        let raw = self
+            .conn()
+            .query_row(
+                &format!("{API_TOKEN_SELECT} WHERE id = ?1"),
+                params![id],
+                api_token_raw,
+            )
+            .optional()?;
+        raw.map(api_token_row).transpose()
+    }
+
     fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!("{API_TOKEN_SELECT} ORDER BY id"))?;
