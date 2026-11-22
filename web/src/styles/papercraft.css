@@ -391,6 +391,133 @@
   --kraft: #b5976f;
 }
 
+/* ---------- guest tray folded shut: two top flaps and packing tape ---------- */
+[data-style='papercraft'] .tray {
+  --lid-h: 46px;
+  --flap: color-mix(in srgb, var(--kraft) 82%, #f1d6a6);
+}
+[data-style='papercraft'] .tray.is-moving .tray-dark {
+  display: block;
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: #2a1606;
+  opacity: 0;
+}
+[data-style='papercraft'] .tray.is-collapsed .tray-lid,
+[data-style='papercraft'] .tray.is-moving .tray-lid {
+  display: block;
+  position: absolute;
+  /* The whole inside of the box, header row included (it stays on top, like
+     the labels stuck on the lid). */
+  inset: calc(-1 * var(--head-h, 0px)) 0 0;
+  z-index: 1;
+  pointer-events: none;
+  perspective: 4000px;
+}
+[data-style='papercraft'] .tray-flap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background-color: var(--flap);
+  background-image: var(--tex-kraft, none);
+  backface-visibility: hidden;
+}
+/* The flaps' cut side edges, a hair off the walls. */
+[data-style='papercraft'] .tray-flap::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-shadow:
+    inset 1px 0 0 rgba(70, 40, 12, 0.4),
+    inset -1px 0 0 rgba(70, 40, 12, 0.4);
+}
+/* The back flap is hinged at the back rim, the front one at the front rim;
+   they meet half way down the floor, the front one over the back one, so its
+   free edge throws a thin shadow. */
+[data-style='papercraft'] .tray-flap[data-flap='back'] {
+  top: 0;
+  height: calc(50% + var(--head-h, 0px) / 2);
+  transform-origin: 50% 0;
+  box-shadow: inset 0 1px 0 rgba(255, 240, 210, 0.35);
+}
+[data-style='papercraft'] .tray-flap[data-flap='front'] {
+  bottom: 0;
+  height: calc(50% - var(--head-h, 0px) / 2);
+  transform-origin: 50% 100%;
+  box-shadow:
+    0 -1px 0 rgba(70, 40, 12, 0.55),
+    0 -3px 5px -1px rgba(50, 25, 5, 0.35);
+}
+/* The back flap's shadow on the contents (lib/tray.ts scales it by angle). */
+[data-style='papercraft'] .tray-cast {
+  position: absolute;
+  top: 0;
+  left: 1%;
+  right: -1%;
+  height: calc(50% + var(--head-h, 0px) / 2);
+  transform-origin: 50% 0;
+  opacity: 0;
+  background: linear-gradient(180deg, rgba(30, 15, 2, 0.42), rgba(30, 15, 2, 0.5) 88%, rgba(30, 15, 2, 0));
+}
+/* corrugated cut edge along each flap's free edge */
+[data-style='papercraft'] .tray-flap::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: var(--tex-flute, none) left center / 9px 5px repeat-x;
+  opacity: 0.8;
+}
+[data-style='papercraft'] .tray-flap[data-flap='back']::after {
+  bottom: 0;
+}
+[data-style='papercraft'] .tray-flap[data-flap='front']::after {
+  top: 0;
+}
+[data-style='papercraft'] .tray-flap [data-shade],
+[data-style='papercraft'] .tray-flap [data-shine] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+[data-style='papercraft'] .tray-flap [data-shade] {
+  background: #1c0f03;
+}
+[data-style='papercraft'] .tray-flap [data-shine] {
+  background: #fff4dc;
+}
+/* Brown packing tape along the seam, wrapped over both end walls, its ends
+   torn on the dispenser's teeth. */
+[data-style='papercraft'] .tray-tape {
+  position: absolute;
+  left: -13px;
+  right: -13px;
+  bottom: calc(50% - var(--head-h, 0px) / 2 - 10px);
+  height: 20px;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(255, 236, 200, 0.45) 0 1px,
+      rgba(255, 236, 200, 0.12) 1px 30%,
+      rgba(255, 244, 222, 0.32) 42%,
+      rgba(255, 236, 200, 0.05) 58%,
+      rgba(60, 30, 5, 0.18) calc(100% - 1px),
+      rgba(60, 30, 5, 0.4) 100%
+    ),
+    linear-gradient(100deg, transparent 0 30%, rgba(255, 245, 225, 0.22) 38%, transparent 46%) no-repeat,
+    rgba(152, 92, 36, 0.86);
+  box-shadow: 0 1px 1.5px rgba(40, 20, 0, 0.4);
+  clip-path: polygon(
+    0 0, 100% 0,
+    calc(100% - 3px) 14%, 100% 28%, calc(100% - 3px) 42%, 100% 57%, calc(100% - 3px) 71%, 100% 86%, calc(100% - 3px) 100%,
+    0 100%,
+    3px 86%, 0 71%, 3px 57%, 0 42%, 3px 28%, 0 14%
+  );
+}
+
 /* ---------- gauges: coloured tape in a pencil outline ---------- */
 [data-style='papercraft'] .g-track {
   border: 1.2px solid rgba(31, 28, 24, 0.55);

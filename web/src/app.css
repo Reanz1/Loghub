@@ -427,6 +427,28 @@ th {
   margin: 4px 0 0;
   font-size: var(--fs-body);
 }
+/* Folding the tray shut (lib/tray.ts). The header stays above the lid; the
+   body's height is animated between the floor's and the closed lid's
+   (--lid-h), and the well clips the floor while it moves or is shut. */
+.tray-head {
+  position: relative;
+  z-index: 2;
+}
+.tray-body {
+  position: relative;
+}
+.tray.is-moving .tray-well,
+.tray.is-shut .tray-well {
+  height: 100%;
+  overflow: clip;
+}
+.tray.is-shut .tray-body {
+  height: var(--lid-h, 0px);
+}
+.tray-lid,
+.tray-dark {
+  display: none;
+}
 
 /* gauge */
 .gauge {
