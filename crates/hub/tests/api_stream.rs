@@ -52,11 +52,32 @@ impl Ctx {
 
     async fn open(&self, query: &str, scopes: &[Scope]) -> Sse {
         let t = self.token(scopes);
-        let mut req = Request::builder()
-            .uri(format!("/api/v1/stream{query}"))
-            .header(header::AUTHORIZATION, format!("Bearer {t}"))
-            .body(Body::empty())
-            .unwrap();
+        self.open_with(query, &t).await
+    }
+
+    async fn open_session(&self, cookie: &str) -> Sse {
+        self.send(
+            Request::builder()
+                .uri("/api/v1/stream")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn open_with(&self, query: &str, t: &str) -> Sse {
+        self.send(
+            Request::builder()
+                .uri(format!("/api/v1/stream{query}"))
+                .header(header::AUTHORIZATION, format!("Bearer {t}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn send(&self, mut req: Request<Body>) -> Sse {
         req.extensions_mut()
             .insert(ConnectInfo(std::net::SocketAddr::from((
                 [192, 0, 2, 1],
@@ -351,7 +372,7 @@ async fn change_shows_in_next_summary() {
             mem_pct: None,
         }])
         .unwrap();
-    c.state.live.send(LiveEvent::InventoryChanged).unwrap();
+    c.state.publish(LiveEvent::InventoryChanged);
     assert_eq!(a.event().await.0, "inventory");
     tokio::time::advance(Duration::from_secs(5)).await;
     let (n, d) = a.event().await;
@@ -359,4 +380,108 @@ async fn change_shows_in_next_summary() {
         (n.as_str(), d["guests"]["total"].clone()),
         ("summary", 1.into())
     );
+}
+
+#[tokio::test]
+async fn fifth_stream_on_a_token_is_refused_until_one_closes() {
+    use loghub_hub::api::stream::MAX_STREAMS_PER_TOKEN;
+    let c = ctx();
+    let t = c.token(M);
+    let mut open = Vec::new();
+    for _ in 0..MAX_STREAMS_PER_TOKEN {
+        let s = c.open_with("", &t).await;
+        assert_eq!(s.status, StatusCode::OK);
+        open.push(s);
+    }
+    let mut extra = c.open_with("", &t).await;
+    assert_eq!(extra.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(extra.chunk().await, r#"{"error":"too_many_streams"}"#);
+    // Another token is not affected.
+    assert_eq!(c.open("", M).await.status, StatusCode::OK);
+    // Closing one stream frees its slot.
+    drop(open.pop());
+    assert_eq!(c.state.streams.open(), MAX_STREAMS_PER_TOKEN - 1);
+    assert_eq!(c.open_with("", &t).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn hub_wide_stream_cap_counts_sessions() {
+    use loghub_hub::api::stream::{MAX_STREAMS, MAX_STREAMS_PER_TOKEN};
+    let c = ctx();
+    let (cookie, _) = common::seed_session(&c.state);
+    // Sessions have no per-token cap but count toward the hub-wide one.
+    let mut held = Vec::new();
+    for _ in 0..MAX_STREAMS - MAX_STREAMS_PER_TOKEN {
+        let s = c.open_session(&cookie).await;
+        assert_eq!(s.status, StatusCode::OK);
+        held.push(s);
+    }
+    let t = c.token(M);
+    for _ in 0..MAX_STREAMS_PER_TOKEN {
+        let s = c.open_with("", &t).await;
+        assert_eq!(s.status, StatusCode::OK);
+        held.push(s);
+    }
+    assert_eq!(c.state.streams.open(), MAX_STREAMS);
+    assert_eq!(c.open("", M).await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        c.open_session(&cookie).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(held.remove(0));
+    assert_eq!(c.open("", M).await.status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_share_summary_builds_under_constant_change() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const K: usize = 6;
+    let c = ctx();
+    let stop = Arc::new(AtomicBool::new(false));
+    let publisher = {
+        let (st, stop) = (c.state.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                st.publish(LiveEvent::Metrics {
+                    host: HostId("h1".into()),
+                    origin: Origin::Collector,
+                    host_metrics: host_metrics(5.0),
+                    sources: Vec::new().into(),
+                });
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    };
+    // Streams opened at different moments, so their summary timers are
+    // out of phase.
+    let mut counts = Vec::new();
+    for _ in 0..K {
+        let mut s = c.open("", M).await;
+        assert_eq!(s.status, StatusCode::OK);
+        let n = Arc::new(AtomicUsize::new(0));
+        counts.push(n.clone());
+        tokio::spawn(async move {
+            while let Some(chunk) = s.body.next().await {
+                if chunk.starts_with("event: summary") {
+                    n.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    let before = c.state.summary_cache.builds();
+    let seen: Vec<usize> = counts.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let builds = c.state.summary_cache.builds() - before;
+    stop.store(true, Ordering::Relaxed);
+    publisher.await.unwrap();
+    // About one build per SUMMARY_EVERY (5 s), not one per stream.
+    assert!((5..=7).contains(&builds), "{builds} builds in 30 s");
+    for (i, n) in counts.iter().enumerate() {
+        let got = n.load(Ordering::Relaxed) - seen[i];
+        assert!(
+            (5..=7).contains(&got),
+            "stream {i}: {got} summaries in 30 s"
+        );
+    }
 }

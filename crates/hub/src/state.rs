@@ -28,10 +28,13 @@ pub struct AppState {
     pub api_touches: Arc<TokenTouches>,
     /// The hub summary shared by every SSE stream.
     pub summary_cache: Arc<crate::api::stream::SummaryCache>,
+    /// Open SSE stream counts, for the stream caps.
+    pub streams: Arc<crate::api::stream::StreamSlots>,
     pub tls_fingerprint: Fingerprint,
     pub public_url: Option<Url>,
-    /// Stored lines, metrics and inventory changes. Publishers never block;
-    /// lagging subscribers see `RecvError::Lagged`.
+    /// Stored lines, metrics and inventory changes. Publish with
+    /// [`publish`](Self::publish); publishers never block; lagging
+    /// subscribers see `RecvError::Lagged`.
     pub live: broadcast::Sender<LiveEvent>,
     /// One hour of CPU/RAM samples, fed by [`crate::history::spawn`].
     pub history: Arc<History>,
@@ -66,6 +69,7 @@ impl AppState {
             api_limiter: Arc::new(LoginLimiter::new()),
             api_touches: Arc::new(TokenTouches::default()),
             summary_cache: Arc::new(crate::api::stream::SummaryCache::default()),
+            streams: Arc::new(crate::api::stream::StreamSlots::default()),
             tls_fingerprint,
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,
@@ -73,6 +77,17 @@ impl AppState {
             registry: Arc::new(Registry::new()),
             server_tls: None,
         })
+    }
+
+    /// Sends `ev` to every [`live`](Self::live) subscriber. A change that can
+    /// alter the summary (metrics, inventory) first bumps the summary
+    /// generation, once per event, so SSE streams can share one build.
+    pub fn publish(&self, ev: LiveEvent) {
+        if !matches!(ev, LiveEvent::Lines { .. }) {
+            self.summary_cache.bump();
+        }
+        // Non-blocking; an error only means nobody is listening.
+        let _ = self.live.send(ev);
     }
 
     /// The setup code, if setup is still pending. The binary prints it once

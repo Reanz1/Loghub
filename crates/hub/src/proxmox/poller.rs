@@ -113,8 +113,7 @@ async fn apply(
     .await?;
     let (samples, inv) = samples;
     for (host, host_metrics) in samples {
-        // An error only means nobody is listening.
-        let _ = st.live.send(LiveEvent::Metrics {
+        st.publish(LiveEvent::Metrics {
             host,
             origin: Origin::Proxmox,
             host_metrics,
@@ -122,7 +121,7 @@ async fn apply(
         });
     }
     if last.as_ref() != Some(&inv) {
-        let _ = st.live.send(LiveEvent::InventoryChanged);
+        st.publish(LiveEvent::InventoryChanged);
     }
     *last = Some(inv);
     Ok(())

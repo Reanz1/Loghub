@@ -17,15 +17,18 @@
 //!
 //! A `: ping` comment goes out after 15 s without an event. Nothing here
 //! waits on a slow client: the broadcast channel drops the oldest events and
-//! the client is told to resync. Never log line text here.
+//! the client is told to resync. At most [`MAX_STREAMS_PER_TOKEN`] streams
+//! per token and [`MAX_STREAMS`] in all (sessions included) are open at
+//! once; more get `429 {"error":"too_many_streams"}`. Never log line text
+//! here.
 
 // Handlers return `Result<_, Response>` so `?` yields the JSON error body.
 #![allow(clippy::result_large_err)]
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
@@ -38,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use utoipa::IntoParams;
 
 use super::dashboard::{
@@ -60,6 +63,10 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 /// Most ids in `sources`; the rest are ignored.
 const MAX_SOURCES: usize = 500;
+/// Most open streams per API token.
+pub const MAX_STREAMS_PER_TOKEN: usize = 4;
+/// Most open streams hub-wide, sessions included.
+pub const MAX_STREAMS: usize = 64;
 
 /// Public stream route. Mount behind [`require_api`](crate::auth::require_api).
 pub fn router() -> Router<AppState> {
@@ -120,11 +127,11 @@ fn parse_sources(q: Option<&str>) -> Option<HashSet<SourceId>> {
     get,
     path = "/api/v1/stream",
     tag = "stream",
-    description = "Server-sent events (`text/event-stream`). Required scope: read:metrics, plus read:logs when `lines` is requested. Events: `summary` (the same JSON as `/summary`, sent first and then about every 5 s after a change), `metrics` (`{guest_id, metrics, sources:[{id, metrics}]}` for one host, as samples arrive), `inventory` (`{}`: hosts or sources changed, refetch `/guests`), `lines` (`{source_id, lines:[...]}`, only when requested), `resync` (`{}`: events were missed or could not be encoded, refetch everything). A comment line `: ping` is sent every 15 s as keep-alive and carries no data. The stream ends when the credential is revoked or expires. No `Last-Event-ID` replay: reconnect and refetch.",
+    description = "Server-sent events (`text/event-stream`). Required scope: read:metrics, plus read:logs when `lines` is requested. Events: `summary` (the same JSON as `/summary`, sent first and then at most every 5 s while something changed), `metrics` (one host's new sample, as samples arrive: `{\"guest_id\": \"<host id>\", \"metrics\": {\"cpu_pct\", \"mem_pct\", \"origin\": \"collector\"|\"proxmox\", \"ts_ms\", \"stale\": false}, \"sources\": [{\"id\", \"metrics\": {\"cpu_pct\", \"cpu_docker_pct\", \"mem_pct\", \"ts_ms\", \"stale\": false}}]}`), `inventory` (`{}`: hosts or sources changed, refetch `/guests`), `lines` (`{source_id, lines:[...]}`, only when requested), `resync` (`{}`: events were missed or could not be encoded, refetch everything). A comment line `: ping` is sent after 15 s without any write, as keep-alive; it carries no data. The stream ends when the credential is revoked or expires. At most 4 streams per token and 64 in all; more get `429 too_many_streams`. No `Last-Event-ID` replay: reconnect and refetch. Browsers cannot send `Authorization` with `EventSource`: read the stream with `fetch` and a streaming body reader.",
     params(StreamQuery),
     responses(
         (status = 200, description = "Event stream.", content_type = "text/event-stream", body = String),
-        (status = 400, description = "Unknown event name or bad source list.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks read:metrics, or `lines` was requested without read:logs.", body = ErrorBody)
+        (status = 400, description = "Unknown event name or bad source list.", body = ErrorBody), (status = 401, description = "Missing, invalid, expired or revoked credential.", body = ErrorBody), (status = 403, description = "Credential lacks read:metrics, or `lines` was requested without read:logs.", body = ErrorBody), (status = 429, description = "Too many open streams for this token or hub (`too_many_streams`), or too many failed tokens from this IP (`rate_limited`).", body = ErrorBody)
     ),
     security(("bearerAuth" = [])),
     extensions(("x-scope" = json!("read:metrics"))),
@@ -154,6 +161,12 @@ async fn stream(
         )
             .into_response());
     }
+    let token = match &principal {
+        Principal::Token { id, .. } => Some(*id),
+        Principal::Session(_) => None,
+    };
+    let slot = StreamSlots::acquire(&st.streams, token)
+        .ok_or_else(|| error(StatusCode::TOO_MANY_REQUESTS, "too_many_streams"))?;
     // Subscribe before anything else so no event is missed.
     let rx = st.live.subscribe();
     let collector_ts = if wanted.metrics {
@@ -172,7 +185,11 @@ async fn stream(
             Who::Session(cookies)
         }
     };
+    let mut check = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    // A slow credential check must not cause a burst of catch-up checks.
+    check.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let conn = Conn {
+        _slot: slot,
         who,
         st,
         rx,
@@ -183,7 +200,7 @@ async fn stream(
         dirty: false,
         dirty_gen: 0,
         last_summary: Instant::now(),
-        check: tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY),
+        check,
     };
     let events = futures_util::stream::unfold(conn, Conn::next);
     let sse = Sse::new(events).keep_alive(KeepAlive::new().interval(PING_EVERY).text("ping"));
@@ -210,13 +227,73 @@ enum Who {
     Session(HeaderMap),
 }
 
-/// The newest summary, shared by all streams so K widgets cost one build
-/// per [`SUMMARY_EVERY`], not K. An entry is reused only if it is young and
-/// was built after the change that made the caller ask.
+/// Open-stream counts behind [`MAX_STREAMS_PER_TOKEN`] and [`MAX_STREAMS`].
+#[derive(Debug, Default)]
+pub struct StreamSlots(StdMutex<SlotCounts>);
+
+#[derive(Debug, Default)]
+struct SlotCounts {
+    total: usize,
+    per_token: HashMap<i64, usize>,
+}
+
+impl StreamSlots {
+    /// Takes a slot for a stream of `token` (`None`: a session), or `None`
+    /// when a cap is reached. The slot is given back when the guard drops.
+    pub fn acquire(slots: &Arc<StreamSlots>, token: Option<i64>) -> Option<StreamSlot> {
+        let mut c = slots.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = token.map_or(0, |id| c.per_token.get(&id).copied().unwrap_or(0));
+        if c.total >= MAX_STREAMS || mine >= MAX_STREAMS_PER_TOKEN {
+            return None;
+        }
+        c.total += 1;
+        if let Some(id) = token {
+            c.per_token.insert(id, mine + 1);
+        }
+        Some(StreamSlot {
+            slots: slots.clone(),
+            token,
+        })
+    }
+
+    /// Streams open now.
+    pub fn open(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).total
+    }
+}
+
+/// One open stream; frees its slot on drop (the client went away or the
+/// stream ended).
+#[derive(Debug)]
+pub struct StreamSlot {
+    slots: Arc<StreamSlots>,
+    token: Option<i64>,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut c = self.slots.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.total = c.total.saturating_sub(1);
+        if let Some(id) = self.token
+            && let Some(n) = c.per_token.get_mut(&id)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.per_token.remove(&id);
+            }
+        }
+    }
+}
+
+/// The newest summary, shared by all streams so K widgets cost about one
+/// build per [`SUMMARY_EVERY`], not K. A young entry is always served; it
+/// counts as fresh for a caller only if it was built after the change that
+/// made the caller ask.
 #[derive(Default)]
 pub struct SummaryCache {
     slot: Mutex<Option<Cached>>,
-    /// Bumped on every change a stream sees.
+    /// Bumped once per published change, by
+    /// [`AppState::publish`](crate::state::AppState::publish).
     generation: AtomicU64,
     builds: AtomicU64,
 }
@@ -235,21 +312,26 @@ impl SummaryCache {
         self.builds.load(Ordering::Relaxed)
     }
 
-    /// Records a change; returns its generation, to pass to [`get`](Self::get).
-    fn bump(&self) -> u64 {
+    /// Records a change; call before publishing it.
+    pub(crate) fn bump(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// A summary built at or after generation `min_gen` and less than
-    /// [`SUMMARY_EVERY`] ago, else a fresh one. Concurrent callers wait for
-    /// one build.
-    async fn get(&self, st: &AppState, min_gen: u64) -> Option<Arc<SummaryView>> {
+    /// The generation of the newest published change.
+    fn current(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// The cached summary if it is less than [`SUMMARY_EVERY`] old, else a
+    /// new one. The flag is true when the body was built at or after
+    /// generation `min_gen`, i.e. it shows the caller's change. Concurrent
+    /// callers wait for one build.
+    async fn get(&self, st: &AppState, min_gen: u64) -> Option<(Arc<SummaryView>, bool)> {
         let mut slot = self.slot.lock().await;
         if let Some(c) = slot.as_ref()
-            && c.generation >= min_gen
             && c.at.elapsed() < SUMMARY_EVERY
         {
-            return Some(c.view.clone());
+            return Some((c.view.clone(), c.generation >= min_gen));
         }
         let at = Instant::now();
         let generation = self.generation.load(Ordering::SeqCst);
@@ -263,7 +345,7 @@ impl SummaryCache {
                     generation,
                     view: view.clone(),
                 });
-                Some(view)
+                Some((view, generation >= min_gen))
             }
             Err(e) => {
                 tracing::warn!(error = %e, "stream: cannot build summary");
@@ -274,6 +356,8 @@ impl SummaryCache {
 }
 
 struct Conn {
+    /// Held for the stream's life.
+    _slot: StreamSlot,
     who: Who,
     st: AppState,
     rx: broadcast::Receiver<LiveEvent>,
@@ -283,9 +367,9 @@ struct Conn {
     collector_ts: HashMap<HostId, i64>,
     /// The connect-time summary is still owed.
     first: bool,
-    /// Something changed since the last summary.
+    /// Something changed that no sent summary shows yet.
     dirty: bool,
-    /// Generation of the newest change this stream saw.
+    /// Generation current when this stream saw its newest change.
     dirty_gen: u64,
     last_summary: Instant,
     /// Ticks every [`PING_EVERY`]: time to re-check the credential.
@@ -340,13 +424,20 @@ impl Conn {
 
     fn mark_dirty(&mut self) {
         self.dirty = true;
-        self.dirty_gen = self.st.summary_cache.bump();
+        // The publisher bumped before sending, so this covers the change.
+        self.dirty_gen = self.st.summary_cache.current();
     }
 
+    /// Sends the shared summary. A young body that predates this stream's
+    /// change is sent too, but the stream stays dirty and asks again one
+    /// [`SUMMARY_EVERY`] later, by which time the shared entry is rebuilt:
+    /// streams share builds instead of each forcing its own.
     async fn summary(&mut self) -> Option<Event> {
-        self.dirty = false;
         self.last_summary = Instant::now();
-        let v = self.st.summary_cache.get(&self.st, self.dirty_gen).await?;
+        let (v, fresh) = self.st.summary_cache.get(&self.st, self.dirty_gen).await?;
+        if fresh {
+            self.dirty = false;
+        }
         Some(event("summary", &*v))
     }
 
@@ -432,11 +523,15 @@ mod tests {
     use super::*;
     use crate::store::{GuestKind, ProxmoxGuest, SqliteStore};
 
-    #[tokio::test]
-    async fn cache_rebuilds_for_a_newer_change() {
+    #[tokio::test(start_paused = true)]
+    async fn cache_serves_young_body_then_rebuilds() {
         let st = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
         let cache = &st.summary_cache;
-        assert_eq!(cache.get(&st, 0).await.unwrap().guests.total, 0);
+        let total = |r: Option<(Arc<SummaryView>, bool)>| {
+            let (v, fresh) = r.unwrap();
+            (v.guests.total, fresh)
+        };
+        assert_eq!(total(cache.get(&st, 0).await), (0, true));
         st.store
             .upsert_proxmox_guests(&[ProxmoxGuest {
                 node: "pve1".into(),
@@ -448,10 +543,35 @@ mod tests {
                 mem_pct: None,
             }])
             .unwrap();
-        // Young and nothing newer asked for: the cached body is reused.
-        assert_eq!(cache.get(&st, 0).await.unwrap().guests.total, 0);
+        // Young: the cached body is reused, but it predates change `g`.
+        assert_eq!(total(cache.get(&st, 0).await), (0, true));
         let g = cache.bump();
-        assert_eq!(cache.get(&st, g).await.unwrap().guests.total, 1);
+        assert_eq!(total(cache.get(&st, g).await), (0, false));
+        assert_eq!(cache.builds(), 1);
+        tokio::time::advance(SUMMARY_EVERY).await;
+        assert_eq!(total(cache.get(&st, g).await), (1, true));
         assert_eq!(cache.builds(), 2);
+    }
+
+    #[test]
+    fn slots_cap_per_token_and_overall() {
+        let slots = Arc::new(StreamSlots::default());
+        let mine: Vec<_> = (0..MAX_STREAMS_PER_TOKEN)
+            .map(|_| StreamSlots::acquire(&slots, Some(1)).unwrap())
+            .collect();
+        assert!(StreamSlots::acquire(&slots, Some(1)).is_none());
+        let other = StreamSlots::acquire(&slots, Some(2)).unwrap();
+        drop(mine);
+        assert_eq!(slots.open(), 1);
+        let _again = StreamSlots::acquire(&slots, Some(1)).unwrap();
+        drop(other);
+        let rest: Vec<_> = (1..MAX_STREAMS)
+            .map(|_| StreamSlots::acquire(&slots, None).unwrap())
+            .collect();
+        assert_eq!(slots.open(), MAX_STREAMS);
+        assert!(StreamSlots::acquire(&slots, None).is_none());
+        assert!(StreamSlots::acquire(&slots, Some(3)).is_none());
+        drop(rest);
+        assert_eq!(slots.open(), 1);
     }
 }

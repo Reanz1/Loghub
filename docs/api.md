@@ -109,7 +109,7 @@ Server-sent events (`text/event-stream`). Query: `events` (comma list of `summar
 | Event | Data |
 | --- | --- |
 | `summary` | the `/summary` body; on connect, then at most every 5 s while something changed |
-| `metrics` | `{"guest_id", "metrics", "sources":[{"id","metrics"}]}` for one host |
+| `metrics` | one host's new sample, as samples arrive (shape below) |
 | `inventory` | `{}`: hosts or sources changed, refetch `/guests` |
 | `lines` | `{"source_id", "lines":[...]}`, only when requested |
 | `resync` | `{}`: events were lost, refetch everything |
@@ -121,7 +121,15 @@ data: {"guests":{"total":1,...},"ts_ms":1795354442267}
 : ping
 ```
 
+A `metrics` event, exactly as sent (`origin` is `collector` or `proxmox`; a Proxmox sample is not sent while the host has a fresh collector one; `stale` is always `false` here; `sources` is empty for Proxmox samples):
+
+```json
+{"guest_id":"b3fea950-a543-45c5-a3b9-1f0d8d893eb9","metrics":{"cpu_pct":12.5,"mem_pct":40.0,"origin":"collector","ts_ms":1795354442267,"stale":false},"sources":[{"id":7,"metrics":{"cpu_pct":1.5,"cpu_docker_pct":1.0,"mem_pct":20.0,"ts_ms":1795354442267,"stale":false}}]}
+```
+
 - `: ping` is a comment line that keeps the connection alive. The hub sends it after 15 s in which it wrote nothing.
+- At most 4 streams per token and 64 in all (browser sessions included) are open at once. One more gets `429 {"error":"too_many_streams"}`; a slot frees when a stream closes.
+- In a browser, `EventSource` cannot send an `Authorization` header. Read the stream with `fetch` and `res.body.getReader()` instead.
 - Separately, a timer re-checks the credential every 15 s from connect, busy stream or not. A revoked or expired token ends the stream at the next check, so within 15 s.
 - No `Last-Event-ID` replay: reconnect and refetch.
 
