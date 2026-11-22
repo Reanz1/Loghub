@@ -9,6 +9,8 @@
   position: relative;
   min-height: 100vh;
   isolation: isolate;
+  /* Boards sliding off to the side must not make the page scroll. */
+  overflow: clip;
 }
 .stage-table {
   position: fixed;
@@ -36,6 +38,7 @@
 }
 .side-card {
   position: sticky;
+  z-index: 2;
   top: 20px;
   padding: 22px 18px 18px;
 }
@@ -75,13 +78,43 @@
 .side-out {
   margin: 26px 0 0 -8px;
 }
-.felt {
+/* The pages: one board each, stacked in the deck. While a slide runs, the
+   boards leaving are held out of the flow where they were (lib/slide.ts). */
+.deck {
   position: relative;
   margin: 20px 20px 20px 0;
+  min-width: 0;
+}
+.felt {
+  position: relative;
+  isolation: isolate;
   padding: 30px 36px 56px;
   min-width: 0;
   min-height: calc(100vh - 40px);
   box-sizing: border-box;
+}
+.felt.is-leaving {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+.felt.is-moving {
+  pointer-events: none;
+}
+/* the light a board loses as it leaves frame */
+.felt::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  border-radius: inherit;
+  background: #0b0703;
+  opacity: 0;
+  pointer-events: none;
+}
+/* focus lands on a page's heading after a slide; it is not a control */
+.felt h1[tabindex='-1']:focus {
+  outline: none;
 }
 
 .wordmark {
@@ -1030,8 +1063,10 @@ th {
   .wordmark-name {
     font-size: 22px;
   }
-  .felt {
+  .deck {
     margin: 8px;
+  }
+  .felt {
     padding: 20px 16px 40px;
     min-height: auto;
   }

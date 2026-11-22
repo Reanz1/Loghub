@@ -46,8 +46,28 @@
 [data-style='papercraft'] .stock-rose { --stock: #f2dcd7; }
 
 /* ---------- camera ---------- */
+/* The desk runs on to the right, so the camera can travel along it (the
+   pages further down the sidebar lie further right). The plate is sized and
+   placed as a cover of the viewport. */
 [data-style='papercraft'] .stage-table {
-  background: var(--tex-table, none) center / cover no-repeat, var(--ground);
+  --desk-w: max(100vw + 24px, (100vh + 24px) * 1.6);
+  --desk-x: calc((100vw + 24px - var(--desk-w)) / 2);
+  right: calc(-12px - 40vw);
+  background: var(--tex-table, none) var(--desk-x) 50% / var(--desk-w) auto no-repeat, var(--ground);
+}
+/* Past the plate's right edge the table runs on with the plate's own bare
+   middle, faded in over the edge so the things lying there trail off into
+   the blur instead of ending at a seam. */
+[data-style='papercraft'] .stage-table::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--desk-x) + var(--desk-w) - 90px);
+  right: 0;
+  background: var(--tex-table, none) calc(90px - var(--desk-w) * 0.35) 50% / var(--desk-w) auto no-repeat;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 90px);
+  mask-image: linear-gradient(to right, transparent, #000 90px);
 }
 [data-style='papercraft'] .stage-vignette {
   background: var(--tex-vignette, none) center / 100% 100% no-repeat;
@@ -175,9 +195,8 @@
 [data-style='papercraft'] .wm-front { fill: #d9e6ef; }
 [data-style='papercraft'] .wm-side { fill: #a9bccb; }
 [data-style='papercraft'] .wm-lines { fill: none; }
-[data-style='papercraft'] .side-links a {
-  z-index: 0;
-}
+/* The tape lies on the card, under every label: it slides from item to item
+   (lib/slide.ts) and must not cover the ones it passes. */
 [data-style='papercraft'] .side-links a[aria-current='page']::before,
 [data-style='papercraft'] .side-links a:hover::before {
   content: '';
