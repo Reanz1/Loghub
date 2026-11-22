@@ -30,6 +30,8 @@ pub struct AppState {
     pub summary_cache: Arc<crate::api::stream::SummaryCache>,
     /// Open SSE stream counts, for the stream caps.
     pub streams: Arc<crate::api::stream::StreamSlots>,
+    /// The `api` setting (CORS origins, Prometheus switch) in memory.
+    pub api_settings: Arc<crate::api::settings::ApiSettingsCache>,
     pub tls_fingerprint: Fingerprint,
     pub public_url: Option<Url>,
     /// Stored lines, metrics and inventory changes. Publish with
@@ -70,6 +72,7 @@ impl AppState {
             api_touches: Arc::new(TokenTouches::default()),
             summary_cache: Arc::new(crate::api::stream::SummaryCache::default()),
             streams: Arc::new(crate::api::stream::StreamSlots::default()),
+            api_settings: Arc::default(),
             tls_fingerprint,
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,

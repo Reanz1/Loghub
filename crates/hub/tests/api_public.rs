@@ -905,6 +905,33 @@ async fn cors_allowed_origin_gets_headers() {
 }
 
 #[tokio::test]
+async fn api_settings_cached_and_replaced_on_put() {
+    let c = ctx();
+    let origin = "https://dash.example:3000";
+    c.allow(&[origin]).await;
+    // Written behind the hub's back: the cached settings stay in force,
+    // so requests do not read the store.
+    c.state
+        .store
+        .set_setting(
+            loghub_hub::api::settings::API_SETTING,
+            &serde_json::json!({"prometheus_enabled": false, "allowed_origins": []}),
+        )
+        .unwrap();
+    let r = c.get_origin("/api/v1/summary", origin).await;
+    assert_eq!(r.headers["access-control-allow-origin"], origin);
+    assert_eq!(c.get("/api/v1/metrics").await.status, StatusCode::OK);
+    // A PUT replaces the cache at once.
+    let r = c
+        .put_api(serde_json::json!({ "prometheus_enabled": false, "allowed_origins": [] }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = c.get_origin("/api/v1/summary", origin).await;
+    assert!(r.headers.get("access-control-allow-origin").is_none());
+    assert_eq!(c.get("/api/v1/metrics").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn cors_unlisted_origin_gets_none() {
     let c = ctx();
     // Default: nothing allowed.

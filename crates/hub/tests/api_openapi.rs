@@ -205,13 +205,14 @@ async fn openapi_needs_no_auth_and_follows_cors() {
     assert_eq!(r.status, 200);
     assert!(r.headers.get("access-control-allow-origin").is_none());
 
-    state
-        .store
-        .set_setting(
-            loghub_hub::api::settings::API_SETTING,
-            &json!({"prometheus_enabled": true, "allowed_origins": [origin]}),
-        )
-        .unwrap();
+    let (cookie, csrf) = common::seed_session(&state);
+    let r = Req::new(Method::PUT, "/api/v1/settings/api")
+        .cookie(&cookie)
+        .csrf(&csrf)
+        .json(json!({"prometheus_enabled": true, "allowed_origins": [origin]}))
+        .send(&app)
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text);
     // No Authorization anywhere: the document is public and inside CORS.
     let r = Req::new(Method::GET, "/api/v1/openapi.json")
         .header("origin", origin)

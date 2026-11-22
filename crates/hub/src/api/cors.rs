@@ -1,5 +1,5 @@
-//! CORS for the public read API, computed per request from the stored
-//! `api.allowed_origins` setting (no restart needed).
+//! CORS for the public read API, from the `api.allowed_origins` setting
+//! (cached in [`AppState::api_settings`]; a change applies at once).
 //!
 //! An allowed `Origin` gets `Access-Control-Allow-Origin` and `Vary:
 //! Origin`; a preflight `OPTIONS` from it is answered `204` before

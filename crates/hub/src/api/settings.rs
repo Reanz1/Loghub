@@ -8,6 +8,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::fmt::Display;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -412,8 +413,7 @@ impl Default for ApiSettings {
     }
 }
 
-/// The stored API settings; defaults when unset or unreadable. Read per
-/// request, so a change applies at once.
+/// The stored API settings; defaults when unset or unreadable.
 pub fn stored_api(store: &dyn store::Store) -> store::Result<ApiSettings> {
     Ok(match store.get_setting(API_SETTING)? {
         None => ApiSettings::default(),
@@ -424,9 +424,39 @@ pub fn stored_api(store: &dyn store::Store) -> store::Result<ApiSettings> {
     })
 }
 
-/// [`stored_api`] off the async threads.
-pub(crate) async fn load_api(st: &AppState) -> store::Result<ApiSettings> {
-    store::blocking(st.store.clone(), |s| stored_api(s)).await
+/// The API settings in memory, so CORS and Prometheus do not read the
+/// store per request. Loaded on first use; [`put_api`] replaces it, so a
+/// change applies at once.
+#[derive(Debug, Default)]
+pub struct ApiSettingsCache(RwLock<Option<Arc<ApiSettings>>>);
+
+impl ApiSettingsCache {
+    fn get(&self) -> Option<Arc<ApiSettings>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, v: Arc<ApiSettings>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+
+    /// Stores `v` unless something (a racing `PUT`) already did.
+    fn fill(&self, v: Arc<ApiSettings>) -> Arc<ApiSettings> {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(v)
+            .clone()
+    }
+}
+
+/// The API settings: cached, else [`stored_api`] off the async threads.
+/// A store error is not cached.
+pub(crate) async fn load_api(st: &AppState) -> store::Result<Arc<ApiSettings>> {
+    if let Some(v) = st.api_settings.get() {
+        return Ok(v);
+    }
+    let v = store::blocking(st.store.clone(), |s| stored_api(s)).await?;
+    Ok(st.api_settings.fill(Arc::new(v)))
 }
 
 /// `scheme://host[:port]` with scheme http or https and nothing else.
@@ -458,7 +488,7 @@ fn parse_origin(raw: &str) -> Option<String> {
     extensions(("x-scope" = json!("session"))),
 )]
 async fn get_api(State(st): State<AppState>) -> Result<Response, Response> {
-    Ok(Json(load_api(&st).await.map_err(internal)?).into_response())
+    Ok(Json(&*load_api(&st).await.map_err(internal)?).into_response())
 }
 
 #[utoipa::path(
@@ -499,7 +529,9 @@ async fn put_api(
     })
     .await
     .map_err(internal)?;
-    Ok(Json(new).into_response())
+    let new = Arc::new(new);
+    st.api_settings.set(new.clone());
+    Ok(Json(&*new).into_response())
 }
 
 #[cfg(test)]
