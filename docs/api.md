@@ -11,7 +11,7 @@ Send `Authorization: Bearer <token>` on every request.
 - Format: `lht_` followed by 43 base64url characters.
 - Make tokens on the API page (or `POST /api/v1/tokens`). The secret is shown once. The hub stores only its SHA-256 and never returns a token or credential again.
 - A token has a name, an optional expiry (1 to 3650 days), a last-used time, and can be revoked.
-- A browser session (cookie plus CSRF header) works on the same routes and has every scope. Token management and `/api/v1/settings/api` also take a session; settings take a session only.
+- A browser session (cookie plus CSRF header) works on the same routes and has every scope. Token management takes a session or a token with the `admin` scope. `/api/v1/settings/api` takes a session only: a bearer token, even `admin`, gets `401 unauthorized`.
 
 ### Scopes
 
@@ -29,9 +29,9 @@ A valid token without the needed scope gets `403`.
 Errors are JSON: `{"error": "unauthorized"}`.
 
 - `401 unauthorized`: missing, unknown, expired or revoked token.
-- `403`: token lacks the scope.
-- `429 rate_limited` with `Retry-After`: bearer failures share a per-IP limiter, 5 failures per 15 minutes. While limited, even a valid token gets `429`. Valid requests never count.
-- `400`: bad query. `404`: unknown id or Prometheus switched off.
+- `403 {"error":"scope","needed":"<scope>"}`: token lacks the scope (for example `read:logs`).
+- `429 rate_limited` with `Retry-After`: only bearer failures count (`401`: unknown, revoked, expired or malformed token). The limit is 5 failures per 15 minutes per IP. A limited IP gets `429` even with a valid token. Requests with a valid token never count.
+- `400`: bad query. `404`: unknown id, or `{"error":"disabled"}` from `/api/v1/metrics` when Prometheus is switched off.
 
 The stored lines are the already masked ones; the API never serves raw text.
 
@@ -121,8 +121,8 @@ data: {"guests":{"total":1,...},"ts_ms":1795354442267}
 : ping
 ```
 
-- `: ping` is a comment sent after 15 s without an event. It is only keep-alive.
-- The hub re-checks the credential every 15 s. A revoked or expired token ends the stream within 15 s.
+- `: ping` is a comment line that keeps the connection alive. The hub sends it after 15 s in which it wrote nothing.
+- Separately, a timer re-checks the credential every 15 s from connect, busy stream or not. A revoked or expired token ends the stream at the next check, so within 15 s.
 - No `Last-Event-ID` replay: reconnect and refetch.
 
 ### `GET /api/v1/metrics` (read:metrics)
