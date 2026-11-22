@@ -293,3 +293,41 @@ async fn keepalive_ping() {
     tokio::time::advance(Duration::from_secs(16)).await;
     assert_eq!(s.chunk().await, ": ping\n\n");
 }
+
+#[tokio::test(start_paused = true)]
+async fn revoked_token_ends_stream() {
+    let c = ctx();
+    let t = c.token(M);
+    let id = c.state.store.list_api_tokens().unwrap()[0].id;
+    let mut req = Request::builder()
+        .uri("/api/v1/stream")
+        .header(header::AUTHORIZATION, format!("Bearer {t}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::from((
+            [192, 0, 2, 1],
+            40000,
+        ))));
+    let res = c.app.clone().oneshot(req).await.unwrap();
+    let mut body = res.into_body().into_data_stream();
+    assert!(body.next().await.is_some()); // summary
+    assert!(c.state.store.revoke_api_token(id).unwrap());
+    tokio::time::advance(Duration::from_secs(16)).await;
+    // Anything queued (a ping) may come first; the body must then end.
+    let end = tokio::time::timeout(Duration::from_secs(60), async {
+        while body.next().await.is_some() {}
+    })
+    .await;
+    assert!(end.is_ok(), "stream still open after revoke");
+}
+
+#[tokio::test]
+async fn summary_is_built_once_for_two_streams() {
+    let c = ctx();
+    let mut a = c.open("", M).await;
+    let mut b = c.open("", M).await;
+    assert_eq!(a.event().await.0, "summary");
+    assert_eq!(b.event().await.0, "summary");
+    assert_eq!(c.state.summary_cache.builds(), 1);
+}

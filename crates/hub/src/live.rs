@@ -44,14 +44,14 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use url::Url;
 
-use crate::api::dashboard::{COLLECTOR_FRESH_MS, host_metrics_json, source_metrics_json};
+use crate::api::dashboard::{collector_times, host_metrics_json, show_host, source_metrics_json};
 use crate::api::logs::LineView;
 use crate::auth::error;
 use crate::auth::session;
 use crate::ingest::LiveEvent;
 use crate::now_ms;
 use crate::state::AppState;
-use crate::store::{self, HostId, Origin, SourceId, StoredLine};
+use crate::store::{HostId, Origin, SourceId, StoredLine};
 
 /// Lines per second and source delivered to one connection (also the burst).
 pub const LINES_PER_SEC: f64 = 20.0;
@@ -238,17 +238,7 @@ impl Subscriber {
         sources: &[(SourceId, ContainerMetrics)],
         now_ms: i64,
     ) {
-        let show_host = match origin {
-            Origin::Collector => {
-                let ts = self.collector_ts.entry(host.clone()).or_insert(m.ts_ms);
-                *ts = (*ts).max(m.ts_ms);
-                true
-            }
-            Origin::Proxmox => self
-                .collector_ts
-                .get(host)
-                .is_none_or(|&ts| now_ms - ts >= COLLECTOR_FRESH_MS),
-        };
+        let show_host = show_host(&mut self.collector_ts, host, origin, m.ts_ms, now_ms);
         if show_host {
             self.hosts.insert(
                 host.0.clone(),
@@ -416,21 +406,6 @@ impl Conn {
         match serde_json::from_str::<ClientMsg>(text) {
             Ok(m) => self.sub.subscribe(&m.subscribe, Instant::now()),
             Err(_) => tracing::debug!("live: ignoring unparsable client message"),
-        }
-    }
-}
-
-/// Newest collector sample time per host, from the store.
-async fn collector_times(st: &AppState) -> HashMap<HostId, i64> {
-    match store::blocking(st.store.clone(), |s| s.latest_metrics()).await {
-        Ok(m) => m
-            .hosts
-            .into_iter()
-            .filter_map(|(h, p)| p.collector.map(|c| (h, c.ts_ms)))
-            .collect(),
-        Err(e) => {
-            tracing::warn!(error = %e, "live: cannot read latest metrics");
-            HashMap::new()
         }
     }
 }

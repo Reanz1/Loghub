@@ -24,29 +24,33 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 
-use super::dashboard::spawn_blocking_resume;
-use super::dashboard::{COLLECTOR_FRESH_MS, host_metrics_json, source_metrics_json};
+use super::dashboard::{
+    collector_times, host_metrics_json, show_host, source_metrics_json, spawn_blocking_resume,
+};
 use super::logs::LineView;
-use super::public::summary;
+use super::public::{SummaryView, summary};
 use crate::auth::scope::Scope;
-use crate::auth::{Principal, error, need};
+use crate::auth::{Principal, error, need, session};
 use crate::ingest::LiveEvent;
 use crate::now_ms;
 use crate::state::AppState;
-use crate::store::{self, HostId, Origin, SourceId};
+use crate::store::{self, HostId, SourceId};
 
 /// Quiet time before a `: ping` comment.
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -109,6 +113,7 @@ fn parse_sources(q: Option<&str>) -> Option<HashSet<SourceId>> {
 async fn stream(
     State(st): State<AppState>,
     principal: Principal,
+    headers: HeaderMap,
     Query(q): Query<StreamQuery>,
 ) -> Result<Response, Response> {
     let bad = || error(StatusCode::BAD_REQUEST, "bad_request");
@@ -137,7 +142,19 @@ async fn stream(
     } else {
         HashMap::new()
     };
+    let who = match &principal {
+        Principal::Token { id, .. } => Who::Token(*id),
+        Principal::Session(_) => {
+            // Kept to re-check the session while the stream is open.
+            let mut cookies = HeaderMap::new();
+            for v in headers.get_all(header::COOKIE) {
+                cookies.append(header::COOKIE, v.clone());
+            }
+            Who::Session(cookies)
+        }
+    };
     let conn = Conn {
+        who,
         st,
         rx,
         wanted,
@@ -146,6 +163,7 @@ async fn stream(
         first: true,
         dirty: false,
         last_summary: Instant::now(),
+        check: tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY),
     };
     let events = futures_util::stream::unfold(conn, Conn::next);
     let sse = Sse::new(events).keep_alive(KeepAlive::new().interval(PING_EVERY).text("ping"));
@@ -159,28 +177,60 @@ async fn stream(
         .into_response())
 }
 
-/// Newest collector sample time per host, from the store.
-async fn collector_times(st: &AppState) -> HashMap<HostId, i64> {
-    match store::blocking(st.store.clone(), |s| s.latest_metrics()).await {
-        Ok(m) => m
-            .hosts
-            .into_iter()
-            .filter_map(|(h, p)| p.collector.map(|c| (h, c.ts_ms)))
-            .collect(),
-        Err(e) => {
-            tracing::warn!(error = %e, "stream: cannot read latest metrics");
-            HashMap::new()
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct LinesMsg<'a> {
     source_id: i64,
     lines: Vec<LineView<'a>>,
 }
 
+/// Who opened the stream, to end it once that credential stops working.
+enum Who {
+    Token(i64),
+    /// The request's cookies.
+    Session(HeaderMap),
+}
+
+/// The newest summary, shared by all streams so K widgets cost one build
+/// per [`SUMMARY_EVERY`], not K.
+#[derive(Default)]
+pub struct SummaryCache {
+    slot: Mutex<Option<(Instant, Arc<SummaryView>)>>,
+    builds: AtomicU64,
+}
+
+impl SummaryCache {
+    /// Summaries built so far (tests).
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    /// The cached summary if younger than [`SUMMARY_EVERY`], else a fresh
+    /// one. Concurrent callers wait for one build.
+    async fn get(&self, st: &AppState) -> Option<Arc<SummaryView>> {
+        let mut slot = self.slot.lock().await;
+        if let Some((at, v)) = slot.as_ref()
+            && at.elapsed() < SUMMARY_EVERY
+        {
+            return Some(v.clone());
+        }
+        let (s, now) = (st.clone(), now_ms());
+        match spawn_blocking_resume(move || summary(&s, now)).await {
+            Ok(v) => {
+                self.builds.fetch_add(1, Ordering::Relaxed);
+                let v = Arc::new(v);
+                *slot = Some((Instant::now(), v.clone()));
+                Some(v)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "stream: cannot build summary");
+                None
+            }
+        }
+    }
+}
+
 struct Conn {
+    who: Who,
     st: AppState,
     rx: broadcast::Receiver<LiveEvent>,
     wanted: Wanted,
@@ -192,6 +242,8 @@ struct Conn {
     /// Something changed since the last summary.
     dirty: bool,
     last_summary: Instant,
+    /// Ticks every [`PING_EVERY`]: time to re-check the credential.
+    check: tokio::time::Interval,
 }
 
 fn event(name: &str, data: &impl Serialize) -> Event {
@@ -224,6 +276,12 @@ impl Conn {
                     }
                     Err(RecvError::Closed) => return None,
                 },
+                _ = self.check.tick() => {
+                    if !self.alive().await {
+                        return None;
+                    }
+                    None
+                }
                 () = tokio::time::sleep_until(due), if self.dirty && self.wanted.summary => {
                     self.summary().await
                 }
@@ -237,13 +295,24 @@ impl Conn {
     async fn summary(&mut self) -> Option<Event> {
         self.dirty = false;
         self.last_summary = Instant::now();
-        let st = self.st.clone();
-        let now = now_ms();
-        match spawn_blocking_resume(move || summary(&st, now)).await {
-            Ok(v) => Some(event("summary", &v)),
-            Err(e) => {
-                tracing::warn!(error = %e, "stream: cannot build summary");
-                None
+        let v = self.st.summary_cache.get(&self.st).await?;
+        Some(event("summary", &*v))
+    }
+
+    /// False once the token is revoked, expired or gone, or the session
+    /// ended. Store errors keep the stream open.
+    async fn alive(&self) -> bool {
+        match &self.who {
+            Who::Session(cookies) => !matches!(session::lookup(&self.st, cookies).await, Ok(None)),
+            Who::Token(id) => {
+                let id = *id;
+                let now = now_ms();
+                match store::blocking(self.st.store.clone(), |s| s.list_api_tokens()).await {
+                    Ok(rows) => rows
+                        .iter()
+                        .any(|r| r.id == id && !r.revoked && r.expires_ms.is_none_or(|e| now < e)),
+                    Err(_) => true,
+                }
             }
         }
     }
@@ -273,18 +342,8 @@ impl Conn {
                 if !self.wanted.metrics {
                     return None;
                 }
-                let show_host = match origin {
-                    Origin::Collector => {
-                        let ts = self.collector_ts.entry(host.clone()).or_insert(m.ts_ms);
-                        *ts = (*ts).max(m.ts_ms);
-                        true
-                    }
-                    Origin::Proxmox => self
-                        .collector_ts
-                        .get(&host)
-                        .is_none_or(|&ts| now_ms() - ts >= COLLECTOR_FRESH_MS),
-                };
-                if !show_host {
+                let show = show_host(&mut self.collector_ts, &host, origin, m.ts_ms, now_ms());
+                if !show {
                     return None;
                 }
                 let sources: Vec<Value> = sources

@@ -20,7 +20,7 @@ use crate::ingest::registry::ConnInfo;
 use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{
-    CollectorRow, HostId, HostSample, LatestMetrics, Origin, PerOrigin, SourceId, SourceRow,
+    self, CollectorRow, HostId, HostSample, LatestMetrics, Origin, PerOrigin, SourceId, SourceRow,
     StoreError,
 };
 
@@ -32,6 +32,44 @@ pub const COLLECTOR_FRESH_MS: i64 = 30_000;
 /// True when a sample taken at `ts_ms` is too old to present as current.
 pub fn is_stale(ts_ms: i64, now: i64) -> bool {
     now - ts_ms >= COLLECTOR_FRESH_MS
+}
+
+/// Newest collector sample time per host, from the store (seeds the
+/// `collector_ts` map of [`show_host`]).
+pub(crate) async fn collector_times(st: &AppState) -> HashMap<HostId, i64> {
+    match store::blocking(st.store.clone(), |s| s.latest_metrics()).await {
+        Ok(m) => m
+            .hosts
+            .into_iter()
+            .filter_map(|(h, p)| p.collector.map(|c| (h, c.ts_ms)))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "live: cannot read latest metrics");
+            HashMap::new()
+        }
+    }
+}
+
+/// Live-update form of [`pick_host_sample`]: records a collector sample in
+/// `collector_ts` and says whether a sample of `origin` taken at `ts_ms`
+/// should be shown. A Proxmox sample never hides a fresh collector one.
+pub(crate) fn show_host(
+    collector_ts: &mut HashMap<HostId, i64>,
+    host: &HostId,
+    origin: Origin,
+    ts_ms: i64,
+    now: i64,
+) -> bool {
+    match origin {
+        Origin::Collector => {
+            let ts = collector_ts.entry(host.clone()).or_insert(ts_ms);
+            *ts = (*ts).max(ts_ms);
+            true
+        }
+        Origin::Proxmox => collector_ts
+            .get(host)
+            .is_none_or(|&ts| now - ts >= COLLECTOR_FRESH_MS),
+    }
 }
 
 /// One hour, the window of the `errors_1h` counters.

@@ -26,6 +26,8 @@ pub struct AppState {
     pub api_limiter: Arc<LoginLimiter>,
     /// Last `last_used_ms` write per API token.
     pub api_touches: Arc<TokenTouches>,
+    /// The hub summary shared by every SSE stream.
+    pub summary_cache: Arc<crate::api::stream::SummaryCache>,
     pub tls_fingerprint: Fingerprint,
     pub public_url: Option<Url>,
     /// Stored lines, metrics and inventory changes. Publishers never block;
@@ -63,6 +65,7 @@ impl AppState {
             limiter: Arc::new(LoginLimiter::new()),
             api_limiter: Arc::new(LoginLimiter::new()),
             api_touches: Arc::new(TokenTouches::default()),
+            summary_cache: Arc::new(crate::api::stream::SummaryCache::default()),
             tls_fingerprint,
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,
