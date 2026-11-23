@@ -8,6 +8,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::fmt::Display;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -18,7 +19,9 @@ use loghub_tls::{Fingerprint, Strength};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
+use utoipa::ToSchema;
 
+use super::openapi::ErrorBody;
 use crate::auth::{JsonBody, error, internal_in};
 use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING, client::ProxmoxClient};
 use crate::state::AppState;
@@ -43,6 +46,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/settings/security/strength",
             get(get_strength).put(put_strength),
         )
+        .route("/api/v1/settings/api", get(get_api).put(put_api))
         .layer(middleware::map_response(super::no_store))
 }
 
@@ -383,6 +387,151 @@ async fn put_strength(
     st.registry.kick_all();
     tracing::info!(?strength, "collector encryption strength changed");
     Ok(Json(StrengthBody { strength }).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Public API: Prometheus switch and widget CORS origins
+
+/// Setting holding [`ApiSettings`] as one JSON object.
+pub const API_SETTING: &str = "api";
+const MAX_ORIGINS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiSettings {
+    pub prometheus_enabled: bool,
+    /// Normalised `scheme://host[:port]` origins allowed to call the public
+    /// API from a browser.
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for ApiSettings {
+    fn default() -> Self {
+        ApiSettings {
+            prometheus_enabled: true,
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+/// The stored API settings; defaults when unset or unreadable.
+pub fn stored_api(store: &dyn store::Store) -> store::Result<ApiSettings> {
+    Ok(match store.get_setting(API_SETTING)? {
+        None => ApiSettings::default(),
+        Some(v) => serde_json::from_value(v).unwrap_or_else(|_| {
+            tracing::warn!("stored api settings are malformed; using defaults");
+            ApiSettings::default()
+        }),
+    })
+}
+
+/// The API settings in memory, so CORS and Prometheus do not read the
+/// store per request. Loaded on first use; [`put_api`] replaces it, so a
+/// change applies at once.
+#[derive(Debug, Default)]
+pub struct ApiSettingsCache(RwLock<Option<Arc<ApiSettings>>>);
+
+impl ApiSettingsCache {
+    fn get(&self) -> Option<Arc<ApiSettings>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, v: Arc<ApiSettings>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+
+    /// Stores `v` unless something (a racing `PUT`) already did.
+    fn fill(&self, v: Arc<ApiSettings>) -> Arc<ApiSettings> {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(v)
+            .clone()
+    }
+}
+
+/// The API settings: cached, else [`stored_api`] off the async threads.
+/// A store error is not cached.
+pub(crate) async fn load_api(st: &AppState) -> store::Result<Arc<ApiSettings>> {
+    if let Some(v) = st.api_settings.get() {
+        return Ok(v);
+    }
+    let v = store::blocking(st.store.clone(), |s| stored_api(s)).await?;
+    Ok(st.api_settings.fill(Arc::new(v)))
+}
+
+/// `scheme://host[:port]` with scheme http or https and nothing else.
+/// Returns the normalised form (lower-case host, default port dropped).
+fn parse_origin(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !matches!(scheme, "http" | "https")
+        || rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', '\\'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    url.host_str().filter(|h| !h.is_empty())?;
+    Some(url.origin().ascii_serialization())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/api",
+    tag = "settings",
+    description = "Browser session only; API tokens are not accepted. Reads the public API settings. Required: session.",
+    responses(
+        (status = 200, description = "OK.", body = ApiSettings),
+        (status = 401, description = "No valid session.", body = ErrorBody)
+    ),
+    security(("sessionAuth" = [])),
+    extensions(("x-scope" = json!("session"))),
+)]
+async fn get_api(State(st): State<AppState>) -> Result<Response, Response> {
+    Ok(Json(&*load_api(&st).await.map_err(internal)?).into_response())
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/api",
+    tag = "settings",
+    description = "Browser session only; API tokens are not accepted. Replaces the public API settings (Prometheus switch, allowed widget origins). Origins are normalised and de-duplicated. Required: session, with the CSRF header.",
+    request_body = ApiSettings,
+    responses(
+        (status = 200, description = "The stored settings.", body = ApiSettings),
+        (status = 400, description = "invalid_origin: not a `scheme://host[:port]` origin, or more than 32.", body = ErrorBody), (status = 401, description = "No valid session.", body = ErrorBody), (status = 403, description = "Missing or wrong CSRF token (state-changing requests).", body = ErrorBody)
+    ),
+    security(("sessionAuth" = [])),
+    extensions(("x-scope" = json!("session"))),
+)]
+async fn put_api(
+    State(st): State<AppState>,
+    JsonBody(body): JsonBody<ApiSettings>,
+) -> Result<Response, Response> {
+    let invalid = || error(StatusCode::BAD_REQUEST, "invalid_origin");
+    if body.allowed_origins.len() > MAX_ORIGINS {
+        return Err(invalid());
+    }
+    let mut origins: Vec<String> = Vec::new();
+    for raw in &body.allowed_origins {
+        let o = parse_origin(raw).ok_or_else(invalid)?;
+        if !origins.contains(&o) {
+            origins.push(o);
+        }
+    }
+    let new = ApiSettings {
+        prometheus_enabled: body.prometheus_enabled,
+        allowed_origins: origins,
+    };
+    let value = serde_json::to_value(&new).map_err(internal)?;
+    store::blocking(st.store.clone(), move |s| {
+        s.set_setting(API_SETTING, &value)
+    })
+    .await
+    .map_err(internal)?;
+    let new = Arc::new(new);
+    st.api_settings.set(new.clone());
+    Ok(Json(&*new).into_response())
 }
 
 #[cfg(test)]

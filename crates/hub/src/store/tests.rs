@@ -5,6 +5,7 @@ use loghub_proto::{
 };
 
 use super::*;
+use crate::auth::scope::Scope;
 
 fn src(key: &str, name: &str) -> SourceInfo {
     SourceInfo {
@@ -46,11 +47,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -101,6 +102,32 @@ fn logs_before_paginates_oldest_first() {
     assert_eq!(page[0].source_id, sid);
     assert_eq!(page[0].level, Level::Info);
     assert_eq!(page[0].stream, Stream::Stdout);
+}
+
+#[test]
+fn error_counts_since_uses_time_index() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
+    let err = |ts| LogLine {
+        level: Level::Error,
+        ..line("boom", ts)
+    };
+    s.insert_lines(&[
+        (sid, err(10)),
+        (sid, err(100)),
+        (sid, err(200)),
+        (sid, line("fine", 150)),
+    ])
+    .unwrap();
+    let counts = s.error_counts_since(100).unwrap();
+    assert_eq!(counts.get(&sid), Some(&2));
+
+    let plan = s
+        .query_plan(super::sqlite::ERROR_COUNTS_SQL, rusqlite::params![100, 0])
+        .join("\n");
+    assert!(plan.contains("idx_log_lines_ts"), "plan: {plan}");
+    assert!(!plan.contains("idx_log_lines_source_id"), "plan: {plan}");
 }
 
 #[test]
@@ -304,4 +331,155 @@ async fn blocking_runs_and_propagates_panic() {
     assert_eq!(n, 0);
     let h = tokio::spawn(blocking(store, |_| -> () { panic!("boom") }));
     assert!(h.await.unwrap_err().is_panic());
+}
+
+#[test]
+fn api_token_roundtrip() {
+    let s = SqliteStore::memory().unwrap();
+    let hash = [7u8; 32];
+    let scopes = [Scope::ReadLogs, Scope::ReadMetrics];
+    let id = s
+        .create_api_token("widget", &hash, &scopes, Some(9_000), 1_000)
+        .unwrap();
+    let row = s.api_token_by_hash(&hash).unwrap().unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(row.name, "widget");
+    assert_eq!(row.scopes, scopes);
+    assert_eq!(row.created_ms, 1_000);
+    assert_eq!(row.expires_ms, Some(9_000));
+    assert_eq!(row.last_used_ms, None);
+    assert!(!row.revoked);
+    assert!(s.api_token_by_hash(&[8u8; 32]).unwrap().is_none());
+    let list = s.list_api_tokens().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+    assert!(!format!("{row:?}").contains("hash"));
+}
+
+#[test]
+fn api_token_revoke() {
+    let s = SqliteStore::memory().unwrap();
+    let hash = [1u8; 32];
+    let id = s
+        .create_api_token("a", &hash, &[Scope::Admin], None, 1)
+        .unwrap();
+    assert!(s.revoke_api_token(id).unwrap());
+    assert!(s.api_token_by_hash(&hash).unwrap().unwrap().revoked);
+    // Only the first revoke reports a change.
+    assert!(!s.revoke_api_token(id).unwrap());
+    assert!(!s.revoke_api_token(id + 100).unwrap());
+}
+
+#[test]
+fn api_token_touch() {
+    let s = SqliteStore::memory().unwrap();
+    let hash = [2u8; 32];
+    let id = s
+        .create_api_token("a", &hash, &[Scope::ReadMetrics], None, 1)
+        .unwrap();
+    s.touch_api_token(id, 5_000).unwrap();
+    assert_eq!(
+        s.api_token_by_hash(&hash).unwrap().unwrap().last_used_ms,
+        Some(5_000)
+    );
+}
+
+fn seeded_for_query(s: &SqliteStore) -> SourceId {
+    let h = s.create_standalone_host("h").unwrap();
+    let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
+    let mk = |text: &str, ts, level| {
+        let mut l = line(text, ts);
+        l.level = level;
+        (sid, l)
+    };
+    s.insert_lines(&[
+        mk("early error", 100, Level::Error),
+        mk("mid warn", 200, Level::Warn),
+        mk("mid info", 210, Level::Info),
+        mk("mid unknown", 220, Level::Unknown),
+        mk("late error", 300, Level::Error),
+        mk("disk 50%_done\\ ok", 250, Level::Info),
+        mk("disk 50xxdone\\ no", 251, Level::Info),
+    ])
+    .unwrap();
+    sid
+}
+
+fn texts(v: &[(SourceId, StoredLine)]) -> Vec<&str> {
+    v.iter().map(|(_, l)| l.text.as_str()).collect()
+}
+
+#[test]
+fn query_logs_filters() {
+    let s = SqliteStore::memory().unwrap();
+    let sid = seeded_for_query(&s);
+    let base = LogQuery {
+        limit: 100,
+        ..LogQuery::default()
+    };
+    // time window, inclusive
+    let r = s
+        .query_logs(&LogQuery {
+            since_ms: Some(200),
+            until_ms: Some(220),
+            ..base.clone()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["mid warn", "mid info", "mid unknown"]);
+    assert_eq!(r[0].0, sid);
+    // level >= warn: error and warn only, never unknown
+    let r = s
+        .query_logs(&LogQuery {
+            min_level: Some(Level::Warn),
+            ..base.clone()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["early error", "mid warn", "late error"]);
+    // no level filter keeps unknown
+    assert_eq!(s.query_logs(&base).unwrap().len(), 7);
+    // literal match of % _ \ , case-insensitive
+    let r = s
+        .query_logs(&LogQuery {
+            q: Some("50%_DONE\\".into()),
+            ..base.clone()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["disk 50%_done\\ ok"]);
+    // source filter
+    let r = s
+        .query_logs(&LogQuery {
+            sources: Some(vec![SourceId(sid.0 + 99)]),
+            ..base
+        })
+        .unwrap();
+    assert!(r.is_empty());
+}
+
+#[test]
+fn query_logs_limit_takes_newest_returns_oldest_first() {
+    let s = SqliteStore::memory().unwrap();
+    let sid = seeded_for_query(&s);
+    let all = s
+        .query_logs(&LogQuery {
+            limit: 100,
+            ..LogQuery::default()
+        })
+        .unwrap();
+    let r = s
+        .query_logs(&LogQuery {
+            limit: 2,
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(texts(&r), ["disk 50%_done\\ ok", "disk 50xxdone\\ no"]);
+    let r2 = s
+        .query_logs(&LogQuery {
+            limit: 2,
+            before_id: Some(r[0].1.id),
+            sources: Some(vec![sid]),
+            ..LogQuery::default()
+        })
+        .unwrap();
+    assert_eq!(texts(&r2), ["mid unknown", "late error"]);
+    assert_eq!(all.len(), 7);
 }

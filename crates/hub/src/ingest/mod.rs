@@ -483,8 +483,7 @@ impl Connection {
     }
 
     fn publish(&self, ev: LiveEvent) {
-        // Non-blocking; an error only means nobody is listening.
-        let _ = self.st.live.send(ev);
+        self.st.publish(ev);
     }
 
     async fn refresh_sources(&mut self) -> Result<(), End> {

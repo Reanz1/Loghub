@@ -249,6 +249,7 @@
     style:--crinkle-out={crinkleOut}
   >
     <div class="sheet-cast" data-cast aria-hidden="true"></div>
+    <div class="sheet-air" data-air aria-hidden="true"></div>
     <!-- A map fold, two columns by three rows. Folded: the right column over
          the left, then the bottom row up and the top row down over the middle
          left panel, which stays put. -->

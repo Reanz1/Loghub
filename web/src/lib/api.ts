@@ -25,10 +25,11 @@ export const setUnauthorizedHandler = (fn: (() => void) | null): void => {
 const LOGIN_PATH = '/api/v1/auth/login';
 
 /**
- * JSON request to the hub. Non-GET requests carry `X-CSRF-Token` and a JSON
- * content type. A 401 sends the router to `/login`.
+ * Request to the hub with the session, answered as it came (any status, any
+ * body). Non-GET requests carry `X-CSRF-Token` and a JSON content type. A 401
+ * sends the router to `/login`.
  */
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function apiResponse(path: string, init: RequestInit = {}): Promise<Response> {
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   if (method !== 'GET' && method !== 'HEAD') {
@@ -38,6 +39,17 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     }
   }
   const res = await fetch(path, { ...init, method, headers, credentials: 'same-origin' });
+  if (res.status === 401 && path !== LOGIN_PATH) {
+    csrf = null;
+    onUnauthorized?.();
+    navigate('/login');
+  }
+  return res;
+}
+
+/** JSON request to the hub (see `apiResponse`); a non-2xx answer throws `ApiError`. */
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await apiResponse(path, init);
   if (!res.ok) {
     let code = 'error';
     try {
@@ -47,11 +59,6 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       /* non-JSON error body */
     }
     const ra = Number(res.headers.get('Retry-After'));
-    if (res.status === 401 && path !== LOGIN_PATH) {
-      csrf = null;
-      onUnauthorized?.();
-      navigate('/login');
-    }
     throw new ApiError(res.status, code, Number.isFinite(ra) && ra > 0 ? ra : null);
   }
   if (res.status === 204) return undefined as T;

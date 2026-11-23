@@ -25,7 +25,14 @@ const at = (x: number, extra: Partial<LivePage['state']> = {}) => ({ ...REST, x,
 
 describe('direction from the sidebar order', () => {
   it('lists the shell views in sidebar order', () => {
-    expect(PAGE_ORDER).toEqual(['/', '/settings/sources', '/settings/appearance', '/settings/security']);
+    expect(PAGE_ORDER).toEqual(['/', '/settings/sources', '/settings/appearance', '/settings/security', '/connect']);
+  });
+
+  it('ends with the API page, below Security', () => {
+    expect(PAGE_ORDER.at(-1)).toBe('/connect');
+    expect(viewOf('/connect')).toBe('/connect');
+    expect(direction('/settings/security', '/connect')).toBe(1);
+    expect(direction('/connect', '/')).toBe(-1);
   });
 
   it('down the list is 1 (content travels left), up is -1, same view is 0', () => {
@@ -113,6 +120,7 @@ describe('the desk', () => {
     expect(deskOffset('paper', '/')).toBe(0);
     expect(deskOffset('paper', '/settings/sources')).toBe(-DESK_STEP_VW);
     expect(deskOffset('paper', '/settings/security')).toBe(-3 * DESK_STEP_VW);
+    expect(deskOffset('paper', '/connect')).toBe(-4 * DESK_STEP_VW);
   });
 
   it('stays home with reduced motion', () => {

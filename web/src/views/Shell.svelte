@@ -33,6 +33,7 @@
   import SourcesSettings from './SourcesSettings.svelte';
   import AppearanceSettings from './AppearanceSettings.svelte';
   import SecuritySettings from './SecuritySettings.svelte';
+  import ApiPage from './ApiPage.svelte';
 
   const settings = [
     { to: '/settings/sources', label: 'Sources' },
@@ -242,6 +243,9 @@
             </li>
           {/each}
         </ul>
+        <ul class="side-solo">
+          <li><a href="/connect" aria-current={router.path === '/connect' ? 'page' : undefined} onclick={(e) => go(e, '/connect')}>API</a></li>
+        </ul>
         <button type="button" class="btn btn-quiet side-out" onclick={() => session.logout()}>Sign out</button>
       </div>
     </div>
@@ -265,6 +269,8 @@
           <AppearanceSettings />
         {:else if p.path === '/settings/security'}
           <SecuritySettings />
+        {:else if p.path === '/connect'}
+          <ApiPage />
         {:else}
           <Dashboard />
         {/if}

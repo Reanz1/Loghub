@@ -6,10 +6,12 @@ use loghub_tls::Fingerprint;
 use tokio::sync::broadcast;
 use url::Url;
 
+use crate::auth::api_auth::TokenTouches;
 use crate::auth::ratelimit::LoginLimiter;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
 use crate::crypto::tls::ServerTls;
+use crate::history::History;
 use crate::ingest::{LiveEvent, Registry};
 use crate::store::{self, Store};
 
@@ -20,11 +22,24 @@ pub struct AppState {
     /// One-time setup code; `Some` only while no admin exists.
     pub setup_code: Arc<Mutex<Option<String>>>,
     pub limiter: Arc<LoginLimiter>,
+    /// Failed API bearer tokens, per client IP; separate from `limiter`.
+    pub api_limiter: Arc<LoginLimiter>,
+    /// Last `last_used_ms` write per API token.
+    pub api_touches: Arc<TokenTouches>,
+    /// The hub summary shared by every SSE stream.
+    pub summary_cache: Arc<crate::api::stream::SummaryCache>,
+    /// Open SSE stream counts, for the stream caps.
+    pub streams: Arc<crate::api::stream::StreamSlots>,
+    /// The `api` setting (CORS origins, Prometheus switch) in memory.
+    pub api_settings: Arc<crate::api::settings::ApiSettingsCache>,
     pub tls_fingerprint: Fingerprint,
     pub public_url: Option<Url>,
-    /// Stored lines, metrics and inventory changes. Publishers never block;
-    /// lagging subscribers see `RecvError::Lagged`.
+    /// Stored lines, metrics and inventory changes. Publish with
+    /// [`publish`](Self::publish); publishers never block; lagging
+    /// subscribers see `RecvError::Lagged`.
     pub live: broadcast::Sender<LiveEvent>,
+    /// One hour of CPU/RAM samples, fed by [`crate::history::spawn`].
+    pub history: Arc<History>,
     /// Live collector connections.
     pub registry: Arc<Registry>,
     /// The serving TLS config, reloaded when the strength setting changes.
@@ -53,12 +68,29 @@ impl AppState {
             secrets: Arc::new(secrets),
             setup_code: Arc::new(Mutex::new(code)),
             limiter: Arc::new(LoginLimiter::new()),
+            api_limiter: Arc::new(LoginLimiter::new()),
+            api_touches: Arc::new(TokenTouches::default()),
+            summary_cache: Arc::new(crate::api::stream::SummaryCache::default()),
+            streams: Arc::new(crate::api::stream::StreamSlots::default()),
+            api_settings: Arc::default(),
             tls_fingerprint,
             public_url,
             live: broadcast::channel(LIVE_CAPACITY).0,
+            history: Arc::new(History::new()),
             registry: Arc::new(Registry::new()),
             server_tls: None,
         })
+    }
+
+    /// Sends `ev` to every [`live`](Self::live) subscriber. A change that can
+    /// alter the summary (metrics, inventory) first bumps the summary
+    /// generation, once per event, so SSE streams can share one build.
+    pub fn publish(&self, ev: LiveEvent) {
+        if !matches!(ev, LiveEvent::Lines { .. }) {
+            self.summary_cache.bump();
+        }
+        // Non-blocking; an error only means nobody is listening.
+        let _ = self.live.send(ev);
     }
 
     /// The setup code, if setup is still pending. The binary prints it once

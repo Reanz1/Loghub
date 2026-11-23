@@ -2,7 +2,8 @@
 //!
 //! An attempt is recorded as a failure up front (so parallel requests cannot
 //! slip past the limit) and forgiven when it turns out not to be a failed
-//! guess.
+//! guess. Callers that must not count in-flight requests (API bearer tokens)
+//! use [`LoginLimiter::check`] then [`LoginLimiter::fail`] instead.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
@@ -42,6 +43,18 @@ fn prune(q: &mut VecDeque<Instant>, now: Instant) {
     {
         q.pop_front();
     }
+}
+
+/// How long until a pruned bucket `q` allows another attempt (at least one
+/// second), or `None` if it allows one now.
+fn wait(q: &VecDeque<Instant>, now: Instant) -> Option<Duration> {
+    if q.len() < MAX_FAILURES {
+        return None;
+    }
+    let oldest = q[0];
+    let wait = (oldest + WINDOW).saturating_duration_since(now);
+    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    Some(Duration::from_secs(secs.max(1)))
 }
 
 impl Inner {
@@ -98,6 +111,49 @@ impl LoginLimiter {
     pub fn attempt_at(&self, ip: IpAddr, now: Instant) -> Result<Attempt, Duration> {
         let key = key(ip);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let q = self.bucket(&mut inner, key, now);
+        if let Some(wait) = wait(q, now) {
+            return Err(wait);
+        }
+        q.push_back(now);
+        Ok(Attempt { key, at: now })
+    }
+
+    /// Like [`attempt`](Self::attempt) but records nothing: for checks whose
+    /// outcome is only known later, reported with [`fail`](Self::fail).
+    pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.check_at(ip, Instant::now())
+    }
+
+    pub fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.buckets.get_mut(&key(ip)) {
+            Some(q) => {
+                prune(q, now);
+                wait(q, now).map_or(Ok(()), Err)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Records a failure from `ip`.
+    pub fn fail(&self, ip: IpAddr) {
+        self.fail_at(ip, Instant::now());
+    }
+
+    pub fn fail_at(&self, ip: IpAddr, now: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.bucket(&mut inner, key(ip), now).push_back(now);
+    }
+
+    /// The pruned bucket for `key`, created if needed. Sweeps stale buckets
+    /// at most once per [`SWEEP_EVERY`] and evicts when at the cap.
+    fn bucket<'a>(
+        &self,
+        inner: &'a mut Inner,
+        key: IpAddr,
+        now: Instant,
+    ) -> &'a mut VecDeque<Instant> {
         if inner
             .last_sweep
             .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_EVERY)
@@ -119,14 +175,7 @@ impl LoginLimiter {
         }
         let q = inner.buckets.entry(key).or_default();
         prune(q, now);
-        if q.len() >= MAX_FAILURES {
-            let oldest = q[0];
-            let wait = (oldest + WINDOW).saturating_duration_since(now);
-            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-            return Err(Duration::from_secs(secs.max(1)));
-        }
-        q.push_back(now);
-        Ok(Attempt { key, at: now })
+        q
     }
 
     /// Removes the failure recorded by `attempt` (it was not a failed guess).
@@ -269,6 +318,36 @@ mod tests {
         let _ = l.attempt_at(C, t0 + secs(5)).unwrap();
         assert_eq!(l.buckets(), 3);
         assert!(l.has(A));
+    }
+
+    #[test]
+    fn check_does_not_record_and_fail_does() {
+        let l = LoginLimiter::new();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            l.check_at(A, t0).unwrap();
+        }
+        assert!(!l.has(A));
+        for i in 0..5 {
+            l.check_at(A, t0 + secs(i)).unwrap();
+            l.fail_at(A, t0 + secs(i));
+        }
+        assert_eq!(l.check_at(A, t0 + secs(5)).unwrap_err(), secs(895));
+        // Shares buckets with `attempt`.
+        assert!(l.attempt_at(A, t0 + secs(5)).is_err());
+        assert!(l.check_at(B, t0 + secs(5)).is_ok());
+        assert!(l.check_at(A, t0 + WINDOW).is_ok());
+    }
+
+    #[test]
+    fn fail_respects_bucket_cap() {
+        let l = LoginLimiter::with_max_buckets(2);
+        let t0 = Instant::now();
+        l.fail_at(A, t0);
+        l.fail_at(B, t0 + secs(1));
+        l.fail_at(C, t0 + secs(2));
+        assert_eq!(l.buckets(), 2);
+        assert!(!l.has(A));
     }
 
     #[test]

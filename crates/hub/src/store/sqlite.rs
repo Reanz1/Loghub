@@ -1,9 +1,11 @@
 //! SQLite implementation of [`Store`]. One connection behind a mutex; all SQL
 //! uses bound parameters.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use crate::auth::scope::Scope;
 use crate::now_ms;
 use loghub_proto::{
     ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
@@ -11,15 +13,16 @@ use loghub_proto::{
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
-    AdminRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample, LatestMetrics,
-    Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId, SourceRow, SourceSample, Store,
-    StoreError, StoredLine,
+    AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample,
+    LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId,
+    SourceRow, SourceSample, Store, StoreError, StoredLine,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_log_retention.sql"),
+    include_str!("migrations/003_api_tokens.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -62,10 +65,28 @@ impl SqliteStore {
             .unwrap()
     }
 
+    /// `EXPLAIN QUERY PLAN` detail lines of `sql` bound to `args`.
+    #[cfg(test)]
+    pub(crate) fn query_plan(&self, sql: &str, args: impl rusqlite::Params) -> Vec<String> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        st.query_map(args, |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+/// Error lines per source since `?1`. The planner otherwise prefers
+/// idx_log_lines_source_id for the GROUP BY and scans the whole table; the
+/// time index bounds the scan to the window.
+pub(crate) const ERROR_COUNTS_SQL: &str =
+    "SELECT source_id, COUNT(*) FROM log_lines INDEXED BY idx_log_lines_ts
+     WHERE ts_ms >= ?1 AND level <= ?2 GROUP BY source_id";
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current = self_version(conn)? as usize;
@@ -111,6 +132,18 @@ fn enum_str<T: serde::Serialize>(v: &T) -> Result<String> {
 
 fn enum_from<T: serde::de::DeserializeOwned>(s: String) -> Result<T> {
     Ok(serde_json::from_value(serde_json::Value::String(s))?)
+}
+
+/// Escapes `%`, `_` and `\` for `LIKE ? ESCAPE '\'`.
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn level_to_int(l: Level) -> i64 {
@@ -478,6 +511,101 @@ impl Store for SqliteStore {
         Ok(out)
     }
 
+    fn query_logs(&self, q: &LogQuery) -> Result<Vec<(SourceId, StoredLine)>> {
+        use rusqlite::types::Value;
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+        if let Some(sources) = &q.sources {
+            if sources.is_empty() {
+                return Ok(Vec::new());
+            }
+            let marks = vec!["?"; sources.len()].join(",");
+            conds.push(format!("source_id IN ({marks})"));
+            args.extend(sources.iter().map(|s| Value::Integer(s.0)));
+        }
+        if let Some(v) = q.since_ms {
+            conds.push("ts_ms >= ?".into());
+            args.push(Value::Integer(v));
+        }
+        if let Some(v) = q.until_ms {
+            conds.push("ts_ms <= ?".into());
+            args.push(Value::Integer(v));
+        }
+        if let Some(v) = q.before_id {
+            conds.push("id < ?".into());
+            args.push(Value::Integer(v));
+        }
+        if let Some(l) = q.min_level {
+            // Stored ints rise with decreasing severity; `unknown` is the top.
+            conds.push("level <= ?".into());
+            args.push(Value::Integer(level_to_int(l)));
+            if l != Level::Unknown {
+                conds.push("level < ?".into());
+                args.push(Value::Integer(level_to_int(Level::Unknown)));
+            }
+        }
+        if let Some(text) = &q.q {
+            conds.push("text LIKE ? ESCAPE '\\'".into());
+            args.push(Value::Text(format!("%{}%", escape_like(text))));
+        }
+        let wher = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        args.push(Value::Integer(i64::from(q.limit)));
+        let sql = format!(
+            "SELECT id, source_id, ts_ms, level, stream, text FROM log_lines
+             {wher} ORDER BY id DESC LIMIT ?"
+        );
+        let conn = self.conn();
+        let mut st = conn.prepare(&sql)?;
+        let raw: Vec<(i64, i64, i64, i64, i64, String)> = st
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = raw
+            .into_iter()
+            .map(|(id, sid, ts_ms, level, stream, text)| {
+                Ok((
+                    SourceId(sid),
+                    StoredLine {
+                        id,
+                        source_id: SourceId(sid),
+                        ts_ms,
+                        level: level_from_int(level)?,
+                        stream: stream_from_int(stream)?,
+                        text,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    fn error_counts_since(&self, since_ms: i64) -> Result<HashMap<SourceId, u32>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(ERROR_COUNTS_SQL)?;
+        let rows = st.query_map(params![since_ms, level_to_int(Level::Error)], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, n) = row?;
+            out.insert(SourceId(id), u32::try_from(n).unwrap_or(u32::MAX));
+        }
+        Ok(out)
+    }
+
     fn prune_logs_before(&self, cutoff_ms: i64) -> Result<u64> {
         let mut total = 0u64;
         loop {
@@ -715,6 +843,114 @@ impl Store for SqliteStore {
         )?;
         Ok(())
     }
+
+    fn create_api_token(
+        &self,
+        name: &str,
+        hash: &[u8; 32],
+        scopes: &[Scope],
+        expires_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<i64> {
+        let scopes = scopes
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO api_tokens (name, token_hash, scopes, created_ms, expires_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, hash.as_slice(), scopes, now_ms, expires_ms],
+        )
+        .map_err(map_unique)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn api_token_by_hash(&self, hash: &[u8; 32]) -> Result<Option<ApiTokenRow>> {
+        let raw = self
+            .conn()
+            .query_row(
+                &format!("{API_TOKEN_SELECT} WHERE token_hash = ?1"),
+                params![hash.as_slice()],
+                api_token_raw,
+            )
+            .optional()?;
+        raw.map(api_token_row).transpose()
+    }
+
+    fn api_token_by_id(&self, id: i64) -> Result<Option<ApiTokenRow>> {
+        let raw = self
+            .conn()
+            .query_row(
+                &format!("{API_TOKEN_SELECT} WHERE id = ?1"),
+                params![id],
+                api_token_raw,
+            )
+            .optional()?;
+        raw.map(api_token_row).transpose()
+    }
+
+    fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("{API_TOKEN_SELECT} ORDER BY id"))?;
+        let raws = stmt
+            .query_map([], api_token_raw)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        raws.into_iter().map(api_token_row).collect()
+    }
+
+    fn revoke_api_token(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE api_tokens SET revoked = 1 WHERE id = ?1 AND revoked = 0",
+            params![id],
+        )? > 0)
+    }
+
+    fn touch_api_token(&self, id: i64, ts_ms: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE api_tokens SET last_used_ms = ?2 WHERE id = ?1",
+            params![id, ts_ms],
+        )?;
+        Ok(())
+    }
+}
+
+const API_TOKEN_SELECT: &str =
+    "SELECT id, name, scopes, created_ms, expires_ms, last_used_ms, revoked FROM api_tokens";
+
+type ApiTokenRaw = (i64, String, String, i64, Option<i64>, Option<i64>, bool);
+
+fn api_token_raw(r: &Row) -> rusqlite::Result<ApiTokenRaw> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn api_token_row(raw: ApiTokenRaw) -> Result<ApiTokenRow> {
+    let (id, name, scopes, created_ms, expires_ms, last_used_ms, revoked) = raw;
+    let scopes = scopes
+        .split_whitespace()
+        .map(|s| {
+            s.parse::<Scope>()
+                .map_err(|_| StoreError::Corrupt("unknown api token scope".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ApiTokenRow {
+        id,
+        name,
+        scopes,
+        created_ms,
+        expires_ms,
+        last_used_ms,
+        revoked,
+    })
 }
 
 fn self_version(conn: &Connection) -> rusqlite::Result<u32> {

@@ -105,8 +105,12 @@ pub struct Req {
     pub cookie: Option<String>,
     pub csrf: Option<String>,
     pub body: Option<Value>,
+    /// `Authorization: Bearer <token>` when set.
+    pub bearer: Option<String>,
     /// Peer address for `ConnectInfo` (port 40000); `None` inserts none.
     pub ip: Option<[u8; 4]>,
+    /// Extra request headers.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Req {
@@ -118,8 +122,15 @@ impl Req {
             cookie: None,
             csrf: None,
             body: None,
+            bearer: None,
             ip: Some([192, 0, 2, 1]),
+            headers: Vec::new(),
         }
+    }
+
+    pub fn header(mut self, k: &str, v: &str) -> Self {
+        self.headers.push((k.to_string(), v.to_string()));
+        self
     }
 
     pub fn host(mut self, h: &str) -> Self {
@@ -144,6 +155,11 @@ impl Req {
 
     pub fn body(mut self, v: Option<Value>) -> Self {
         self.body = v;
+        self
+    }
+
+    pub fn bearer(mut self, t: &str) -> Self {
+        self.bearer = Some(t.to_string());
         self
     }
 
@@ -188,6 +204,12 @@ pub async fn send_request(app: &Router, req: Req) -> Resp {
     }
     if let Some(c) = &req.csrf {
         b = b.header("x-csrf-token", c);
+    }
+    if let Some(t) = &req.bearer {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    for (k, v) in &req.headers {
+        b = b.header(k, v);
     }
     let mut request = match req.body {
         Some(v) => b

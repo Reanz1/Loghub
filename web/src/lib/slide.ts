@@ -1,6 +1,6 @@
 /**
- * Page slides between the views of the shell (Dashboard and the settings
- * pages), in the sidebar's order.
+ * Page slides between the views of the shell (Dashboard, the settings pages
+ * and the API page), in the sidebar's order.
  *
  * Papercraft ("paper"): a camera dolly along the desk. Every page is a felt
  * board lying on the same desk; navigating moves the camera to the next one.
@@ -30,10 +30,10 @@ export type SlideMode = FoldMode;
 export { modeFor };
 
 /** The shell's views in sidebar order. */
-export const PAGE_ORDER = ['/', '/settings/sources', '/settings/appearance', '/settings/security'] as const;
+export const PAGE_ORDER = ['/', '/settings/sources', '/settings/appearance', '/settings/security', '/connect'] as const;
 export type PagePath = (typeof PAGE_ORDER)[number];
 
-/** The view a route shows in the shell: anything that is not a settings page is the dashboard. */
+/** The view a route shows in the shell: anything that is not one of the pages above is the dashboard. */
 export function viewOf(path: string): PagePath {
   return (PAGE_ORDER as readonly string[]).includes(path) ? (path as PagePath) : '/';
 }

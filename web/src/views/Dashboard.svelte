@@ -2,6 +2,7 @@
   import GuestTray from '../components/GuestTray.svelte';
   import UnfoldedSheet from '../components/UnfoldedSheet.svelte';
   import { summary, visibleHosts, type SortKey } from '../lib/board';
+  import { unpin } from '../lib/pinned';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { Host, LogRow, Source } from '../lib/types';
 
@@ -60,12 +61,19 @@
   </form>
 
   {#if dashboard.error}
-    <p role="alert" class="board-error">Could not load the board: {dashboard.error}</p>
+    <p role="alert" class="board-error pinned-note" data-pin="0" out:unpin>
+      <span class="note-pin" aria-hidden="true"></span>Could not load the board: {dashboard.error}
+    </p>
   {/if}
   {#if dashboard.loaded && dashboard.hosts.length === 0}
-    <p class="board-empty">No guests yet. <a href="/settings/sources" data-nav>Connect Proxmox or add a collector</a>.</p>
+    <p class="board-empty pinned-note" data-pin="2" out:unpin>
+      <span class="note-pin" aria-hidden="true"></span>No guests yet.
+      <a href="/settings/sources" data-nav>Connect Proxmox or add a collector</a>.
+    </p>
   {:else if dashboard.loaded && shown.length === 0}
-    <p class="board-empty">Nothing matches. Clear the search or turn off “Errors only”.</p>
+    <p class="board-empty pinned-note" data-pin="1" out:unpin>
+      <span class="note-pin" aria-hidden="true"></span>Nothing matches. Clear the search or turn off “Errors only”.
+    </p>
   {/if}
 
   <div class="trays">
