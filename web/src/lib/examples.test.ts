@@ -6,7 +6,12 @@ import {
   buildExamples,
   exampleToken,
   dashyYaml,
+  GLANCE_LAYOUTS,
+  glanceAllYaml,
+  glanceCompactYaml,
+  glanceGuestsYaml,
   glanceYaml,
+  guestKindLabel,
   homeAssistantSecrets,
   homeAssistantYaml,
   homepageYaml,
@@ -17,6 +22,10 @@ import {
 const hubUrl = 'https://192.0.2.10:8443';
 const input = { hubUrl };
 const TOKEN = 'lht_' + 'A'.repeat(43);
+/** The guests of the docs' fixtures (docs/api.md, GET /api/v1/guests). */
+const VM_A = { id: 'b850dddb-37ec-4af6-805a-56d5d772a722', name: 'vm-a' };
+const DOCKER_MAIN = { id: 'b3fea950-a543-45c5-a3b9-1f0d8d893eb9', name: 'docker-main' };
+const THIRD = { id: '0f1e2d3c-4b5a-4968-8776-655443322110', name: 'web: edge #1' };
 
 /**
  * A tiny YAML shape check, enough for the examples (no new dependency):
@@ -83,7 +92,11 @@ const yamlExamples = {
   homeAssistant: homeAssistantYaml,
   homeAssistantSecrets,
   homepage: homepageYaml,
-  glance: glanceYaml,
+  glanceAll: glanceAllYaml,
+  glanceGuestsNone: glanceGuestsYaml,
+  glanceGuestsOne: (i: { hubUrl: string }) => glanceGuestsYaml({ ...i, guests: [VM_A] }),
+  glanceGuestsThree: (i: { hubUrl: string }) => glanceGuestsYaml({ ...i, guests: [VM_A, DOCKER_MAIN, THIRD] }),
+  glanceCompact: glanceCompactYaml,
   dashy: dashyYaml,
   prometheus: prometheusYaml,
 };
@@ -160,18 +173,124 @@ describe('examples: YAML shape', () => {
     for (const f of SUMMARY_FIELDS) expect(y).toContain(`- field: ${f}\n`);
   });
 
-  it('Glance: a custom-api widget with allow-insecure and a template', () => {
-    const y = glanceYaml(input);
-    const { paths } = yamlShape(y);
-    for (const p of ['-.type', '-.url', '-.allow-insecure', '-.headers.Authorization', '-.template']) {
-      expect(paths, p).toContain(p);
+  /** Comment lines outside the template block (whose lines are HTML and Go). */
+  const comments = (y: string) => y.split('\n').filter((l) => /^\s*#/.test(l) && !/^ {4}/.test(l));
+
+  it('Glance: every layout is a custom-api widget with the shared settings', () => {
+    for (const l of GLANCE_LAYOUTS) {
+      const y = glanceYaml(input, l.id);
+      expect(y, l.id).toBe(l.yaml(input));
+      const { paths } = yamlShape(y);
+      for (const p of ['-.type', '-.title', '-.cache', '-.url', '-.allow-insecure', '-.headers.Authorization', '-.headers.Accept', '-.options.high-pct', '-.template']) {
+        expect(paths, `${l.id}: ${p}`).toContain(p);
+      }
+      expect(y).toMatch(/^(- |  )type: custom-api$/m);
+      expect(y).toContain('  cache: 15s\n');
+      expect(y).toContain('  allow-insecure: true\n');
+      expect(y).toContain(`    Authorization: Bearer ${TOKEN_PLACEHOLDER}\n`);
+      expect(y).toContain('read:metrics');
+      // The template is a block scalar, indented four spaces throughout.
+      const body = y.slice(y.indexOf('  template: |\n') + 14).split('\n- <<:')[0];
+      for (const line of body.split('\n').filter(Boolean)) expect(line, l.id).toMatch(/^ {4}/);
+      expect(body).toContain('{{- define "pct" -}}');
+      expect(body).toContain('.Response.StatusCode 401');
+      // Glance expands a dollar-brace anywhere in the file, comments included:
+      // an unset name would stop it loading the config.
+      expect(y, l.id).not.toContain('${');
+      for (const c of comments(y)) expect(c).not.toContain('${');
     }
-    expect(y).toContain('type: custom-api');
-    expect(y).toContain('allow-insecure: true');
-    for (const f of SUMMARY_FIELDS) expect(y).toContain(`"${f}"`);
-    // Glance expands ${NAME} anywhere in the file, comments included: an
-    // unset name would stop it loading the config.
-    expect(y).not.toMatch(/(^|[^\\])\$\{/m);
+    expect(glanceYaml(input)).toBe(glanceAllYaml(input));
+  });
+
+  it('Glance A, all guests: the guest list with bars and collapsing containers', () => {
+    const y = glanceAllYaml(input);
+    expect(y).toContain('  title: Loghub\n  title-url: https://192.0.2.10:8443/\n');
+    expect(y).toContain('  url: https://192.0.2.10:8443/api/v1/guests\n');
+    expect(y).toContain('    high-pct: 85 ');
+    expect(y).toContain('    collapse-after: 6 ');
+    expect(y).not.toContain('top: 3');
+    expect(y).toContain('sortByString "name" "asc" ($.JSON.Array "guests")');
+    expect(y).toContain('collapsible-container" data-collapse-after="{{ $collapse }}"');
+    expect(y).toContain('class="progress-bar"');
+    expect(y).not.toContain('&loghub-guest');
+    expect(y.match(/^- /gm)).toHaveLength(1);
+  });
+
+  it('Glance C, compact: one line per guest and the top containers', () => {
+    const y = glanceCompactYaml(input);
+    expect(y).toContain('  title: Loghub\n  title-url: https://192.0.2.10:8443/\n');
+    expect(y).toContain('  url: https://192.0.2.10:8443/api/v1/guests\n');
+    expect(y).toContain('    top: 3 ');
+    expect(y).not.toContain('collapse-after');
+    expect(y).toContain('{{- $top := .Options.IntOr "top" 3 -}}');
+    expect(y).toContain('+{{ $more }} more running');
+    expect(y).not.toContain('progress-bar');
+    expect(y.match(/^- /gm)).toHaveLength(1);
+  });
+
+  it('Glance B, one per guest: one anchor and a merge for each further guest', () => {
+    const anchors = (y: string) => y.match(/^- &loghub-guest$/gm)?.length ?? 0;
+    const merges = (y: string) => y.match(/^- <<: \*loghub-guest$/gm)?.length ?? 0;
+    const urls = (y: string) => [...y.matchAll(/^ {2}url: (.*)$/gm)].map((m) => m[1]);
+    const titles = (y: string) => [...y.matchAll(/^ {2}title: (.*)$/gm)].map((m) => m[1]);
+
+    const one = glanceGuestsYaml({ hubUrl, guests: [VM_A] });
+    expect(anchors(one)).toBe(1);
+    expect(merges(one)).toBe(0);
+    expect(titles(one)).toEqual(['vm-a']);
+    expect(urls(one)).toEqual([`https://192.0.2.10:8443/api/v1/guests/${VM_A.id}`]);
+    expect(one).toContain('# Paste this item under');
+
+    const three = glanceGuestsYaml({ hubUrl, guests: [VM_A, DOCKER_MAIN, THIRD] });
+    expect(anchors(three)).toBe(1);
+    expect(merges(three)).toBe(2);
+    // A name YAML would misread is quoted.
+    expect(titles(three)).toEqual(['vm-a', 'docker-main', '"web: edge #1"']);
+    expect(urls(three)).toEqual([VM_A, DOCKER_MAIN, THIRD].map((g) => `https://192.0.2.10:8443/api/v1/guests/${g.id}`));
+    expect(three).not.toContain('YOUR-GUEST-ID');
+    expect(three).toContain('# Paste these items under');
+    // Each merge sets only its title and URL; the template is written once.
+    expect(three.split('\n- <<: *loghub-guest\n').slice(1).every((m) => m.trim().split('\n').length === 2)).toBe(true);
+    expect(three.match(/template: \|/g)).toHaveLength(1);
+    expect(three).toContain('"\\(.id)  \\(.name)"');
+    expect(three).toContain('.Response.StatusCode 404');
+    expect(three).not.toContain('title-url');
+
+    const none = glanceGuestsYaml(input);
+    expect(anchors(none)).toBe(1);
+    expect(merges(none)).toBe(1);
+    expect(urls(none)).toEqual(Array(2).fill('https://192.0.2.10:8443/api/v1/guests/YOUR-GUEST-ID'));
+    expect(none).toContain("# Replace YOUR-GUEST-ID with each guest's id.");
+
+    const odd = glanceGuestsYaml({ hubUrl, guests: [{ id: 'a/b', name: 'x${HOME}' }] });
+    expect(odd).not.toContain('${');
+    expect(urls(odd)).toEqual(['https://192.0.2.10:8443/api/v1/guests/a%2Fb']);
+  });
+
+  it('Glance: the token goes into the header and the comment says so', () => {
+    for (const l of GLANCE_LAYOUTS) {
+      const y = l.yaml({ hubUrl, token: TOKEN, guests: [VM_A, DOCKER_MAIN] });
+      expect(y.match(new RegExp(TOKEN, 'g')), l.id).toHaveLength(1);
+      expect(y).toContain(`    Authorization: Bearer ${TOKEN}\n`);
+      expect(y).not.toContain(TOKEN_PLACEHOLDER);
+      expect(y).toContain('# Token scope: read:metrics. The header carries the token made on the API page.');
+    }
+  });
+
+  it('guestKindLabel names VMs, containers and hosts', () => {
+    expect(guestKindLabel({ kind: 'qemu', vmid: 101 })).toBe('VM 101');
+    expect(guestKindLabel({ kind: 'lxc', vmid: 105 })).toBe('LXC 105');
+    expect(guestKindLabel({ kind: 'standalone', vmid: null })).toBe('host');
+  });
+
+  it('docs/api.md shows the three Glance layouts as the page makes them', async () => {
+    // Read from disk: the test runs in Node, but this project has no Node types.
+    // vitest runs in web/.
+    const fs = (await import(/* @vite-ignore */ 'node:fs' as string)) as { readFileSync(p: string, enc: 'utf8'): string };
+    const apiMd = fs.readFileSync('../docs/api.md', 'utf8');
+    expect(apiMd).toContain(glanceAllYaml(input));
+    expect(apiMd).toContain(glanceGuestsYaml({ hubUrl, guests: [VM_A, DOCKER_MAIN] }));
+    expect(apiMd).toContain(glanceCompactYaml(input));
   });
 
   it('Dashy: a proxied customapi widget that accepts the self-signed certificate', () => {
@@ -234,6 +353,23 @@ describe('exampleToken', () => {
 describe('buildExamples', () => {
   const tabs = buildExamples(input);
 
+  it('Glance offers its three layouts, the first as the default', () => {
+    const g = tabs.find((t) => t.id === 'glance')!;
+    expect(g.layouts?.map((l) => [l.id, l.label])).toEqual([
+      ['all', 'All guests'],
+      ['per-guest', 'One per guest'],
+      ['compact', 'Compact'],
+    ]);
+    expect(g.blocks).toEqual(g.layouts![0].blocks);
+    for (const l of g.layouts!) {
+      expect(l.summary.length).toBeGreaterThan(20);
+      expect(l.when.length).toBeGreaterThan(20);
+      expect(l.blocks).toEqual([{ title: 'glance.yml', code: glanceYaml(input, l.id) }]);
+    }
+    const picked = buildExamples({ hubUrl, guests: [DOCKER_MAIN] }).find((t) => t.id === 'glance')!;
+    expect(picked.layouts![1].blocks[0].code).toContain(`/api/v1/guests/${DOCKER_MAIN.id}\n`);
+  });
+
   it('has the six tabs in order, each needing read:metrics', () => {
     expect(tabs.map((t) => t.label)).toEqual([
       'Home Assistant',
@@ -293,7 +429,13 @@ describe('buildExamples', () => {
 
   it('matches the snapshots', () => {
     for (const t of tabs) {
+      if (t.layouts) {
+        for (const l of t.layouts) for (const b of l.blocks) expect(b.code).toMatchSnapshot(`${t.id} · ${l.id} · ${b.title}`);
+        continue;
+      }
       for (const b of t.blocks) expect(b.code).toMatchSnapshot(`${t.id} · ${b.title}`);
     }
+    const guests = buildExamples({ hubUrl, guests: [VM_A, DOCKER_MAIN, THIRD] }).find((t) => t.id === 'glance')!;
+    expect(guests.layouts![1].blocks[0].code).toMatchSnapshot('glance · per-guest · three guests');
   });
 });

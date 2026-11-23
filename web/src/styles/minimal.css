@@ -403,6 +403,23 @@
 [data-style='minimal'] .receipt-body {
   background: none;
 }
+[data-style='minimal'] .ex-legend,
+[data-style='minimal'] .ex-opt-desc,
+[data-style='minimal'] .ex-guest-kind {
+  color: var(--muted);
+}
+[data-style='minimal'] .ex-opt {
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+[data-style='minimal'] .ex-opt.is-on {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+[data-style='minimal'] .ex-opt:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 [data-style='minimal'] .docs-tab-name {
   padding: 0;
   color: var(--muted);

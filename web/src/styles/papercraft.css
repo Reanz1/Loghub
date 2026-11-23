@@ -1374,6 +1374,53 @@
   border-radius: 6px 6px 0 0;
 }
 
+/* Glance layouts: three paper slips laid on the folder; the chosen one is
+   lifted off it and ringed in the stamp's blue ink */
+[data-style='papercraft'] .ex-legend {
+  font-variation-settings: 'CASL' 0;
+}
+[data-style='papercraft'] .ex-opt {
+  background-color: #f4ecd8;
+  background-image:
+    linear-gradient(170deg, rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0) 40%),
+    var(--tex-paper, none);
+  border-radius: 2px;
+  box-shadow: 0 1px 1px rgba(60, 40, 15, 0.3), 1px 3px 4px -2px rgba(60, 40, 15, 0.3);
+  rotate: -0.4deg;
+  transition: translate 0.15s, box-shadow 0.15s;
+}
+[data-style='papercraft'] .ex-opt:nth-child(2) {
+  rotate: 0.5deg;
+}
+[data-style='papercraft'] .ex-opt:nth-child(3) {
+  rotate: -0.2deg;
+}
+[data-style='papercraft'] .ex-opt:hover {
+  translate: 0 -1px;
+}
+[data-style='papercraft'] .ex-opt.is-on {
+  background-color: #fbfaf5;
+  translate: 0 -2px;
+  box-shadow:
+    inset 0 0 0 2px #173f73,
+    1px 2px 1px rgba(60, 40, 15, 0.3),
+    4px 8px 12px -4px rgba(60, 40, 15, 0.4);
+}
+[data-style='papercraft'] .ex-opt:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+[data-style='papercraft'] .ex-opt input,
+[data-style='papercraft'] .ex-guest input {
+  accent-color: #173f73;
+}
+[data-style='papercraft'] .ex-opt-desc {
+  color: #4a4238;
+}
+[data-style='papercraft'] .ex-guest-kind {
+  color: #4f3f22;
+}
+
 /* ---------- API page: the reference, a card file ----------
    A label-maker divider per tag on the felt; each operation is a ruled
    index card, its method rubber-stamped in an ink of its own. Try it prints

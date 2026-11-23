@@ -29,8 +29,14 @@ secret out of any shared file.
 
 ## 4. Glance
 
-- [ ] The `custom-api` widget shows the five figures; stop a container and
-      the DOWN figure turns red.
+- [ ] On the API page, the Glance tab offers All guests, One per guest and
+      Compact; the choice is still there after a reload.
+- [ ] All guests: every guest shows CPU and RAM bars and its containers;
+      stop a container and it moves to the top of its guest's list in red.
+- [ ] One per guest: pick two guests, paste the config. Each widget shows
+      its guest; a wrong id in a URL shows the 404 message.
+- [ ] Compact: one line per guest; a stopped container shows beneath it as
+      `exited` in red.
 
 ## 5. Prometheus and Grafana
 

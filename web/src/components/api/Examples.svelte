@@ -9,8 +9,23 @@
    * `token` is the secret of a token made on this page visit (or null): it
    * is only interpolated into the text shown and copied, never stored.
    */
-  import { buildExamples, TOKEN_PLACEHOLDER } from '../../lib/examples';
+  import {
+    buildExamples,
+    guestKindLabel,
+    isGlanceLayout,
+    TOKEN_PLACEHOLDER,
+    type GlanceLayout,
+  } from '../../lib/examples';
   import { copyText } from '../../lib/clipboard';
+  import { ApiError, apiFetch } from '../../lib/api';
+
+  interface GuestRow {
+    id: string;
+    name: string;
+    kind: string;
+    vmid: number | null;
+    removed: boolean;
+  }
 
   let {
     hubUrl,
@@ -19,7 +34,52 @@
     tokenUnfit = false,
   }: { hubUrl: string; token?: string | null; tokenName?: string | null; tokenUnfit?: boolean } = $props();
 
-  const tabs = $derived(buildExamples({ hubUrl, token }));
+  /** Only the layout is kept here, never the token. */
+  const LAYOUT_KEY = 'loghub.glanceLayout';
+  function storedLayout(): GlanceLayout {
+    try {
+      const v = globalThis.localStorage?.getItem(LAYOUT_KEY);
+      return isGlanceLayout(v) ? v : 'all';
+    } catch {
+      return 'all';
+    }
+  }
+  let layout = $state<GlanceLayout>(storedLayout());
+  function chooseLayout(l: GlanceLayout) {
+    layout = l;
+    copied = null;
+    copyError = null;
+    try {
+      globalThis.localStorage?.setItem(LAYOUT_KEY, l);
+    } catch {
+      /* storage blocked: the choice lasts for this visit */
+    }
+  }
+
+  let guestRows = $state<GuestRow[] | null>(null);
+  let guestError = $state<string | null>(null);
+  let guestsAsked = false;
+  let picked = $state<string[]>([]);
+  async function loadGuests() {
+    guestsAsked = true;
+    guestError = null;
+    try {
+      const r = await apiFetch<{ guests: GuestRow[] }>('/api/v1/guests');
+      const rows = [...r.guests].sort((a, b) => a.name.localeCompare(b.name));
+      picked = rows.filter((g) => !g.removed).map((g) => g.id);
+      guestRows = rows;
+    } catch (e) {
+      guestError = `Could not load the guests${e instanceof ApiError ? ` (HTTP ${e.status})` : ''}. The config shows placeholders.`;
+    }
+  }
+  $effect(() => {
+    if (active === 'glance' && layout === 'per-guest' && !guestsAsked) void loadGuests();
+  });
+  const guests = $derived(
+    (guestRows ?? []).filter((g) => picked.includes(g.id)).map((g) => ({ id: g.id, name: g.name })),
+  );
+
+  const tabs = $derived(buildExamples({ hubUrl, token, guests }));
   let active = $state('home-assistant');
   let copied = $state<string | null>(null);
   let announce = $state('');
@@ -101,8 +161,59 @@
               <p><strong>Self-signed certificate.</strong> {t.tls}</p>
             </aside>
           </div>
-          {#each t.blocks as b, bi (b.title)}
-            {@const key = `${t.id}-${bi}`}
+          {#if t.layouts}
+            {@const current = t.layouts.find((l) => l.id === layout) ?? t.layouts[0]}
+            <fieldset class="ex-layouts">
+              <legend class="ex-legend">Layout</legend>
+              <div class="ex-seg">
+                {#each t.layouts as l (l.id)}
+                  <label class="ex-opt" class:is-on={l.id === current.id}>
+                    <input
+                      type="radio"
+                      name="ex-{t.id}-layout"
+                      value={l.id}
+                      checked={l.id === current.id}
+                      aria-labelledby="ex-lay-{l.id}"
+                      aria-describedby="ex-lay-{l.id}-d"
+                      onchange={() => chooseLayout(l.id)}
+                    />
+                    <span class="ex-opt-text">
+                      <span class="ex-opt-name" id="ex-lay-{l.id}">{l.label}</span>
+                      <span class="ex-opt-desc" id="ex-lay-{l.id}-d">{l.summary}</span>
+                    </span>
+                  </label>
+                {/each}
+              </div>
+              <p class="ex-when"><strong>When to use it:</strong> {current.when}</p>
+            </fieldset>
+            {#if current.id === 'per-guest'}
+              <fieldset class="ex-guests">
+                <legend class="ex-legend">Guests, one widget each</legend>
+                {#if guestError}
+                  <p role="alert" class="error">{guestError}</p>
+                {:else if !guestRows}
+                  <p class="ex-guests-note">Loading the guests…</p>
+                {:else if !guestRows.length}
+                  <p class="ex-guests-note">No guests yet. The config shows placeholders.</p>
+                {:else}
+                  <ul class="ex-guest-list">
+                    {#each guestRows as g (g.id)}
+                      <li>
+                        <label class="ex-guest">
+                          <input type="checkbox" value={g.id} bind:group={picked} onchange={() => (copied = null)} />
+                          <span class="ex-guest-name">{g.name}</span>
+                          <span class="ex-guest-kind">{guestKindLabel(g)}{g.removed ? ', removed' : ''}</span>
+                        </label>
+                      </li>
+                    {/each}
+                  </ul>
+                  {#if !picked.length}<p class="ex-guests-note">No guest picked: the config shows placeholders.</p>{/if}
+                {/if}
+              </fieldset>
+            {/if}
+          {/if}
+          {#each t.layouts ? (t.layouts.find((l) => l.id === layout) ?? t.layouts[0]).blocks : t.blocks as b, bi (b.title)}
+            {@const key = `${t.id}-${t.layouts ? layout : ''}-${bi}`}
             <figure class="ex-sheet" aria-labelledby="ex-file-{key}">
               <figcaption class="ex-cap">
                 <span class="ex-file" id="ex-file-{key}">{b.title}</span>

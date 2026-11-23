@@ -1432,6 +1432,90 @@ th {
   word-break: normal;
   tab-size: 2;
 }
+/* Glance: the layout chooser and the guest picker */
+.ex-layouts,
+.ex-guests {
+  min-width: 0;
+  margin: 0 0 28px;
+  padding: 0;
+  border: 0;
+}
+.ex-legend {
+  margin: 0 0 10px;
+  padding: 0;
+  font-size: var(--fs-small);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.ex-seg {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 12px;
+}
+.ex-opt {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px 13px;
+  cursor: pointer;
+}
+.ex-opt input {
+  flex: none;
+  margin: 3px 0 0;
+}
+.ex-opt-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.ex-opt-name {
+  font-weight: 700;
+}
+.ex-opt-desc {
+  font-size: 13px;
+  line-height: 1.45;
+}
+.ex-when {
+  max-width: 70ch;
+  margin: 14px 0 0;
+  font-size: 14px;
+}
+.ex-guest-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 4px 18px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ex-guest {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 0;
+  cursor: pointer;
+}
+.ex-guest input {
+  flex: none;
+  align-self: center;
+  margin: 0;
+}
+.ex-guest-name {
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ex-guest-kind {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.ex-guests-note {
+  margin: 6px 0 0;
+  font-size: 14px;
+}
 .docs-intro {
   max-width: 52rem;
   margin-top: 10px;

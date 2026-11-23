@@ -822,6 +822,81 @@ test('api page: tokens, docs, try it, examples', async ({ page, context, playwri
   await ex.getByRole('button', { name: 'Copy secrets.yaml' }).click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`# secrets.yaml, next to configuration.yaml. Token scope: read:metrics.\nloghub_auth: "Bearer ${secret}"\n`);
 
+  // Glance: three layouts to choose from, each copied as it is shown.
+  const shootFolder = async (file: string) => {
+    // The top of the folder: the chooser and the start of the config.
+    const size = page.viewportSize()!;
+    await page.setViewportSize({ width: size.width, height: await page.evaluate(() => document.documentElement.scrollHeight) });
+    await settle(page);
+    const box = (await ex.locator('.folder').boundingBox())!;
+    await page.screenshot({ path: join(SHOTS, file), clip: { x: box.x - 16, y: box.y - 16, width: box.width + 32, height: Math.min(box.height + 32, 1100) } });
+    await page.setViewportSize(size);
+  };
+  const clip = () => page.evaluate(() => navigator.clipboard.readText());
+  await ex.getByRole('tab', { name: 'Glance' }).click();
+  const glance = ex.getByRole('tabpanel', { name: 'Glance' });
+  const layout = (n: string) => glance.getByRole('radio', { name: n, exact: true });
+  await expect(glance.getByRole('radio')).toHaveCount(3);
+  await expect(layout('All guests')).toBeChecked();
+  await expect(glance.locator('.ex-when')).toContainText('The full picture in one place.');
+  await glance.getByRole('button', { name: 'Copy glance.yml' }).click();
+  const copyA = await clip();
+  expect(copyA).toContain('variant A: one widget, all guests');
+  expect(copyA).toContain('/api/v1/guests\n');
+  expect(copyA).toContain('collapse-after: 6');
+  expect(copyA).toContain(`Authorization: Bearer ${secret}`);
+  expect(copyA).not.toContain('${');
+
+  // One per guest: the hub's guests to pick, all but removed ones at first.
+  const listed = ((await (await asToken('/api/v1/guests', secret)).json()) as { guests: { id: string; name: string; removed: boolean }[] }).guests;
+  const live = listed.filter((g) => !g.removed);
+  expect(live.length, 'the dev stack needs two guests').toBeGreaterThanOrEqual(2);
+  await layout('One per guest').check();
+  const boxes = glance.locator('.ex-guests').getByRole('checkbox');
+  const guestBox = (n: string) =>
+    glance.locator('.ex-guest', { has: page.getByText(n, { exact: true }) }).getByRole('checkbox');
+  await expect(boxes).toHaveCount(listed.length);
+  for (const g of listed) {
+    const box = guestBox(g.name);
+    if (g.removed) await expect(box).not.toBeChecked();
+    else await expect(box).toBeChecked();
+  }
+  await expect(glance.locator('.ex-guest-kind').first()).toHaveText(/^(VM \d+|LXC \d+|host)(, removed)?$/);
+  const anchors = (y: string) => y.match(/^- &loghub-guest$/gm)?.length ?? 0;
+  const merges = (y: string) => y.match(/^- <<: \*loghub-guest$/gm)?.length ?? 0;
+  await glance.getByRole('button', { name: 'Copy glance.yml' }).click();
+  const copyAll = await clip();
+  expect(copyAll).not.toBe(copyA);
+  expect(anchors(copyAll)).toBe(1);
+  expect(merges(copyAll)).toBe(live.length - 1);
+  for (const g of live) expect(copyAll).toContain(`/api/v1/guests/${g.id}\n`);
+  // Pick fewer: the copied config follows.
+  const [drop, keep] = [...live].sort((a, b) => a.name.localeCompare(b.name));
+  await guestBox(drop.name).uncheck();
+  await expect(glance.locator('.ex-code')).not.toContainText(drop.id);
+  await glance.getByRole('button', { name: 'Copy glance.yml' }).click();
+  const copyFewer = await clip();
+  expect(merges(copyFewer)).toBe(live.length - 2);
+  expect(copyFewer).not.toContain(drop.id);
+  expect(copyFewer).toContain(`/api/v1/guests/${keep.id}\n`);
+  await contrast(page, '.api-examples');
+  await glance.locator('.ex-layouts').scrollIntoViewIfNeeded();
+  await texturedContrast(page, '.folder');
+
+  // Compact, chosen with the keyboard.
+  await layout('One per guest').press('ArrowRight');
+  await expect(layout('Compact')).toBeChecked();
+  await expect(glance.locator('.ex-guests')).toHaveCount(0);
+  await glance.getByRole('button', { name: 'Copy glance.yml' }).click();
+  const copyC = await clip();
+  expect(copyC).toContain('variant C: compact');
+  expect(copyC).toContain('top: 3');
+  expect(copyC).not.toBe(copyA);
+  // Only the layout is remembered; the token never goes into storage.
+  expect(await page.evaluate(() => localStorage.getItem('loghub.glanceLayout'))).toBe('compact');
+  expect(await page.evaluate(() => JSON.stringify({ ...localStorage }))).not.toContain(secret);
+  await ex.getByRole('tab', { name: 'Home Assistant' }).click();
+
   // The reference: grouped by tag, Try it on the summary prints its JSON.
   const docs = page.locator('.api-docs');
   const card = (path: string) => docs.locator('details.op', { has: page.locator('code.op-path', { hasText: new RegExp(`^${path.replace(/[{}]/g, '\\$&')}$`) }) });
@@ -894,6 +969,13 @@ test('api page: tokens, docs, try it, examples', async ({ page, context, playwri
   await side.getByRole('link', { name: 'API', exact: true }).click();
   await expect(h1).toBeFocused();
   await expect(ex.locator('.ex-intro')).toContainText('YOUR_TOKEN');
+  await ex.getByRole('tab', { name: 'Glance' }).click();
+  await expect(glance.getByRole('radio', { name: 'Compact', exact: true })).toBeChecked();
+  await expect(glance.locator('.ex-code')).toContainText('Authorization: Bearer YOUR_TOKEN');
+  await layout('One per guest').check();
+  await expect(boxes).toHaveCount(listed.length);
+  await contrast(page, '.api-examples');
+  await layout('Compact').check();
   await ex.getByRole('tab', { name: 'Prometheus / Grafana' }).click();
   await expect(ex.getByRole('tabpanel', { name: 'Prometheus / Grafana' })).toContainText('credentials: "YOUR_TOKEN"');
   await summary.locator('summary').click();
@@ -932,4 +1014,22 @@ test('api page: tokens, docs, try it, examples', async ({ page, context, playwri
   await side.getByRole('link', { name: 'Dashboard', exact: true }).click();
   await expect(pages).toHaveCount(1);
   await setStyle(page, 'papercraft');
+
+  // Pictures of the three Glance layouts, Papercraft, with the placeholder
+  // (the token made above is gone from the page by now).
+  await side.getByRole('link', { name: 'API', exact: true }).click();
+  await expect(h1).toBeFocused();
+  await ex.getByRole('tab', { name: 'Glance' }).click();
+  await expect(glance.locator('.ex-code')).toContainText('Authorization: Bearer YOUR_TOKEN');
+  await layout('All guests').check();
+  await shootFolder('api-glance-a.png');
+  await layout('One per guest').check();
+  await expect(boxes).toHaveCount(listed.length);
+  await guestBox(drop.name).uncheck();
+  await shootFolder('api-glance-b.png');
+  await layout('Compact').check();
+  await shootFolder('api-glance-c.png');
+  await layout('All guests').check();
+  await side.getByRole('link', { name: 'Dashboard', exact: true }).click();
+  await expect(pages).toHaveCount(1);
 });
