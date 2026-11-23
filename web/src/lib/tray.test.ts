@@ -8,6 +8,9 @@ import {
   PAPER_MAX,
   SIMPLE_MAX,
   castShadow,
+  DARK_MAX,
+  darkFrames,
+  darkness,
   drop,
   dropFrames,
   flapFrames,
@@ -189,11 +192,18 @@ describe('the cardboard', () => {
     expect(flapOpacity(FLAP_OPEN)).toBe(0);
   });
 
-  it('the back flap throws no shadow lying flat or standing clear, a long one in between', () => {
+  it('the back flap throws no shadow lying flat or standing up, a soft edge in between', () => {
     expect(castShadow(0).opacity).toBe(0);
     expect(castShadow(FLAP_OPEN).opacity).toBe(0);
-    expect(castShadow(45).opacity).toBeGreaterThan(0.4);
-    expect(castShadow(45).reach).toBeGreaterThan(1);
+    expect(castShadow(45).opacity).toBeGreaterThan(0.3);
+    // a soft edge just past the flap, never a sheet far ahead of it
+    for (const a of [10, 30, 45, 60, 80]) {
+      const edge = Math.cos((a * Math.PI) / 180);
+      expect(castShadow(a).reach - edge).toBeLessThanOrEqual(0.22);
+    }
+    // nothing while the flap still stands over the rim
+    expect(castShadow(90).opacity).toBe(0);
+    expect(castShadow(84).opacity).toBeLessThan(0.15);
   });
 
   it('flap keyframes turn the back flap one way and the front the other; only the back casts', () => {
@@ -223,5 +233,43 @@ describe('the cardboard', () => {
     expect(peel[0].transform).toContain('scaleX(1.000)');
     expect(peel[1].transform).toContain('scaleX(0.000)');
     expect(peel[1].transform).toContain('-3.00px');
+  });
+});
+
+describe('the inside darkens with the flaps, not ahead of them', () => {
+  it('is light with the flaps open and darkest shut', () => {
+    expect(darkness(FLAP_OPEN, FLAP_OPEN)).toBe(0);
+    expect(darkness(0, 0)).toBe(1);
+    expect(darkness(45, 45)).toBeGreaterThan(darkness(60, 60));
+    // half closed still lets most of the light in
+    expect(darkness(60, 60)).toBeLessThan(0.15);
+  });
+
+  it('closing: barely dark while the flaps still stand, fully dark once they lie', () => {
+    const steps = plan('paper', 'close');
+    const flaps = steps.filter((x) => x.part === 'back' || x.part === 'front');
+    const start = Math.min(...flaps.map((f) => f.delay));
+    const end = Math.max(...flaps.map((f) => f.delay + f.duration));
+    const frames = darkFrames(flaps, start, end);
+    const at = (t: number) => {
+      const p = (t - start) / (end - start);
+      return Number(frames.reduce((a, b) => (Math.abs(Number(b.offset) - p) < Math.abs(Number(a.offset) - p) ? b : a)).opacity);
+    };
+    expect(at(start)).toBe(0);
+    expect(at(100)).toBeLessThan(0.02 * DARK_MAX * 10); // under a fifth of the way at 100 ms
+    expect(at(end)).toBeCloseTo(DARK_MAX, 3);
+    const ops = frames.map((f) => Number(f.opacity));
+    // never lighter on the way shut than a moment before, beyond the flaps' small bounce
+    ops.slice(1).forEach((o, i) => expect(o).toBeGreaterThanOrEqual(ops[i] - 0.06));
+  });
+
+  it('opening: stays dark until the flaps lift off', () => {
+    const steps = plan('paper', 'open');
+    const flaps = steps.filter((x) => x.part === 'back' || x.part === 'front');
+    const start = Math.min(...flaps.map((f) => f.delay));
+    const end = Math.max(...flaps.map((f) => f.delay + f.duration));
+    const frames = darkFrames(flaps, start, end);
+    expect(Number(frames[0].opacity)).toBeCloseTo(DARK_MAX, 3);
+    expect(Number(frames.at(-1)!.opacity)).toBe(0);
   });
 });

@@ -253,17 +253,16 @@ const SAMPLES = 16;
 const samples = (n = SAMPLES) => Array.from({ length: n + 1 }, (_, i) => i / n);
 
 /**
- * The shadow a raised back flap throws on what is under it, as a scale of
- * the flap's own footprint (from the hinge) and an opacity. The key light
- * comes from the top left and above, so the shadow reaches past the flap's
- * edge by about 0.8 of its height over the box; it fades out as the flap
- * stands clear. (The front flap's shadow falls back onto its own wall.)
+ * The shadow a back flap throws on what is under it, as a scale of the flap's
+ * own footprint (from the hinge) and an opacity: a soft edge just past the
+ * flap's free edge, moving with it. None while the flap stands up over the
+ * rim (it would read as a dark sheet ahead of the cardboard) or lies flat.
  */
 export function castShadow(angle: number): { reach: number; opacity: number } {
   const a = (Math.min(90, Math.max(0, angle)) * Math.PI) / 180;
-  const reach = Math.cos(a) + 0.83 * Math.sin(a);
-  const clear = clamp01((FLAP_OPEN - angle) / 18);
-  return { reach: +reach.toFixed(4), opacity: +(0.85 * Math.sin(a) ** 0.7 * clear).toFixed(3) };
+  const reach = Math.cos(a) + 0.22 * Math.sin(a);
+  const leaning = clamp01((90 - angle) / 24);
+  return { reach: +reach.toFixed(4), opacity: +(0.55 * Math.sin(a) ** 0.7 * leaning).toFixed(3) };
 }
 
 /** Keyframes of a flap step: the flap itself, its shade and shine, and (back flap) its shadow. */
@@ -281,6 +280,32 @@ export function flapFrames(flap: Flap, step: Step): { flap: Keyframe[]; shade: K
     }
   }
   return out;
+}
+
+/**
+ * How dark the inside is (0..1 of DARK_MAX) with the flaps at these angles.
+ * Light gets in through the gap between them, so it only goes dark as they
+ * close over the box, and most of it in the last part, as the gap narrows.
+ */
+export function darkness(back: number, front: number): number {
+  const cover = (a: number) => Math.cos((Math.min(90, Math.max(0, a)) * Math.PI) / 180);
+  const shut = clamp01((cover(back) + cover(front)) / 2);
+  return +(shut ** 3).toFixed(4);
+}
+
+/**
+ * Keyframes of the inside's darkness over `[start, end]` ms, sampled from
+ * where both flaps are at each moment, so it never runs ahead of them.
+ */
+export function darkFrames(flaps: Step[], start: number, end: number): Keyframe[] {
+  const at = (part: Flap, t: number) => {
+    const f = flaps.find((x) => x.part === part);
+    return f ? valueAt(f, clamp01((t - f.delay) / Math.max(1, f.duration))) : 0;
+  };
+  return samples(24).map((p) => {
+    const t = start + p * (end - start);
+    return { opacity: +(DARK_MAX * darkness(at('back', t), at('front', t))).toFixed(4), offset: p };
+  });
 }
 
 /** Keyframes of a box or note dropping in. */
@@ -406,9 +431,18 @@ export function run(els: TrayEls, mode: TrayMode, dir: TrayDir, from: TrayState 
         if (st.part === 'back') add(els.cast, f.cast, st);
         break;
       }
-      case 'dark':
-        add(els.dark, [{ opacity: st.from * DARK_MAX }, { opacity: st.to * DARK_MAX }], st);
+      case 'dark': {
+        // Over the flaps' own window, from their angles (not on its own curve).
+        const flaps = steps.filter((x) => x.part === 'back' || x.part === 'front');
+        if (flaps.length === 0) {
+          add(els.dark, [{ opacity: st.from * DARK_MAX }, { opacity: st.to * DARK_MAX }], st);
+          break;
+        }
+        const start = Math.min(...flaps.map((f) => f.delay));
+        const end = Math.max(...flaps.map((f) => f.delay + f.duration));
+        add(els.dark, darkFrames(flaps, start, end), { ...st, delay: start, duration: Math.max(1, end - start), easing: 'linear' });
         break;
+      }
       case 'tape':
         add(els.tape, tapeFrames(st), st);
         break;
