@@ -101,11 +101,13 @@ export function plan(mode: FoldMode, dir: Direction): Step[] {
   // Hinges are sampled (linear here, the curve is in the keyframes).
   if (dir === 'unfold') {
     return [
-      step('lift', 0, 140, EASE_LIFT),
+      // The box lifts, then the folded sheet takes its place in one frame
+      // (never a see-through sheet over the box) and travels.
+      step('lift', 0, 120, EASE_LIFT),
       step('scrimIn', 120, 300),
-      step('sheetIn', 120, 90),
+      step('sheetIn', 120, 1, 'linear'),
+      step('boxOut', 120, 1, 'linear'),
       step('moveIn', 120, 280, EASE_MOVE),
-      step('boxOut', 220, 1, 'linear'),
       step('open:top', 380, 240, 'linear'),
       step('open:bottom', 480, 240, 'linear'),
       step('open:right', 700, 280, 'linear'),
@@ -121,9 +123,9 @@ export function plan(mode: FoldMode, dir: Direction): Step[] {
     step('close:top', 390, 200, 'linear'),
     step('moveOut', 560, 280, EASE_MOVE),
     step('scrimOut', 560, 280),
-    step('sheetOut', 820, 60),
-    step('boxIn', 820, 1, 'linear'),
-    step('drop', 860, 140, EASE_LIFT),
+    step('sheetOut', 840, 1, 'linear'),
+    step('boxIn', 840, 1, 'linear'),
+    step('drop', 840, 140, EASE_LIFT),
   ];
 }
 
@@ -390,7 +392,7 @@ function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometr
  * its own part, so the words fold with the paper instead of floating flat
  * over it. Returns a function that removes the prints.
  */
-export function printInside(paper: HTMLElement): () => void {
+export function printInside(paper: HTMLElement, out: HTMLElement[] = []): () => void {
   const content = paper.querySelector<HTMLElement>('[data-content]');
   if (!content) return () => {};
   const c = content.getBoundingClientRect();
@@ -417,6 +419,7 @@ export function printInside(paper: HTMLElement): () => void {
     print.append(copy);
     face.prepend(print);
     prints.push(print);
+    out.push(print);
     pairs.push([[content, ...content.querySelectorAll('*')], [copy, ...copy.querySelectorAll('*')]]);
   }
   // Scrolled lists keep their place (the log usually sits at its newest line).
@@ -545,7 +548,8 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   const paper = root.querySelector<HTMLElement>('[data-sheet]') ?? root;
   const steps = plan(mode, dir);
   let geo: Geometry | null = null;
-  const unprint = mode === 'paper' ? printInside(paper) : () => {};
+  const prints: HTMLElement[] = [];
+  const unprint = mode === 'paper' ? printInside(paper, prints) : () => {};
   if (mode !== 'fade') {
     geo = geometry(box, paper, mode);
     paper.style.transformOrigin = geo.origin;
@@ -572,6 +576,22 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
           easing: s.easing,
           fill: first ? 'both' : 'forwards',
         }),
+      );
+    }
+  }
+  // The printed text shows only while the top row is open: folded, the
+  // packet's layers peek out at its edges as plain paper.
+  const top = steps.find((x) => x.part === (dir === 'unfold' ? 'open:top' : 'close:top'));
+  if (top) {
+    for (const p of prints) {
+      anims.push(
+        dir === 'unfold'
+          ? p.animate([{ opacity: 0 }, { opacity: 0, offset: top.delay / (top.delay + 1) }, { opacity: 1 }], {
+              delay: 0,
+              duration: top.delay + 1,
+              fill: 'forwards',
+            })
+          : p.animate([{ opacity: 0 }, { opacity: 0 }], { delay: top.delay + top.duration, duration: 1, fill: 'forwards' }),
       );
     }
   }
