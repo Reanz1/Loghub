@@ -554,11 +554,52 @@ export function crinkleUrl(seed: number, opts?: CrinkleOptions): string {
   return `url("data:image/svg+xml,${encodeURIComponent(crinkleSvg(seed, opts))}")`;
 }
 
-/** Canvas renderer for the specs above; null where canvas is unavailable. */
+let readable: boolean | undefined;
+
+/**
+ * Whether the page can read back what it draws on a canvas. Browsers that
+ * resist fingerprinting (LibreWolf, Firefox with resistFingerprinting, Tor
+ * Browser) hand back noise or a blank image instead, which would turn every
+ * texture into a striped film over the page; there the page goes without.
+ */
+export function canvasReadable(doc: Document | undefined = globalThis.document): boolean {
+  if (readable !== undefined) return readable;
+  readable = false;
+  try {
+    const canvas = doc?.createElement('canvas');
+    if (!canvas) return readable;
+    canvas.width = 4;
+    canvas.height = 2;
+    const c = canvas.getContext('2d', { willReadFrequently: true });
+    if (!c) return readable;
+    const colours = ['#0bc81e', '#f0145a'];
+    colours.forEach((col, i) => {
+      c.fillStyle = col;
+      c.fillRect(i * 2, 0, 2, 2);
+    });
+    const d = c.getImageData(0, 0, 4, 2).data;
+    const want = colours.map((col) => [1, 3, 5].map((k) => parseInt(col.slice(k, k + 2), 16)));
+    readable = Array.from({ length: 8 }, (_, px) => px).every((px) => {
+      const [r, g, b] = want[px % 4 < 2 ? 0 : 1];
+      const o = px * 4;
+      return d[o] === r && d[o + 1] === g && d[o + 2] === b && d[o + 3] === 255;
+    });
+  } catch {
+    readable = false;
+  }
+  return readable;
+}
+
+/** Forgets the readback check (tests). */
+export function resetCanvasCheck(): void {
+  readable = undefined;
+}
+
+/** Canvas renderer for the specs above; null where canvas is unavailable or unreadable. */
 export const canvasRenderer: Renderer = async (name) => {
   const spec = SPECS[name];
   const doc = globalThis.document;
-  if (!spec || !doc) return null;
+  if (!spec || !doc || !canvasReadable(doc)) return null;
   const canvas = doc.createElement('canvas');
   canvas.width = spec.w;
   canvas.height = spec.h;

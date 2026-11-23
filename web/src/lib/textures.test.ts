@@ -1,5 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SPECS, TEXTURES, createTextureCache, crinkleSvg, crinkleUrl, packet, packetVars, rng } from './textures';
+import {
+  SPECS,
+  TEXTURES,
+  canvasReadable,
+  createTextureCache,
+  crinkleSvg,
+  crinkleUrl,
+  packet,
+  packetVars,
+  resetCanvasCheck,
+  rng,
+} from './textures';
 
 describe('rng', () => {
   it('is deterministic per seed', () => {
@@ -87,5 +98,54 @@ describe('packet', () => {
       expect(crease.at).toBeLessThan(72);
     }
     expect(packetVars(4)).toMatch(/--ply1-y:[\d.]+px;.*--crease-at:[\d.]+%$/);
+  });
+});
+
+describe('canvasReadable', () => {
+  const fakeDoc = (read: (n: number) => Uint8ClampedArray | null) =>
+    ({
+      createElement: () => ({
+        getContext: () => {
+          const fills: string[] = [];
+          return {
+            set fillStyle(v: string) {
+              fills.push(v);
+            },
+            fillRect: () => {},
+            getImageData: () => ({ data: read(fills.length) }),
+          };
+        },
+      }),
+    }) as unknown as Document;
+  const honest = () => {
+    const d = new Uint8ClampedArray(32);
+    for (let px = 0; px < 8; px++) d.set(px % 4 < 2 ? [0x0b, 0xc8, 0x1e, 255] : [0xf0, 0x14, 0x5a, 255], px * 4);
+    return d;
+  };
+
+  it('trusts a canvas that reads back what was drawn', () => {
+    resetCanvasCheck();
+    expect(canvasReadable(fakeDoc(honest))).toBe(true);
+  });
+
+  it('refuses a canvas that hands back noise or white (resist fingerprinting)', () => {
+    resetCanvasCheck();
+    expect(canvasReadable(fakeDoc(() => new Uint8ClampedArray(32).fill(255)))).toBe(false);
+    resetCanvasCheck();
+    expect(
+      canvasReadable(
+        fakeDoc(() => {
+          const d = honest();
+          d[5] ^= 1; // one bit of noise is enough
+          return d;
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('refuses where there is no canvas', () => {
+    resetCanvasCheck();
+    expect(canvasReadable({ createElement: () => ({ getContext: () => null }) } as unknown as Document)).toBe(false);
+    resetCanvasCheck();
   });
 });
