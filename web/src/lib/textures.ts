@@ -389,34 +389,6 @@ export const SPECS: Record<string, Spec> = {
       fibres(c, r, w, h, 260, () => rgba(120, 100, 60, 0.05 + r() * 0.06), [3, 10], 0.5);
     },
   },
-  // A rubber stamp's impression, used as a mask over the ink: mostly solid,
-  // thinner where the pad was dry (dragged streaks, a few pale patches) and
-  // pitted where the rubber missed the grain of the card.
-  ink: {
-    w: 240,
-    h: 90,
-    draw(c, r, w, h) {
-      c.fillStyle = '#000';
-      c.fillRect(0, 0, w, h);
-      c.globalCompositeOperation = 'destination-out';
-      for (let i = 0; i < 12; i++) {
-        const x = r() * w;
-        const y = r() * h;
-        const rad = 8 + r() * 26;
-        const g = c.createRadialGradient(x, y, 0, x, y, rad);
-        g.addColorStop(0, `rgba(0,0,0,${(0.3 + r() * 0.25).toFixed(3)})`);
-        g.addColorStop(1, 'rgba(0,0,0,0)');
-        c.fillStyle = g;
-        c.fillRect(x - rad, y - rad, rad * 2, rad * 2);
-      }
-      for (let i = 0; i < 40; i++) {
-        c.fillStyle = `rgba(0,0,0,${(0.15 + r() * 0.3).toFixed(3)})`;
-        c.fillRect(r() * w - 20, r() * h, 20 + r() * 70, 0.6 + r() * 1.4);
-      }
-      speckle(c, r, w, h, 700, () => `rgba(0,0,0,${(0.5 + r() * 0.5).toFixed(3)})`, [0.3, 1.2]);
-      c.globalCompositeOperation = 'source-over';
-    },
-  },
   // Corrugated card cross-section, repeated along a tray's cut edge.
   flute: {
     w: 18,

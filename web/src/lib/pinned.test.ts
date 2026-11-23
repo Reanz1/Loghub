@@ -8,16 +8,12 @@ describe('lookOf', () => {
     const looks = ['a', 'b', 'c', 'd', 'e', 'f'].map(lookOf);
     expect(new Set(looks.map((l) => l.note)).size).toBeGreaterThan(3);
   });
-  it('keeps every note crooked but readable, and every stamp leaning left', () => {
+  it('keeps every note crooked but readable', () => {
     for (let i = 0; i < 200; i++) {
       const l = lookOf(`guest-${i}`);
       expect(Math.abs(l.note)).toBeGreaterThanOrEqual(0.5);
       expect(Math.abs(l.note)).toBeLessThanOrEqual(1.8);
-      expect(l.stamp).toBeLessThan(0);
-      expect(l.stamp).toBeGreaterThanOrEqual(-2.8);
       expect([0, 1, 2, 3]).toContain(l.pin);
-      expect(l.inkX).toBeGreaterThanOrEqual(0);
-      expect(l.inkY).toBeLessThanOrEqual(70);
     }
   });
 });

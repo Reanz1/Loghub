@@ -1,16 +1,19 @@
 <script lang="ts">
   /*
-   * A guest as a corrugated cardboard tray with its name rubber-stamped on
-   * it: name, kind and VMID, CPU and RAM, collector state. Stopped and
+   * A guest as a corrugated cardboard tray with its name on a postage stamp
+   * glued to it (lib/stamp.ts): name, kind and VMID, CPU and RAM, collector
+   * state; a stopped guest's stamp is postmarked. Stopped and
    * offline guests stay on the board and say so on a note pinned in the tray
-   * until that changes (lib/pinned.ts). The stamped name folds the tray shut:
+   * until that changes (lib/pinned.ts). The stamp folds the tray shut:
    * its flaps close over the contents and are taped down (lib/tray.ts).
    */
   import { flushSync, type Snippet } from 'svelte';
   import FoldedBox from './FoldedBox.svelte';
   import Gauge from './Gauge.svelte';
+  import StampArt from './StampArt.svelte';
   import { collectorLabel, hostStale, isRemoved, isRunning, kindLabel, sourceStale } from '../lib/board';
   import { lookOf, unpin } from '../lib/pinned';
+  import { stampLook } from '../lib/stamp';
   import { canAnimate, heights, modeFor, readState, run, settled, trayEls } from '../lib/tray';
   import type { Host, LogRow, Source } from '../lib/types';
 
@@ -43,6 +46,7 @@
   const stale = $derived(hostStale(host));
   const collector = $derived(collectorLabel(host));
   const look = $derived(lookOf(host.id));
+  const stamp = $derived(stampLook(host));
   const collectorState = $derived(!host.collector ? 'none' : host.collector.online ? 'online' : 'offline');
 
   // The back flap is hinged at the back rim, above the header row, so the lid
@@ -117,12 +121,41 @@
         class="tray-label"
         aria-expanded={!collapsed}
         aria-controls="tray-floor-{host.id}"
-        style:--stamp-tilt="{look.stamp}deg"
-        style:--ink-at="{look.inkX}px {look.inkY}px"
+        style:--stamp-tilt="{stamp.tilt}deg"
+        style:--frame={stamp.palette.frame}
+        style:--sky-ink={stamp.palette.skyInk}
         onclick={toggle}
       >
-        <span class="tray-label-name">{host.name}</span>
-        <span class="tray-label-fold" aria-hidden="true"></span>
+        <span class="stamp-paper">
+          <span class="stamp-frame">
+            <span class="stamp-picture">
+              <StampArt look={stamp} />
+              {#if host.vmid != null}<span class="stamp-value" aria-hidden="true">{host.vmid}</span>{/if}
+              {#if host.node}<span class="stamp-country" aria-hidden="true">{host.node}</span>{/if}
+            </span>
+            <span class="stamp-band">
+              <span class="tray-label-name">{host.name}</span>
+              <svg class="tray-label-fold" viewBox="0 0 8 5" aria-hidden="true" focusable="false"><path d="M0 0h8L4 5z" /></svg>
+            </span>
+          </span>
+          {#if !running}
+            <!-- the cancellation: a round date stamp and wavy lines, struck over the stamp -->
+            <svg class="postmark" viewBox="0 0 120 56" aria-hidden="true" focusable="false">
+              <g fill="none" stroke="currentColor">
+                <circle cx="30" cy="31" r="20" stroke-width="2" />
+                <circle cx="30" cy="31" r="16" stroke-width="0.9" />
+                <path d="M14.5 25.5 h31 M14.5 36.5 h31" stroke-width="1.1" />
+                <path
+                  d="M54 22 q7 -3.6 14 0 t14 0 t14 0 t14 0 t14 0 M54 30 q7 -3.6 14 0 t14 0 t14 0 t14 0 t14 0 M54 38 q7 -3.6 14 0 t14 0 t14 0 t14 0 t14 0 M54 46 q7 -3.6 14 0 t14 0 t14 0 t14 0 t14 0"
+                  stroke-width="2.2"
+                />
+              </g>
+              <text x="30" y="34" fill="currentColor" text-anchor="middle" font-size="8.5" font-weight="800" letter-spacing="0.3">
+                {(host.status ?? '').toUpperCase()}
+              </text>
+            </svg>
+          {/if}
+        </span>
         <span class="sr-only">{collapsed ? ', folded shut' : ''}</span>
       </button>
     </h2>

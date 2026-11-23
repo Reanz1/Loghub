@@ -1,14 +1,11 @@
 /**
  * Temporary notes ("Stopped.", "add a collector", "No boxes match the
- * filter") and the rubber-stamped guest names.
+ * filter").
  *
  * Papercraft: a note is a slip of notepad paper pushpinned to the cardboard
  * or the felt, a little crooked; when the situation it describes is over it
  * is pulled off: the pin comes out first, then the slip lifts towards the
  * camera and is gone. Reduced motion: a short fade. Minimal: it just goes.
- *
- * A name is stamped by hand: each one a little rotated, and its ink patchy in
- * a different place (an offset into the shared ink texture).
  */
 import type { TransitionConfig } from 'svelte/transition';
 import { FADE_MS, modeFor } from './fold';
@@ -18,7 +15,7 @@ export const UNPIN_MS = 300;
 export const PIN_OUT = 0.3;
 
 /** A stable hash of `key` in 0..1, as many as asked for. */
-function hash(key: string, n: number): number[] {
+export function hash(key: string, n: number): number[] {
   let h = 0x811c9dc5;
   for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 0x01000193);
   const out: number[] = [];
@@ -36,23 +33,15 @@ export interface Look {
   note: number;
   /** Which pin colour (0..3). */
   pin: number;
-  /** Stamp tilt, degrees. */
-  stamp: number;
-  /** Where in the ink texture this stamp's impression falls, px. */
-  inkX: number;
-  inkY: number;
 }
 
-/** The hand-made variation of one guest's note and stamp. */
+/** The hand-made variation of one guest's note. */
 export function lookOf(key: string): Look {
-  const [a, b, c, d, e] = hash(key, 5);
+  const [a, b] = hash(key, 2);
   const t = (a - 0.5) * 2.6;
   return {
     note: +(t + Math.sign(t || 1) * 0.5).toFixed(2),
     pin: Math.floor(b * 4),
-    stamp: +(-0.6 - c * 2.2).toFixed(2),
-    inkX: Math.round(d * 200),
-    inkY: Math.round(e * 70),
   };
 }
 

@@ -112,8 +112,11 @@ async function texturedContrast(page: Page, scope: string) {
       seen.add(el);
       const r = el.getBoundingClientRect();
       if (r.width <= 1 || r.height <= 1 || el.closest('[aria-hidden="true"], .sr-only')) continue;
-      const x = Math.min(innerWidth - 1, Math.max(0, r.left + Math.min(r.width / 2, 20)));
-      const y = Math.min(innerHeight - 1, Math.max(0, r.top + r.height / 2));
+      const x = r.left + Math.min(r.width / 2, 20);
+      const y = r.top + r.height / 2;
+      // Text scrolled out of view cannot be probed (a clamped point lands on
+      // whatever is at the edge of the viewport instead).
+      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
       const stack = document.elementsFromPoint(x, y);
       // Skip text that is scrolled out of view or covered by something else.
       if (!stack[0] || !(stack[0] === el || el.contains(stack[0]) || stack[0].contains(el))) continue;
@@ -753,9 +756,19 @@ test('pinned notes and stamped names', async ({ page }) => {
   await page.screenshot({ path: join(SHOTS, 'notes-pinned.png') });
   await contrast(page, '.trays');
   await texturedContrast(page, '.tray-note');
+  await texturedContrast(page, '.tray.is-small:not(.is-stopped) .tray-head');
+  await texturedContrast(page, '.tray.is-stopped .tray-head');
 
-  // The stamped name: hovered (struck again) and focused.
+  // The name on a postage stamp; a stopped guest's is postmarked, and the
+  // status is still there as text.
   const label = tray('win-test').locator('.tray-label');
+  await expect(label).toHaveAccessibleName('win-test');
+  await expect(tray('win-test').locator('.postmark')).toBeVisible();
+  await expect(tray('win-test').locator('.tray-stamp')).toHaveText('stopped');
+  await expect(tray('docker-main').locator('.postmark')).toHaveCount(0);
+  await tray('win-test').screenshot({ path: join(SHOTS, 'stamp-stopped.png') });
+  await tray('docker-main').locator('.tray-head').screenshot({ path: join(SHOTS, 'stamp-running.png') });
+  // Hovered (lifted off the glue a little) and focused.
   await label.hover();
   await page.waitForTimeout(200);
   await tray('win-test').screenshot({ path: join(SHOTS, 'stamp-hover.png') });

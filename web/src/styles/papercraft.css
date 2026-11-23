@@ -306,92 +306,171 @@
 [data-style='papercraft'] .tray::after {
   bottom: -10px;
 }
-/* The guest's name, rubber-stamped on the cardboard by hand: a framed
-   impression in blue-black stamp-pad ink (the red is kept for the status
-   stamps), a little crooked, patchy where the pad was dry. The fold mark
-   is cut into the same stamp, in a cell of its own. Hover: a second,
-   fainter strike, as if stamped again; pressed: the rubber goes down. The
-   ink texture masks only the impression, so the focus ring stays whole. */
+/* The guest's name is a postage stamp glued to the cardboard: perforated
+   cream paper, a frame in one of the board's inks, a little printed
+   picture of what the guest is (StampArt.svelte, lib/stamp.ts), its VMID
+   as the denomination, its node as the country, its name in the band.
+   Stopped or removed: postmarked over, and the print faded. The stamp is
+   the fold button: hover lifts it off the glue a little, press flattens it.
+   The perforations are a mask on the paper; the glued shadow is a
+   drop-shadow of that shape, so it follows the scallops. */
 [data-style='papercraft'] .tray-label {
-  --ink: #1c2f66;
-  --ghost: rgba(28, 47, 102, 0);
+  --perf: 3.5px;
+  --cream: #f6eedb;
   position: relative;
-  display: inline-flex;
-  align-items: stretch;
+  display: inline-block;
   padding: 0;
   background: none;
-  color: var(--ink);
+  color: var(--text);
   font-variation-settings: 'CASL' 0;
-  font-size: 19px;
-  font-weight: 800;
   line-height: 1;
-  letter-spacing: 0.04em;
-  border-radius: 5px;
+  border-radius: 3px;
   rotate: var(--stamp-tilt, -1.5deg);
-  transition: scale 0.12s, translate 0.12s;
+  filter: drop-shadow(0.5px 1px 0.5px rgba(40, 20, 0, 0.4)) drop-shadow(2px 3px 3px rgba(40, 20, 0, 0.28));
+  transition:
+    translate 0.16s cubic-bezier(0.2, 0.8, 0.3, 1),
+    filter 0.16s cubic-bezier(0.2, 0.8, 0.3, 1);
 }
-[data-style='papercraft'] .tray-label::before,
-[data-style='papercraft'] .tray-label-name,
-[data-style='papercraft'] .tray-label-fold {
-  mix-blend-mode: multiply;
-  -webkit-mask: var(--tex-ink, linear-gradient(#000, #000)) var(--ink-at, 0 0) / 240px 90px repeat;
-  mask: var(--tex-ink, linear-gradient(#000, #000)) var(--ink-at, 0 0) / 240px 90px repeat;
+[data-style='papercraft'] .stamp-paper {
+  position: relative;
+  display: block;
+  padding: calc(2 * var(--perf));
+  background-color: var(--cream);
+  background-image:
+    linear-gradient(150deg, rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0) 45%, rgba(110, 85, 40, 0.08)),
+    var(--tex-paper, none);
+  /* half-holes all round the edge: a grid of holes centred on the edges,
+     the inside filled back in */
+  -webkit-mask:
+    radial-gradient(circle var(--perf), #0000 96%, #000) calc(-1.5 * var(--perf)) calc(-1.5 * var(--perf)) / calc(3 * var(--perf)) calc(3 * var(--perf)) round,
+    linear-gradient(#000, #000) content-box;
+  mask:
+    radial-gradient(circle var(--perf), #0000 96%, #000) calc(-1.5 * var(--perf)) calc(-1.5 * var(--perf)) / calc(3 * var(--perf)) calc(3 * var(--perf)) round,
+    linear-gradient(#000, #000) content-box;
 }
-/* the stamp's frame: a heavy rule and a hairline inside it */
-[data-style='papercraft'] .tray-label::before {
+/* the bottom right corner has come unstuck and catches the light */
+[data-style='papercraft'] .stamp-paper::after {
   content: '';
   position: absolute;
-  inset: 0;
-  border: 2.5px solid var(--ink);
-  border-radius: 5px;
-  outline: 1px solid var(--ink);
-  outline-offset: -5.5px;
-  box-shadow: 2px 1.5px 0 -0.5px var(--ghost);
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  background: linear-gradient(315deg, rgba(255, 252, 240, 0.75), rgba(255, 252, 240, 0) 45%, rgba(60, 40, 10, 0.12) 50%, rgba(60, 40, 10, 0) 70%);
   pointer-events: none;
 }
-[data-style='papercraft'] .tray-label-name {
-  padding: 9px 11px 8px 13px;
-  text-shadow: 2px 1.5px 0 var(--ghost);
+[data-style='papercraft'] .stamp-frame {
+  display: flex;
+  flex-direction: column;
+  min-width: 164px;
+  padding: 3px;
+  background: var(--frame);
 }
-[data-style='papercraft'] .tray-label-fold {
+[data-style='papercraft'] .stamp-picture {
   position: relative;
-  width: 30px;
-  /* the cell's rule, inked a little short at both ends */
-  background: linear-gradient(var(--ink), var(--ink)) 0 50% / 1.5px calc(100% - 12px) no-repeat;
+  display: block;
+  height: 62px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(30, 20, 10, 0.25);
 }
-[data-style='papercraft'] .tray-label-fold::before {
-  content: '';
+[data-style='papercraft'] .stamp-art {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+/* the denomination, in a cream box let into the corner of the picture */
+[data-style='papercraft'] .stamp-value {
   position: absolute;
-  top: calc(50% - 3px);
-  left: calc(50% - 4px);
-  border: 5px solid transparent;
-  border-top: 7px solid var(--ink);
-  border-bottom: 0;
+  top: 0;
+  left: 0;
+  padding: 3px 5px 3px 4px;
+  background: var(--cream);
+  color: var(--frame);
+  font-size: 14px;
+  font-weight: 850;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  border-bottom-right-radius: 3px;
+}
+/* the country: the node, printed small on the sky */
+[data-style='papercraft'] .stamp-country {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  color: var(--sky-ink);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+[data-style='papercraft'] .stamp-band {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 3px 5px;
+  color: var(--cream);
+}
+[data-style='papercraft'] .tray-label-name {
+  flex: 1;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+/* the fold mark: a small cream triangle printed at the band's end */
+[data-style='papercraft'] .tray-label-fold {
+  flex: none;
+  width: 10px;
+  height: 6px;
+  fill: currentColor;
+  opacity: 0.9;
   transition: rotate 0.2s;
 }
-[data-style='papercraft'] .tray.is-collapsed .tray-label-fold::before {
+[data-style='papercraft'] .tray.is-collapsed .tray-label-fold {
   rotate: -90deg;
 }
 [data-style='papercraft'] .tray-label:hover {
-  --ink: #142553;
-  --ghost: rgba(28, 47, 102, 0.42);
+  translate: -1px -2px;
+  filter: drop-shadow(1px 2px 1px rgba(40, 20, 0, 0.32)) drop-shadow(5px 8px 7px rgba(40, 20, 0, 0.3));
 }
 [data-style='papercraft'] .tray-label:active {
-  scale: 0.97;
-  translate: 0.5px 1px;
+  translate: 0 0.5px;
+  filter: drop-shadow(0.5px 0.5px 0 rgba(40, 20, 0, 0.45)) drop-shadow(1px 1.5px 1.5px rgba(40, 20, 0, 0.25));
+  transition-duration: 0.06s;
 }
 [data-style='papercraft'] .tray-label:focus-visible {
-  outline-color: #1f1c18;
+  outline: 2.5px solid #1f1c18;
   outline-offset: 4px;
 }
-[data-style='papercraft'] .tray.is-stopped .tray-label {
-  --ink: #23315a;
+/* cancelled: the print faded, a postmark struck across it in black ink */
+[data-style='papercraft'] .tray.is-stopped .stamp-frame {
+  filter: saturate(0.45) sepia(0.12);
 }
-[data-style='papercraft'] .tray.is-stopped .tray-label:hover {
-  --ink: #17234a;
+[data-style='papercraft'] .postmark {
+  position: absolute;
+  top: calc(2 * var(--perf) + 2px);
+  right: -10px;
+  width: 120px;
+  height: 56px;
+  rotate: -7deg;
+  color: rgba(28, 22, 18, 0.74);
+  mix-blend-mode: multiply;
+  pointer-events: none;
 }
+[data-style='papercraft'] .postmark text {
+  font-family: var(--font-label);
+  font-variation-settings: 'CASL' 0;
+}
+/* The stamp carries the VMID and the node, and its picture the kind: the
+   kind line is left for screen readers. */
 [data-style='papercraft'] .tray-kind {
-  font-weight: 700;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 [data-style='papercraft'] .sticker {
   border-radius: 999px;

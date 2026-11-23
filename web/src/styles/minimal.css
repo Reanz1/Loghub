@@ -149,10 +149,19 @@
   align-items: center;
   gap: 8px;
 }
+[data-style='minimal'] .stamp-paper,
+[data-style='minimal'] .stamp-frame,
+[data-style='minimal'] .stamp-band {
+  display: contents;
+}
+[data-style='minimal'] .stamp-picture,
+[data-style='minimal'] .postmark {
+  display: none;
+}
 [data-style='minimal'] .tray-label-fold {
-  border: 4px solid transparent;
-  border-top: 5px solid currentColor;
-  border-bottom: 0;
+  width: 8px;
+  height: 5px;
+  fill: currentColor;
 }
 [data-style='minimal'] .tray.is-collapsed .tray-label-fold {
   rotate: -90deg;
