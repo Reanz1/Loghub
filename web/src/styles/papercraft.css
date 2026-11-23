@@ -996,10 +996,12 @@
   border-radius: 3px;
   box-shadow: 3px 5px 0 rgba(10, 5, 0, 0.22), 24px 40px 70px -10px rgba(10, 5, 0, 0.55);
   opacity: 0;
-  transition: opacity 0.2s;
 }
+/* Fades in once the sheet lies flat; gone at once when it starts to fold, so
+   no full-size shadow stays behind the closing flaps. */
 [data-style='papercraft'] .sheet-dialog[data-phase='open'] .sheet::before {
   opacity: 1;
+  transition: opacity 0.2s;
 }
 [data-style='papercraft'] .flap-print {
   color: var(--muted);

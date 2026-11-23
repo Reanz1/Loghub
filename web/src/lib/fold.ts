@@ -268,19 +268,36 @@ export function castShadow(angle: number): number {
 const carriedBy = (h: Hinge) =>
   (Object.keys(CARRIED) as PanelId[]).filter((p) => CARRIED[p].row === h || CARRIED[p].col === h);
 
-// The shadow the sheet casts, as the part of the full sheet's shadow that is
-// unfolded so far: the middle-left panel when folded, then the left column
-// growing up and down, then the whole sheet.
-const footprint = (open: number, lifted: boolean) => {
-  const [y, sx, sy] = [
-    [33.333, 0.5, 0.3333],
-    [0, 0.5, 0.6667],
-    [0, 0.5, 1],
-    [0, 1, 1],
-  ][open];
+// The shadow the sheet casts: the part of it that lies open, as seen from
+// above. Each fold adds its row or column by how far it reaches out over the
+// board (0 while it lies on the panel it folds over or stands up, 1 flat), so
+// the shadow grows exactly as the paper does.
+const footprint = (top: number, bottom: number, right: number, lifted: boolean) => {
+  const y = 33.333 * (1 - top);
+  const sx = 0.5 * (1 + right);
+  const sy = (1 + top + bottom) / 3;
   const [dx, dy] = lifted ? [34, 52] : [6, 10];
-  return `translate3d(${dx}px,${dy}px,0px) translate(0%,${y}%) scale(${sx},${sy})`;
+  return `translate3d(${dx}px,${dy}px,0px) translate(0%,${y.toFixed(3)}%) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
 };
+const SHUT = (lifted: boolean) => footprint(0, 0, 0, lifted);
+
+/** Angle of hinge `h` at time `t` (ms) of a plan: folded before its step, flat after (or the reverse). */
+export function angleAt(steps: Step[], dir: Direction, h: Hinge, t: number): number {
+  const s = steps.find((x) => x.part === `${dir === 'unfold' ? 'open' : 'close'}:${h}`);
+  const [before, after] = dir === 'unfold' ? [HINGES[h].folded, 0] : [0, HINGES[h].folded];
+  if (!s || t <= s.delay) return s ? before : 0;
+  if (t >= s.delay + s.duration) return after;
+  return hingeAngle(h, dir, (t - s.delay) / s.duration);
+}
+
+/** How far a fold at `angle` reaches out over the board: 0 folded or standing, 1 flat. */
+export const reach = (angle: number): number => +Math.max(0, Math.cos((angle * Math.PI) / 180)).toFixed(4);
+
+/** The sheet's shadow transform at time `t` of a plan, from where every fold is then. */
+export function castAt(steps: Step[], dir: Direction, t: number): string {
+  const r = (h: Hinge) => reach(angleAt(steps, dir, h, t));
+  return footprint(r('top'), r('bottom'), r('right'), false);
+}
 
 const LIFTED = 'translate3d(0,-6px,0) scale(1.025)';
 const REST = 'translate3d(0,0,0) scale(1)';
@@ -368,14 +385,20 @@ function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometr
 
 type Target = { el: Element; frames: Keyframe[] };
 
-function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLElement, geo: Geometry | null): Target[] {
+function targets(
+  s: Step,
+  all: Step[],
+  box: HTMLElement,   root: HTMLElement,
+  paper: HTMLElement,
+  geo: Geometry | null,
+): Target[] {
+  const part = s.part;
   const q = (sel: string, within: Element = paper) => within.querySelector(sel);
   const out: Target[] = [];
   const add = (el: Element | null, frames: Keyframe[]) => {
     if (el) out.push({ el, frames });
   };
   const liftShadow = q('[data-lift-shadow]', box);
-  const castOpen = (h: Hinge) => HINGE_ORDER.indexOf(h) + 1;
   switch (part) {
     case 'lift':
       add(box, [{ transform: REST }, { transform: LIFTED }]);
@@ -405,12 +428,12 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
       break;
     case 'moveIn':
       if (geo) add(paper, [{ transform: geo.flip }, { transform: geo.held }]);
-      add(q('[data-cast]'), [{ transform: footprint(0, true) }, { transform: footprint(0, false) }]);
+      add(q('[data-cast]'), [{ transform: SHUT(true) }, { transform: SHUT(false) }]);
       if (geo?.print) add(q('[data-print]'), geo.print);
       break;
     case 'moveOut':
       if (geo) add(paper, [{ transform: geo.held }, { transform: geo.flip }]);
-      add(q('[data-cast]'), [{ transform: footprint(0, false) }, { transform: footprint(0, true) }]);
+      add(q('[data-cast]'), [{ transform: SHUT(false) }, { transform: SHUT(true) }]);
       if (geo?.print) {
         add(
           q('[data-print]'),
@@ -445,8 +468,13 @@ function targets(part: Part, box: HTMLElement, root: HTMLElement, paper: HTMLEle
       }
       const shadow = samples().map((p) => ({ opacity: castShadow(hingeAngle(h, dir, p)), offset: p }));
       for (const el of paper.querySelectorAll(`[data-cast-on="${h}"]`)) add(el, shadow);
-      const [from, to] = verb === 'open' ? [castOpen(h) - 1, castOpen(h)] : [castOpen(h), castOpen(h) - 1];
-      add(q('[data-cast]'), [{ transform: footprint(from, false) }, { transform: footprint(to, false) }]);
+      // Sampled from every fold's angle at that moment, since folds overlap
+      // in time: the later step takes over the cast with the earlier fold
+      // still in it.
+      add(
+        q('[data-cast]'),
+        samples(32).map((p) => ({ transform: castAt(all, dir, s.delay + p * s.duration), offset: p })),
+      );
       if (h === 'right' && geo && geo.held !== 'none') {
         // The sheet slides back to the middle as its right column swings out.
         const k = samples().map((p) => {
@@ -476,7 +504,7 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   const seen = new Set<string>();
   const ids = new Map<Element, number>();
   for (const s of steps) {
-    for (const t of targets(s.part, box, root, paper, geo)) {
+    for (const t of targets(s, steps, box, root, paper, geo)) {
       const props = ['transform', 'opacity'].filter((p) => t.frames.some((f) => p in f));
       if (!ids.has(t.el)) ids.set(t.el, ids.size);
       const keys = props.map((p) => `${ids.get(t.el)}:${p}`);

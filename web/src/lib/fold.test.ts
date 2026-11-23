@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CARRIED,
+  angleAt,
+  castAt,
   castShadow,
   FADE_MS,
   HINGE_ORDER,
@@ -12,6 +14,7 @@ import {
   modeFor,
   openProgress,
   plan,
+  reach,
   totalMs,
   unfold,
   type FoldMode,
@@ -203,5 +206,48 @@ describe('unfold and fold', () => {
     box.dataset.out = '';
     fold(box, root, 'paper');
     expect(box.dataset.out).toBeUndefined();
+  });
+});
+
+describe('the sheet shadow follows the paper', () => {
+  it('reach is 0 while a fold lies over or stands up, 1 flat', () => {
+    expect(reach(-180)).toBe(0);
+    expect(reach(-90)).toBe(0);
+    expect(reach(0)).toBe(1);
+    expect(reach(-45)).toBeCloseTo(Math.SQRT1_2, 3);
+  });
+
+  it('only grows once a fold has passed upright', () => {
+    for (const dir of ['unfold', 'fold'] as const) {
+      const steps = plan('paper', dir);
+      for (const h of HINGE_ORDER) {
+        const s = steps.find((x) => x.part === `${dir === 'unfold' ? 'open' : 'close'}:${h}`)!;
+        for (let i = 0; i <= 20; i++) {
+          const t = s.delay + (i / 20) * s.duration;
+          const a = angleAt(steps, dir, h, t);
+          const r = reach(a);
+          if (Math.abs(a) >= 90) expect(r).toBe(0);
+          else expect(r).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it('starts shut and ends with the whole sheet on unfold, and the reverse', () => {
+    const un = plan('paper', 'unfold');
+    const fo = plan('paper', 'fold');
+    const shut = 'translate3d(6px,10px,0px) translate(0%,33.333%) scale(0.5000,0.3333)';
+    const full = 'translate3d(6px,10px,0px) translate(0%,0.000%) scale(1.0000,1.0000)';
+    expect(castAt(un, 'unfold', 0)).toBe(shut);
+    expect(castAt(un, 'unfold', totalMs(un))).toBe(full);
+    expect(castAt(fo, 'fold', 0)).toBe(full);
+    expect(castAt(fo, 'fold', totalMs(fo))).toBe(shut);
+  });
+
+  it('the shadow never runs ahead of a fold early in its turn', () => {
+    const un = plan('paper', 'unfold');
+    const s = un.find((x) => x.part === 'open:bottom')!;
+    // A fifth into its turn the bottom row still stands over the panel.
+    expect(reach(angleAt(un, 'unfold', 'bottom', s.delay + s.duration / 5))).toBe(0);
   });
 });
