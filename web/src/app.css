@@ -26,6 +26,13 @@
   pointer-events: none;
   z-index: 40;
 }
+/* The open sheet sits in the top layer and brings its own grain over the
+   whole frame. The stage's would lie under it, the same pattern twice: a
+   speckled film over the board the moment a box is clicked, gone the moment
+   the sheet is folded away. Only ever one. */
+html.sheet-open .stage-grain {
+  visibility: hidden;
+}
 
 /* ---------- shell ---------- */
 .shell {
@@ -614,6 +621,17 @@ th {
   transform-origin: 0 0;
   /* resting offset of the set-down shadow; fold.ts footprint() must match */
   transform: translate3d(6px, 10px, 0);
+}
+/* The folded sheet's shadow while it is carried. It lies under the base
+   panel, which always covers it, so the paper never shows it as a pane. */
+.sheet-air {
+  position: absolute;
+  left: 1px;
+  top: calc(100% / 3 + 1px);
+  width: calc(50% - 2px);
+  height: calc(100% / 3 - 2px);
+  pointer-events: none;
+  opacity: 0;
 }
 .fbox-meters {
   display: grid;

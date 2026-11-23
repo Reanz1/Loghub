@@ -20,7 +20,8 @@
  * Markup the functions expect inside the sheet root (the dialog):
  *   [data-scrim]                    dims the board
  *   [data-sheet]                    the paper that travels
- *     [data-cast]                   its shadow, the size of the whole sheet
+ *     [data-cast]                   its shadow on the board, the size of the whole sheet
+ *     [data-air]                    its shadow while it is carried, under the base panel
  *     [data-base]                   the panel that stays put (where the box lands)
  *     [data-hinge="top|bottom|right"]   the folds ("right" may occur once per row)
  *     [data-face="<panel>-in|out"]  panel faces, each with [data-shade] and [data-shine]
@@ -276,14 +277,20 @@ const carriedBy = (h: Hinge) =>
 // above. Each fold adds its row or column by how far it reaches out over the
 // board (0 while it lies on the panel it folds over or stands up, 1 flat), so
 // the shadow grows exactly as the paper does.
-const footprint = (top: number, bottom: number, right: number, lifted: boolean) => {
+const footprint = (top: number, bottom: number, right: number) => {
   const y = 33.333 * (1 - top);
   const sx = 0.5 * (1 + right);
   const sy = (1 + top + bottom) / 3;
-  const [dx, dy] = lifted ? [34, 52] : [6, 10];
-  return `translate3d(${dx}px,${dy}px,0px) translate(0%,${y.toFixed(3)}%) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
+  return `translate3d(6px,10px,0px) translate(0%,${y.toFixed(3)}%) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
 };
-const SHUT = (lifted: boolean) => footprint(0, 0, 0, lifted);
+
+/**
+ * How strong the shadow on the board is while the folded sheet is carried
+ * (the shadow in the air, [data-air], carries the rest). The shadow never
+ * moves against the paper: an offset one reads as a second, see-through
+ * sheet sliding out from under it.
+ */
+export const CARRIED_CAST = 0.45;
 
 /** Angle of hinge `h` at time `t` (ms) of a plan: folded before its step, flat after (or the reverse). */
 export function angleAt(steps: Step[], dir: Direction, h: Hinge, t: number): number {
@@ -300,7 +307,7 @@ export const reach = (angle: number): number => +Math.max(0, Math.cos((angle * M
 /** The sheet's shadow transform at time `t` of a plan, from where every fold is then. */
 export function castAt(steps: Step[], dir: Direction, t: number): string {
   const r = (h: Hinge) => reach(angleAt(steps, dir, h, t));
-  return footprint(r('top'), r('bottom'), r('right'), false);
+  return footprint(r('top'), r('bottom'), r('right'));
 }
 
 const LIFTED = 'translate3d(0,-6px,0) scale(1.025)';
@@ -374,6 +381,9 @@ function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometr
     // below are in eased progress, so each keyframe sits where the sheet is.
     print = samples(12).map((e) => ({ transform: at(1 - e), offset: e }));
   }
+  // The shadow in the air is the box's own lifted shadow: undo the sheet's
+  // scale on the box, so the two match when the sheet takes the box's place.
+  if (mode === 'paper') paper.style.setProperty('--air', (1 / Math.max(0.2, Math.sqrt(sx * sy))).toFixed(3));
   const shift = mode === 'paper' ? sheet.width / 4 : 0;
   // Same function list as the flip, so the two interpolate function by function.
   const held = `translate3d(${shift.toFixed(1)}px,0px,0) rotate(0deg) scale(1,1)`;
@@ -387,41 +397,36 @@ function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometr
   };
 }
 
+/** How long before the printed text first shows it is taken again, in ms. */
+export const REPRINT_LEAD = 130;
+
+/** The text printed on the panels: taken again with `refresh`, taken off with `remove`. */
+interface Prints {
+  refresh(): void;
+  remove(): void;
+}
+
 /**
  * Prints the sheet's text on the inside of every panel, each panel showing
  * its own part, so the words fold with the paper instead of floating flat
- * over it. Returns a function that removes the prints.
+ * over it. Call while the sheet lies flat (the panels are measured once).
  */
-export function printInside(paper: HTMLElement, out: HTMLElement[] = []): () => void {
+export function printInside(paper: HTMLElement, out: HTMLElement[] = []): Prints {
   const content = paper.querySelector<HTMLElement>('[data-content]');
-  if (!content) return () => {};
+  if (!content) return { refresh() {}, remove() {} };
   const c = content.getBoundingClientRect();
-  const prints: HTMLElement[] = [];
-  const pairs: [Element[], Element[]][] = [];
+  const slots: { print: HTMLElement; left: string; top: string }[] = [];
   for (const face of paper.querySelectorAll<HTMLElement>('[data-face$="-in"]')) {
     const f = face.getBoundingClientRect();
     const print = document.createElement('div');
     print.className = 'inside-print';
     print.setAttribute('aria-hidden', 'true');
     print.inert = true;
-    const copy = content.cloneNode(true) as HTMLElement;
-    copy.removeAttribute('data-content');
-    for (const el of [copy, ...copy.querySelectorAll('[id]')]) el.removeAttribute('id');
-    Object.assign(copy.style, {
-      inset: 'auto',
-      left: `${(c.left - f.left).toFixed(1)}px`,
-      top: `${(c.top - f.top).toFixed(1)}px`,
-      width: `${c.width.toFixed(1)}px`,
-      height: `${c.height.toFixed(1)}px`,
-      opacity: '1',
-      transform: 'none',
-    });
-    print.append(copy);
     face.prepend(print);
-    prints.push(print);
+    slots.push({ print, left: `${(c.left - f.left).toFixed(1)}px`, top: `${(c.top - f.top).toFixed(1)}px` });
     out.push(print);
-    pairs.push([[content, ...content.querySelectorAll('*')], [copy, ...copy.querySelectorAll('*')]]);
   }
+  let pairs: [Element[], Element[]][] = [];
   // Scrolled lists keep their place (the log usually sits at its newest line).
   const sync = () => {
     for (const [from, to] of pairs) {
@@ -434,9 +439,31 @@ export function printInside(paper: HTMLElement, out: HTMLElement[] = []): () => 
       });
     }
   };
-  sync();
-  requestAnimationFrame(sync);
-  return () => prints.forEach((p) => p.remove());
+  const refresh = () => {
+    pairs = [];
+    for (const slot of slots) {
+      const copy = content.cloneNode(true) as HTMLElement;
+      copy.removeAttribute('data-content');
+      for (const el of [copy, ...copy.querySelectorAll('[id]')]) el.removeAttribute('id');
+      Object.assign(copy.style, {
+        inset: 'auto',
+        left: slot.left,
+        top: slot.top,
+        width: `${c.width.toFixed(1)}px`,
+        height: `${c.height.toFixed(1)}px`,
+        opacity: '1',
+        transform: 'none',
+        willChange: '',
+      });
+      slot.print.replaceChildren(copy);
+      pairs.push([[content, ...content.querySelectorAll('*')], [copy, ...copy.querySelectorAll('*')]]);
+    }
+    sync();
+    // once more a frame on: a list that draws only its visible rows settles then
+    requestAnimationFrame(sync);
+  };
+  refresh();
+  return { refresh, remove: () => slots.forEach((slot) => slot.print.remove()) };
 }
 
 type Target = { el: Element; frames: Keyframe[] };
@@ -484,12 +511,15 @@ function targets(
       break;
     case 'moveIn':
       if (geo) add(paper, [{ transform: geo.flip }, { transform: geo.held }]);
-      add(q('[data-cast]'), [{ transform: SHUT(true) }, { transform: SHUT(false) }]);
+      // Set down: the shadow in the air gives way to the one on the board.
+      add(q('[data-cast]'), [{ opacity: CARRIED_CAST }, { opacity: 1 }]);
+      add(q('[data-air]'), [{ opacity: 1 }, { opacity: 0 }]);
       if (geo?.print) add(q('[data-print]'), geo.print);
       break;
     case 'moveOut':
       if (geo) add(paper, [{ transform: geo.held }, { transform: geo.flip }]);
-      add(q('[data-cast]'), [{ transform: SHUT(false) }, { transform: SHUT(true) }]);
+      add(q('[data-cast]'), [{ opacity: 1 }, { opacity: CARRIED_CAST }]);
+      add(q('[data-air]'), [{ opacity: 0 }, { opacity: 1 }]);
       if (geo?.print) {
         add(
           q('[data-print]'),
@@ -549,7 +579,8 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   const steps = plan(mode, dir);
   let geo: Geometry | null = null;
   const prints: HTMLElement[] = [];
-  const unprint = mode === 'paper' ? printInside(paper, prints) : () => {};
+  const printed = mode === 'paper' ? printInside(paper, prints) : null;
+  let reprint: ReturnType<typeof setTimeout> | undefined;
   if (mode !== 'fade') {
     geo = geometry(box, paper, mode);
     paper.style.transformOrigin = geo.origin;
@@ -579,19 +610,28 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
       );
     }
   }
-  // The printed text shows only while the top row is open: folded, the
-  // packet's layers peek out at its edges as plain paper.
-  const top = steps.find((x) => x.part === (dir === 'unfold' ? 'open:top' : 'close:top'));
-  if (top) {
+  // The printed text shows only while the right column is off the left one.
+  // Until then no inside is in view, except a hair of each layer at the
+  // packet's edges (the folds have thickness): that must be plain paper, not
+  // a sliver of a highlighted line.
+  const right = steps.find((x) => x.part === (dir === 'unfold' ? 'open:right' : 'close:right'));
+  if (right) {
+    const shut = dir === 'unfold' ? right.delay : right.delay + right.duration;
+    if (dir === 'unfold' && printed) {
+      // The sheet is printed as it is mounted, before its log has laid out
+      // all its lines: print it again while the text is still hidden. (A
+      // timer, not an animation: nothing the move waits for.)
+      reprint = setTimeout(() => printed.refresh(), shut - REPRINT_LEAD);
+    }
     for (const p of prints) {
       anims.push(
         dir === 'unfold'
-          ? p.animate([{ opacity: 0 }, { opacity: 0, offset: top.delay / (top.delay + 1) }, { opacity: 1 }], {
+          ? p.animate([{ opacity: 0 }, { opacity: 0, offset: shut / (shut + 1) }, { opacity: 1 }], {
               delay: 0,
-              duration: top.delay + 1,
+              duration: shut + 1,
               fill: 'forwards',
             })
-          : p.animate([{ opacity: 0 }, { opacity: 0 }], { delay: top.delay + top.duration, duration: 1, fill: 'forwards' }),
+          : p.animate([{ opacity: 0 }, { opacity: 0 }], { delay: shut, duration: 1, fill: 'forwards' }),
       );
     }
   }
@@ -600,7 +640,8 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   for (const el of layers) el.style.willChange = 'transform';
   void done(anims).then(() => {
     for (const el of layers) el.style.willChange = '';
-    unprint();
+    clearTimeout(reprint);
+    printed?.remove();
   });
   if (dir === 'unfold') {
     // Every part of the sheet ends in its own resting style, so hand each

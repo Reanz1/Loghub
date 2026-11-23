@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CARRIED,
+  CARRIED_CAST,
   angleAt,
   castAt,
   castShadow,
   FADE_MS,
   HINGE_ORDER,
   MAX_MS,
+  REPRINT_LEAD,
   faceLight,
   fold,
   hingeAngle,
@@ -129,7 +131,7 @@ describe('unfold and fold', () => {
     return e;
   };
 
-  function build() {
+  function build(finished: Promise<unknown> = Promise.resolve()) {
     const box = el('button', {}, el('span', { 'data-front': '' }), el('span', { 'data-lift-shadow': '' }));
     const face = (id: string) => el('div', { 'data-face': id }, el('i', { 'data-shade': '' }), el('i', { 'data-shine': '' }));
     const leaf = (p: PanelId) => el('div', p === 'l1' ? { 'data-base': '' } : {}, face(`${p}-in`), face(`${p}-out`));
@@ -142,6 +144,7 @@ describe('unfold and fold', () => {
         'div',
         { 'data-sheet': '' },
         el('div', { 'data-cast': '' }),
+        el('div', { 'data-air': '' }),
         leaf('l1'),
         col('r1'),
         el('div', { 'data-hinge': 'top' }, leaf('l0'), col('r0')),
@@ -154,7 +157,7 @@ describe('unfold and fold', () => {
     const calls: { el: Element; opts: KeyframeAnimationOptions; frames: Keyframe[] }[] = [];
     const animate = vi.fn(function (this: Element, frames: Keyframe[], opts: KeyframeAnimationOptions) {
       calls.push({ el: this, opts, frames });
-      return { finished: Promise.resolve(), cancel: vi.fn() } as unknown as Animation;
+      return { finished, cancel: vi.fn() } as unknown as Animation;
     });
     Element.prototype.animate = animate as unknown as Element['animate'];
     return { box, root, calls };
@@ -190,9 +193,117 @@ describe('unfold and fold', () => {
     unfold(box, root, 'paper');
     const cast = calls.filter((c) => c.el.hasAttribute('data-cast'));
     expect(cast.length).toBe(4);
-    expect(cast.map((c) => c.opts.fill)).toEqual(['both', 'forwards', 'forwards', 'forwards']);
+    // its strength while carried (opacity), then its shape as the folds open (transform)
+    expect(cast.map((c) => c.opts.fill)).toEqual(['both', 'both', 'forwards', 'forwards']);
     // the box lifts (transform) and goes out (opacity): both fill backwards
     expect(calls.filter((c) => c.el === box).every((c) => c.opts.fill === 'both')).toBe(true);
+  });
+
+  it('the shadow never moves against the paper while the folded sheet travels', () => {
+    for (const dir of ['unfold', 'fold'] as const) {
+      const { box, root, calls } = build();
+      (dir === 'unfold' ? unfold : fold)(box, root, 'paper');
+      const steps = plan('paper', dir);
+      const move = steps.find((x) => x.part === (dir === 'unfold' ? 'moveIn' : 'moveOut'))!;
+      type Call = (typeof calls)[number];
+      const start = (c: Call) => Number(c.opts.delay);
+      const end = (c: Call) => start(c) + Number(c.opts.duration);
+      const during = (c: Call) => start(c) < move.delay + move.duration && end(c) > move.delay;
+      const ends = (c: Call) => [c.frames[0].opacity, c.frames.at(-1)!.opacity];
+      const cast = calls.filter((c) => c.el.hasAttribute('data-cast'));
+      const air = calls.filter((c) => c.el.hasAttribute('data-air'));
+
+      // the shadow in the air only changes strength, once, with the move
+      expect(air).toHaveLength(1);
+      expect(air[0].opts).toMatchObject({ delay: move.delay, duration: move.duration, fill: 'both' });
+      expect(air[0].frames.every((f) => !('transform' in f))).toBe(true);
+      expect(ends(air[0])).toEqual(dir === 'unfold' ? [1, 0] : [0, 1]);
+
+      // so does the shadow on the board: it hands over to the one in the air
+      const fades = cast.filter((c) => during(c) && c.frames.some((f) => 'opacity' in f));
+      expect(fades).toHaveLength(1);
+      expect(fades[0].frames.every((f) => !('transform' in f))).toBe(true);
+      expect(ends(fades[0])).toEqual(dir === 'unfold' ? [CARRIED_CAST, 1] : [1, CARRIED_CAST]);
+
+      // its shape is only ever what the hinges give at that moment: the open part of the sheet
+      const shaped = cast.filter((c) => c.frames.some((f) => 'transform' in f));
+      expect(shaped).toHaveLength(HINGE_ORDER.length);
+      for (const c of shaped) {
+        for (const f of c.frames) {
+          expect(f.transform).toBe(castAt(steps, dir, start(c) + Number(f.offset) * Number(c.opts.duration)));
+        }
+      }
+      // and while no fold is turning, that shape holds still under the travelling packet
+      const hinges = steps.filter((x) => /^(open|close):/.test(x.part));
+      const [from, to] =
+        dir === 'unfold'
+          ? [move.delay, Math.min(...hinges.map((x) => x.delay))]
+          : [Math.max(...hinges.map((x) => x.delay + x.duration)), move.delay + move.duration];
+      expect(to).toBeGreaterThan(from);
+      for (let i = 0; i <= 10; i++) expect(castAt(steps, dir, from + ((to - from) * i) / 10)).toBe(castAt(steps, dir, from));
+    }
+  });
+
+  it('shows the printed text only while the right column is off the left one', () => {
+    for (const dir of ['unfold', 'fold'] as const) {
+      const { box, root, calls } = build();
+      (dir === 'unfold' ? unfold : fold)(box, root, 'paper');
+      const right = plan('paper', dir).find((x) => x.part === `${dir === 'unfold' ? 'open' : 'close'}:right`)!;
+      const prints = calls.filter((c) => c.el.classList.contains('inside-print'));
+      expect(prints).toHaveLength(6);
+      for (const c of prints) {
+        // hidden from the start of an unfold until the column lifts; hidden again the moment it is back down
+        const hidden = c.frames.filter((f) => f.opacity === 0);
+        if (dir === 'unfold') {
+          expect(c.opts).toMatchObject({ delay: 0, duration: right.delay + 1 });
+          expect(hidden).toHaveLength(2);
+          expect(Number(hidden[1].offset) * (right.delay + 1)).toBeCloseTo(right.delay, 6);
+          expect(c.frames.at(-1)!.opacity).toBe(1);
+        } else {
+          expect(c.opts).toMatchObject({ delay: right.delay + right.duration, fill: 'forwards' });
+          expect(hidden).toHaveLength(c.frames.length);
+        }
+      }
+    }
+  });
+
+  it('prints the text again just before it shows, and never once the move is over', async () => {
+    vi.useFakeTimers();
+    try {
+      const settle = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      };
+      const right = plan('paper', 'unfold').find((x) => x.part === 'open:right')!;
+      const texts = (root: Element) => [...root.querySelectorAll('.inside-print')].map((p) => p.textContent);
+      let finish = () => {};
+      const { box, root } = build(new Promise<void>((ok) => (finish = ok)));
+      const content = root.querySelector('[data-content]')!;
+      content.textContent = 'first';
+      unfold(box, root, 'paper');
+      expect(texts(root)).toEqual(Array(6).fill('first'));
+      // lines that arrive while the packet travels are on the print when it shows
+      content.textContent = 'second';
+      vi.advanceTimersByTime(right.delay - REPRINT_LEAD - 1);
+      expect(texts(root)).toEqual(Array(6).fill('first'));
+      vi.advanceTimersByTime(1);
+      expect(texts(root)).toEqual(Array(6).fill('second'));
+      finish();
+      await settle();
+      expect(texts(root)).toEqual([]);
+
+      // over before the reprint is due (closed mid-unfold): nothing is printed afterwards
+      const early = build();
+      const page = early.root.querySelector('[data-content]')!;
+      const copies = vi.spyOn(page, 'cloneNode');
+      unfold(early.box, early.root, 'paper');
+      expect(copies).toHaveBeenCalledTimes(6);
+      await settle();
+      vi.advanceTimersByTime(MAX_MS);
+      expect(copies).toHaveBeenCalledTimes(6);
+      expect(texts(early.root)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fade mode touches no panel and no transform', () => {
