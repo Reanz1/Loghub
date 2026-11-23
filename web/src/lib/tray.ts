@@ -1,6 +1,6 @@
 /**
- * Folding a guest tray shut and opening it again (the label-maker strip is
- * the toggle).
+ * Folding a guest tray shut and opening it again (the stamped name is the
+ * toggle).
  *
  * Papercraft ("paper"): the tray is a cardboard box with two top flaps, one
  * hinged at the back rim (above the header row, which stays on top like the

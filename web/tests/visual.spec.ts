@@ -566,8 +566,8 @@ test('tray: fold a guest tray shut and open it again', async ({ page }) => {
   await settle(page);
 
   const tray = (name: string) =>
-    page.locator('section.tray').filter({ has: page.locator('.dymo-name', { hasText: new RegExp(`^${name}$`) }) });
-  const label = (name: string) => tray(name).locator('.dymo');
+    page.locator('section.tray').filter({ has: page.locator('.tray-label-name', { hasText: new RegExp(`^${name}$`) }) });
+  const label = (name: string) => tray(name).locator('.tray-label');
   /** Pauses every animation at `t` ms and waits until that frame is on screen. */
   const freeze = (t: number) =>
     page.evaluate(
@@ -727,6 +727,85 @@ test('tray: fold a guest tray shut and open it again', async ({ page }) => {
   await scrub('phone-open', [300]);
   await play();
   await isOpen('docker-main');
+});
+
+test('pinned notes and stamped names', async ({ page }) => {
+  await login(page);
+  await setStyle(page, 'papercraft');
+  await demoBox(page);
+  await page.mouse.move(120, 860);
+  await settle(page);
+  const tray = (name: string) =>
+    page.locator('section.tray').filter({ has: page.locator('.tray-label-name', { hasText: new RegExp(`^${name}$`) }) });
+
+  // The notes in the trays are pinned slips; the link in one still works by keyboard.
+  const notes = page.locator('.trays');
+  for (const name of ['nginx-proxy', 'win-test']) {
+    const note = tray(name).locator('.tray-note');
+    await expect(note).toBeVisible();
+    await expect(note.locator('.note-pin')).toBeVisible();
+  }
+  const link = tray('nginx-proxy').getByRole('link', { name: 'add a collector' });
+  await link.focus();
+  await expect(link).toBeFocused();
+  await expect(link).toHaveAttribute('href', '/settings/sources');
+  await tray('nginx-proxy').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(SHOTS, 'notes-pinned.png') });
+  await contrast(page, '.trays');
+  await texturedContrast(page, '.tray-note');
+
+  // The stamped name: hovered (struck again) and focused.
+  const label = tray('win-test').locator('.tray-label');
+  await label.hover();
+  await page.waitForTimeout(200);
+  await tray('win-test').screenshot({ path: join(SHOTS, 'stamp-hover.png') });
+  await label.focus();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
+  await expect(label).toBeFocused();
+  await tray('win-test').screenshot({ path: join(SHOTS, 'stamp-focus.png') });
+
+  // A notice on the felt; when it no longer applies it is pulled off.
+  const search = page.getByPlaceholder('container, stack or guest');
+  await search.fill('zzzz-no-such-thing');
+  const empty = page.locator('.board-empty');
+  await expect(empty).toBeVisible();
+  await settle(page);
+  await page.screenshot({ path: join(SHOTS, 'notes-board-empty.png') });
+  await contrast(page, '.board-empty');
+  await search.fill('');
+  const anims = await empty.evaluate((e) => e.getAnimations().map((a) => Number(a.effect?.getComputedTiming().endTime ?? 0)));
+  expect(anims.length).toBeGreaterThan(0);
+  expect(Math.max(...anims)).toBeLessThanOrEqual(320);
+  await page.evaluate(() => {
+    // The pin's own transition too: it comes out in the first part.
+    for (const a of document.querySelector('.board-empty')!.getAnimations({ subtree: true })) {
+      a.pause();
+      a.currentTime = 200;
+    }
+  });
+  await page.screenshot({ path: join(SHOTS, 'notes-unpin-200.png') });
+  await page.evaluate(() => document.querySelector('.board-empty')!.getAnimations({ subtree: true }).forEach((a) => a.play()));
+  await expect(empty).toHaveCount(0);
+  await expect(notes.locator('[data-box]').first()).toBeVisible();
+
+  // Reduced motion: a short fade, nothing moves.
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-motion', 'reduce');
+  await search.fill('zzzz-no-such-thing');
+  await expect(empty).toBeVisible();
+  await search.fill('');
+  const fade = await empty.evaluate((e) =>
+    e.getAnimations().map((a) => [Number(a.effect?.getComputedTiming().endTime ?? 0), JSON.stringify((a.effect as KeyframeEffect).getKeyframes())]),
+  );
+  expect(fade.length).toBeGreaterThan(0);
+  for (const [ms, frames] of fade) {
+    expect(Number(ms)).toBeLessThanOrEqual(150);
+    expect(String(frames)).not.toMatch(/transform|translate/);
+  }
+  await expect(empty).toHaveCount(0);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
 });
 
 test('api page: tokens, docs, try it, examples', async ({ page, context, playwright, baseURL }) => {

@@ -1,14 +1,16 @@
 <script lang="ts">
   /*
-   * A guest as a corrugated cardboard tray with a label-maker strip: name,
-   * kind and VMID, CPU and RAM, collector state. Stopped and offline guests
-   * stay on the board and say so. The label folds the tray shut: its flaps
-   * close over the contents and are taped down (lib/tray.ts).
+   * A guest as a corrugated cardboard tray with its name rubber-stamped on
+   * it: name, kind and VMID, CPU and RAM, collector state. Stopped and
+   * offline guests stay on the board and say so on a note pinned in the tray
+   * until that changes (lib/pinned.ts). The stamped name folds the tray shut:
+   * its flaps close over the contents and are taped down (lib/tray.ts).
    */
-  import { flushSync } from 'svelte';
+  import { flushSync, type Snippet } from 'svelte';
   import FoldedBox from './FoldedBox.svelte';
   import Gauge from './Gauge.svelte';
   import { collectorLabel, hostStale, isRemoved, isRunning, kindLabel, sourceStale } from '../lib/board';
+  import { lookOf, unpin } from '../lib/pinned';
   import { canAnimate, heights, modeFor, readState, run, settled, trayEls } from '../lib/tray';
   import type { Host, LogRow, Source } from '../lib/types';
 
@@ -40,6 +42,7 @@
   const removed = $derived(isRemoved(host));
   const stale = $derived(hostStale(host));
   const collector = $derived(collectorLabel(host));
+  const look = $derived(lookOf(host.id));
   const collectorState = $derived(!host.collector ? 'none' : host.collector.online ? 'online' : 'offline');
 
   // The back flap is hinged at the back rim, above the header row, so the lid
@@ -82,6 +85,20 @@
   }
 </script>
 
+{#snippet note(body: Snippet)}
+  <p class="tray-note pinned-note" style:--tilt="{look.note}deg" data-pin={look.pin} out:unpin>
+    <span class="note-pin" aria-hidden="true"></span>
+    {@render body()}
+  </p>
+{/snippet}
+{#snippet removedNote()}Removed from Proxmox. Its stored logs stay until they age out.{/snippet}
+{#snippet stoppedNote()}Stopped. Its figures and logs come back when it starts.{/snippet}
+{#snippet filterNote()}No boxes match the filter.{/snippet}
+{#snippet collectorNote()}
+  Proxmox reports its CPU and RAM. For logs, <a href="/settings/sources" data-nav>add a collector</a>.
+{/snippet}
+{#snippet emptyNote()}The collector found no log sources yet.{/snippet}
+
 <section
   bind:this={root}
   class="tray"
@@ -97,12 +114,15 @@
     <h2 class="tray-title" id="tray-{host.id}">
       <button
         type="button"
-        class="dymo"
+        class="tray-label"
         aria-expanded={!collapsed}
         aria-controls="tray-floor-{host.id}"
+        style:--stamp-tilt="{look.stamp}deg"
+        style:--ink-at="{look.inkX}px {look.inkY}px"
         onclick={toggle}
       >
-        <span class="dymo-name">{host.name}</span>
+        <span class="tray-label-name">{host.name}</span>
+        <span class="tray-label-fold" aria-hidden="true"></span>
         <span class="sr-only">{collapsed ? ', folded shut' : ''}</span>
       </button>
     </h2>
@@ -133,17 +153,15 @@
             {/each}
           </div>
         {:else if removed}
-          <p class="tray-note">Removed from Proxmox. Its stored logs stay until they age out.</p>
+          {@render note(removedNote)}
         {:else if !running}
-          <p class="tray-note">Stopped. Its figures and logs come back when it starts.</p>
+          {@render note(stoppedNote)}
         {:else if host.sources.length > 0}
-          <p class="tray-note">No boxes match the filter.</p>
+          {@render note(filterNote)}
         {:else if !host.collector}
-          <p class="tray-note">
-            Proxmox reports its CPU and RAM. For logs, <a href="/settings/sources" data-nav>add a collector</a>.
-          </p>
+          {@render note(collectorNote)}
         {:else}
-          <p class="tray-note">The collector found no log sources yet.</p>
+          {@render note(emptyNote)}
         {/if}
       </div>
     </div>

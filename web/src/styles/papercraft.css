@@ -3,7 +3,7 @@
  * light from the top left, so every shadow falls to the bottom right.
  * Materials: walnut table (out of focus), denim felt board with running
  * stitches, corrugated kraft trays, card stock boxes, masking tape,
- * label-maker tape, stickers and rubber stamps.
+ * pushpinned notes, stickers and rubber stamps.
  *
  * Contrast: text never sits on texture alone. Every surface that carries text
  * has a solid colour of its own; textures over it are faint fibre images that
@@ -269,10 +269,6 @@
 [data-style='papercraft'] .tool-check input {
   accent-color: #f2e7c4;
 }
-[data-style='papercraft'] .board-empty a,
-[data-style='papercraft'] .board-error {
-  color: var(--felt-ink);
-}
 
 /* ---------- guest tray: corrugated cardboard ---------- */
 [data-style='papercraft'] .tray {
@@ -310,37 +306,89 @@
 [data-style='papercraft'] .tray::after {
   bottom: -10px;
 }
-[data-style='papercraft'] .dymo {
+/* The guest's name, rubber-stamped on the cardboard by hand: a framed
+   impression in blue-black stamp-pad ink (the red is kept for the status
+   stamps), a little crooked, patchy where the pad was dry. The fold mark
+   is cut into the same stamp, in a cell of its own. Hover: a second,
+   fainter strike, as if stamped again; pressed: the rubber goes down. The
+   ink texture masks only the impression, so the focus ring stays whole. */
+[data-style='papercraft'] .tray-label {
+  --ink: #1c2f66;
+  --ghost: rgba(28, 47, 102, 0);
   position: relative;
   display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 14px 6px 16px;
-  border-radius: 2px;
-  background: #171615;
-  color: #f4f4f2;
+  align-items: stretch;
+  padding: 0;
+  background: none;
+  color: var(--ink);
   font-variation-settings: 'CASL' 0;
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-shadow: 0 -1px 0 rgba(255, 255, 255, 0.22), 0 1px 0 #000;
-  rotate: -1.2deg;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 1px 2px 0 rgba(0, 0, 0, 0.45), 2px 4px 6px rgba(0, 0, 0, 0.3);
+  font-size: 19px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  border-radius: 5px;
+  rotate: var(--stamp-tilt, -1.5deg);
+  transition: scale 0.12s, translate 0.12s;
 }
-[data-style='papercraft'] .dymo::after {
+[data-style='papercraft'] .tray-label::before,
+[data-style='papercraft'] .tray-label-name,
+[data-style='papercraft'] .tray-label-fold {
+  mix-blend-mode: multiply;
+  -webkit-mask: var(--tex-ink, linear-gradient(#000, #000)) var(--ink-at, 0 0) / 240px 90px repeat;
+  mask: var(--tex-ink, linear-gradient(#000, #000)) var(--ink-at, 0 0) / 240px 90px repeat;
+}
+/* the stamp's frame: a heavy rule and a hairline inside it */
+[data-style='papercraft'] .tray-label::before {
   content: '';
-  width: 0;
-  height: 0;
+  position: absolute;
+  inset: 0;
+  border: 2.5px solid var(--ink);
+  border-radius: 5px;
+  outline: 1px solid var(--ink);
+  outline-offset: -5.5px;
+  box-shadow: 2px 1.5px 0 -0.5px var(--ghost);
+  pointer-events: none;
+}
+[data-style='papercraft'] .tray-label-name {
+  padding: 9px 11px 8px 13px;
+  text-shadow: 2px 1.5px 0 var(--ghost);
+}
+[data-style='papercraft'] .tray-label-fold {
+  position: relative;
+  width: 30px;
+  /* the cell's rule, inked a little short at both ends */
+  background: linear-gradient(var(--ink), var(--ink)) 0 50% / 1.5px calc(100% - 12px) no-repeat;
+}
+[data-style='papercraft'] .tray-label-fold::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 3px);
+  left: calc(50% - 4px);
   border: 5px solid transparent;
-  border-top: 6px solid currentColor;
+  border-top: 7px solid var(--ink);
   border-bottom: 0;
   transition: rotate 0.2s;
 }
-[data-style='papercraft'] .tray.is-collapsed .dymo::after {
+[data-style='papercraft'] .tray.is-collapsed .tray-label-fold::before {
   rotate: -90deg;
 }
-[data-style='papercraft'] .dymo:focus-visible {
+[data-style='papercraft'] .tray-label:hover {
+  --ink: #142553;
+  --ghost: rgba(28, 47, 102, 0.42);
+}
+[data-style='papercraft'] .tray-label:active {
+  scale: 0.97;
+  translate: 0.5px 1px;
+}
+[data-style='papercraft'] .tray-label:focus-visible {
   outline-color: #1f1c18;
+  outline-offset: 4px;
+}
+[data-style='papercraft'] .tray.is-stopped .tray-label {
+  --ink: #23315a;
+}
+[data-style='papercraft'] .tray.is-stopped .tray-label:hover {
+  --ink: #17234a;
 }
 [data-style='papercraft'] .tray-kind {
   font-weight: 700;
@@ -372,21 +420,60 @@
   rotate: -3deg;
   box-shadow: 1px 2px 1px rgba(40, 20, 0, 0.35);
 }
-[data-style='papercraft'] .tray-note {
+/* Temporary notes: a slip torn off a yellow legal pad, ruled in blue,
+   pushpinned to the cardboard (or the felt) a little crooked until the
+   situation it describes is over; then it is pulled off (lib/pinned.ts). */
+[data-style='papercraft'] .pinned-note {
+  --focus: #1f1c18;
+  --note: #f8efb6;
   position: relative;
   display: inline-block;
   max-width: 44ch;
-  padding: 12px 16px;
-  margin: 6px 0 4px;
-  background-color: var(--card);
-  background-image: var(--tex-paper, none);
+  padding: 20px 18px 12px 20px;
+  margin: 10px 0 6px;
+  line-height: 24px;
   color: var(--text);
-  box-shadow: 1px 2px 2px rgba(40, 20, 0, 0.3);
-  rotate: -0.6deg;
+  background-color: var(--note);
+  background-image:
+    linear-gradient(rgba(120, 90, 0, 0.1), rgba(120, 90, 0, 0) 5px),
+    linear-gradient(160deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0) 40%, rgba(110, 85, 10, 0.06)),
+    repeating-linear-gradient(rgba(70, 120, 175, 0) 0 23px, rgba(70, 120, 175, 0.3) 23px 24px),
+    var(--tex-paper, none);
+  background-origin: border-box, border-box, content-box, border-box;
+  border-radius: 1px 1px 2px 2px;
+  rotate: var(--tilt, -1.2deg);
+  /* the slip lies flat but for its free bottom edge, lifting a little */
+  box-shadow:
+    0 1px 1px rgba(40, 20, 0, 0.3),
+    2px 8px 8px -5px rgba(40, 20, 0, 0.45),
+    6px 14px 16px -10px rgba(40, 20, 0, 0.35);
 }
-[data-style='papercraft'] .tray-note a {
+[data-style='papercraft'] .pinned-note a {
   color: inherit;
   font-weight: 700;
+}
+[data-style='papercraft'] .note-pin {
+  position: absolute;
+  z-index: 1;
+  top: 3px;
+  left: calc(50% - 7px);
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  transition: opacity 0.09s, translate 0.09s, scale 0.09s;
+}
+[data-style='papercraft'] [data-pin='1'] { --pin: #e8b93a; --pin-hi: #ffe7a0; --pin-lo: #9a6f0c; }
+[data-style='papercraft'] [data-pin='2'] { --pin: #3f7fb0; --pin-hi: #a9d2f0; --pin-lo: #1c4466; }
+[data-style='papercraft'] [data-pin='3'] { --pin: #4f8f55; --pin-hi: #b7e0b0; --pin-lo: #24512a; }
+/* pulled out first, towards the camera */
+[data-style='papercraft'] .is-unpinning .note-pin {
+  opacity: 0;
+  translate: -2px -9px;
+  scale: 1.35;
+}
+[data-style='papercraft'] .board-empty,
+[data-style='papercraft'] .board-error {
+  margin: 8px 0 22px;
 }
 [data-style='papercraft'] .tray.is-stopped {
   --kraft: #b5976f;
@@ -921,8 +1008,10 @@
 [data-style='papercraft'] .ltag:nth-child(4n + 2) { --pin: #e8b93a; --pin-hi: #ffe7a0; --pin-lo: #9a6f0c; }
 [data-style='papercraft'] .ltag:nth-child(4n + 3) { --pin: #3f7fb0; --pin-hi: #a9d2f0; --pin-lo: #1c4466; }
 [data-style='papercraft'] .ltag:nth-child(4n + 4) { --pin: #4f8f55; --pin-hi: #b7e0b0; --pin-lo: #24512a; }
-/* a push pin: a glossy plastic head, lit from the top left */
-[data-style='papercraft'] .ltag-pin {
+/* a push pin: a glossy plastic head, lit from the top left (the pinned
+   notes on the dashboard use the same pins) */
+[data-style='papercraft'] .ltag-pin,
+[data-style='papercraft'] .note-pin {
   background: radial-gradient(
     circle at 34% 30%,
     var(--pin-hi, #ffb4a6) 0 1.5px,

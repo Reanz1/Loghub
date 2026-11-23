@@ -140,7 +140,7 @@
   border-radius: 12px;
   background: var(--raised);
 }
-[data-style='minimal'] .dymo {
+[data-style='minimal'] .tray-label {
   padding: 0;
   background: none;
   font-size: var(--fs-section);
@@ -149,14 +149,16 @@
   align-items: center;
   gap: 8px;
 }
-[data-style='minimal'] .dymo::after {
-  content: '';
+[data-style='minimal'] .tray-label-fold {
   border: 4px solid transparent;
   border-top: 5px solid currentColor;
   border-bottom: 0;
 }
-[data-style='minimal'] .tray.is-collapsed .dymo::after {
+[data-style='minimal'] .tray.is-collapsed .tray-label-fold {
   rotate: -90deg;
+}
+[data-style='minimal'] .note-pin {
+  display: none;
 }
 [data-style='minimal'] .sticker,
 [data-style='minimal'] .tray-stamp {

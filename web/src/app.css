@@ -399,7 +399,7 @@ th {
   margin: 0;
   font-size: inherit;
 }
-.dymo {
+.tray-label {
   border: 0;
   cursor: pointer;
 }
@@ -422,6 +422,7 @@ th {
   white-space: nowrap;
 }
 .tray-floor {
+  position: relative;
   padding: 8px 20px 24px;
 }
 .tray-boxes {
