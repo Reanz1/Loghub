@@ -3,7 +3,7 @@
    * The picture on a guest's postage stamp (lib/stamp.ts): flat shapes in a
    * few inks, like a printed travel stamp. A sky with the sun (or the moon
    * and a few stars), rolling hills, and the guest's kind as the subject.
-   * Drawn on 160 x 56 units and framed tighter (16..144 x 4..56); the stamp
+   * Drawn on 160 x 56 units and framed tighter (8..152 x 8..56); the stamp
    * crops it from the middle and keeps the ground.
    */
   import type { StampLook } from '../lib/stamp';
@@ -13,21 +13,21 @@
   const cloudX = $derived(look.lightX > 72 ? 26 : 104);
 </script>
 
-<svg class="stamp-art" viewBox="16 4 128 52" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
+<svg class="stamp-art" viewBox="8 8 144 48" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
   <rect width="160" height="56" fill={p.sky} />
   {#if p.night}
     <g fill={p.light} opacity="0.75">
-      <circle cx="30" cy="22" r="0.9" /><circle cx="52" cy="9" r="0.7" /><circle cx="118" cy="25" r="0.9" />
-      <circle cx="134" cy="13" r="0.7" /><circle cx="98" cy="8" r="0.8" /><circle cx="70" cy="27" r="0.6" />
+      <circle cx="30" cy="22" r="0.9" /><circle cx="52" cy="14" r="0.7" /><circle cx="118" cy="25" r="0.9" />
+      <circle cx="134" cy="16" r="0.7" /><circle cx="98" cy="13" r="0.8" /><circle cx="70" cy="27" r="0.6" />
     </g>
-    <circle cx={look.lightX} cy="15" r="7" fill={p.light} />
-    <circle cx={look.lightX + 3.6} cy="12.6" r="6.2" fill={p.sky} />
+    <circle cx={look.lightX} cy="19" r="7" fill={p.light} />
+    <circle cx={look.lightX + 3.6} cy="16.6" r="6.2" fill={p.sky} />
   {:else}
-    <circle cx={look.lightX} cy="16" r="7.5" fill={p.light} />
+    <circle cx={look.lightX} cy="20" r="7.5" fill={p.light} />
     <g fill="#fbf6e8" opacity="0.92">
       <rect x={cloudX} y="22" width="24" height="5" rx="2.5" />
       <rect x={cloudX + 6} y="18.5" width="11" height="6" rx="3" />
-      <rect x={cloudX + 34} y="9" width="14" height="3.6" rx="1.8" />
+      <rect x={cloudX + 34} y="15" width="14" height="3.6" rx="1.8" />
     </g>
   {/if}
   <path

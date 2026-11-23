@@ -315,10 +315,12 @@
    The perforations are a mask on the paper; the glued shadow is a
    drop-shadow of that shape, so it follows the scallops. */
 [data-style='papercraft'] .tray-label {
-  --perf: 3.5px;
+  --perf: 2.2px;
   --cream: #f6eedb;
   position: relative;
   display: inline-block;
+  /* glued over part of the header's padding, so the row grows only a little */
+  margin-block: -8px -3px;
   padding: 0;
   background: none;
   color: var(--text);
@@ -326,7 +328,7 @@
   line-height: 1;
   border-radius: 3px;
   rotate: var(--stamp-tilt, -1.5deg);
-  filter: drop-shadow(0.5px 1px 0.5px rgba(40, 20, 0, 0.4)) drop-shadow(2px 3px 3px rgba(40, 20, 0, 0.28));
+  filter: drop-shadow(0.5px 1px 0.5px rgba(40, 20, 0, 0.4)) drop-shadow(1.5px 2.5px 2.5px rgba(40, 20, 0, 0.26));
   transition:
     translate 0.16s cubic-bezier(0.2, 0.8, 0.3, 1),
     filter 0.16s cubic-bezier(0.2, 0.8, 0.3, 1);
@@ -354,22 +356,22 @@
   position: absolute;
   right: 0;
   bottom: 0;
-  width: 16px;
-  height: 16px;
+  width: 10px;
+  height: 10px;
   background: linear-gradient(315deg, rgba(255, 252, 240, 0.75), rgba(255, 252, 240, 0) 45%, rgba(60, 40, 10, 0.12) 50%, rgba(60, 40, 10, 0) 70%);
   pointer-events: none;
 }
 [data-style='papercraft'] .stamp-frame {
   display: flex;
   flex-direction: column;
-  min-width: 164px;
-  padding: 3px;
+  min-width: 102px;
+  padding: 2px;
   background: var(--frame);
 }
 [data-style='papercraft'] .stamp-picture {
   position: relative;
   display: block;
-  height: 62px;
+  height: 30px;
   overflow: hidden;
   box-shadow: inset 0 0 0 1px rgba(30, 20, 10, 0.25);
 }
@@ -383,36 +385,36 @@
   position: absolute;
   top: 0;
   left: 0;
-  padding: 3px 5px 3px 4px;
+  padding: 2px 3px 2px 2px;
   background: var(--cream);
   color: var(--frame);
-  font-size: 14px;
+  font-size: 9.5px;
   font-weight: 850;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
-  border-bottom-right-radius: 3px;
+  border-bottom-right-radius: 2px;
 }
 /* the country: the node, printed small on the sky */
 [data-style='papercraft'] .stamp-country {
   position: absolute;
-  top: 4px;
-  right: 5px;
+  top: 2.5px;
+  right: 3px;
   color: var(--sky-ink);
-  font-size: 10px;
+  font-size: 7.5px;
   font-weight: 800;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
 }
 [data-style='papercraft'] .stamp-band {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 6px 3px 5px;
+  gap: 5px;
+  padding: 3px 4px 2px 3px;
   color: var(--cream);
 }
 [data-style='papercraft'] .tray-label-name {
   flex: 1;
-  font-size: 16px;
+  font-size: 12.5px;
   font-weight: 800;
   letter-spacing: 0.02em;
   text-align: left;
@@ -421,8 +423,8 @@
 /* the fold mark: a small cream triangle printed at the band's end */
 [data-style='papercraft'] .tray-label-fold {
   flex: none;
-  width: 10px;
-  height: 6px;
+  width: 8px;
+  height: 5px;
   fill: currentColor;
   opacity: 0.9;
   transition: rotate 0.2s;
@@ -431,8 +433,8 @@
   rotate: -90deg;
 }
 [data-style='papercraft'] .tray-label:hover {
-  translate: -1px -2px;
-  filter: drop-shadow(1px 2px 1px rgba(40, 20, 0, 0.32)) drop-shadow(5px 8px 7px rgba(40, 20, 0, 0.3));
+  translate: -1px -1.5px;
+  filter: drop-shadow(1px 1.5px 1px rgba(40, 20, 0, 0.32)) drop-shadow(3.5px 6px 5px rgba(40, 20, 0, 0.3));
 }
 [data-style='papercraft'] .tray-label:active {
   translate: 0 0.5px;
@@ -449,10 +451,10 @@
 }
 [data-style='papercraft'] .postmark {
   position: absolute;
-  top: calc(2 * var(--perf) + 2px);
-  right: -10px;
-  width: 120px;
-  height: 56px;
+  top: calc(2 * var(--perf) - 1px);
+  right: -19px;
+  width: 72px;
+  height: 34px;
   rotate: -7deg;
   color: rgba(28, 22, 18, 0.74);
   mix-blend-mode: multiply;
