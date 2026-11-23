@@ -1940,3 +1940,9 @@ th {
     padding-right: 14px;
   }
 }
+/* the sheet's text, printed on a panel while the paper folds (fold.ts) */
+.inside-print {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}

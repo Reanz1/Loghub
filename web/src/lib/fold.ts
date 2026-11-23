@@ -109,11 +109,13 @@ export function plan(mode: FoldMode, dir: Direction): Step[] {
       step('open:top', 380, 240, 'linear'),
       step('open:bottom', 480, 240, 'linear'),
       step('open:right', 700, 280, 'linear'),
-      step('contentIn', 940, 140),
+      // The text is printed on the panels while they move (printInside), so
+      // the live content only takes over once the paper lies flat.
+      step('contentIn', 980, 1, 'linear'),
     ];
   }
   return [
-    step('contentOut', 0, 100),
+    step('contentOut', 0, 1, 'linear'),
     step('close:right', 60, 240, 'linear'),
     step('close:bottom', 270, 200, 'linear'),
     step('close:top', 390, 200, 'linear'),
@@ -383,6 +385,57 @@ function geometry(box: HTMLElement, paper: HTMLElement, mode: FoldMode): Geometr
   };
 }
 
+/**
+ * Prints the sheet's text on the inside of every panel, each panel showing
+ * its own part, so the words fold with the paper instead of floating flat
+ * over it. Returns a function that removes the prints.
+ */
+export function printInside(paper: HTMLElement): () => void {
+  const content = paper.querySelector<HTMLElement>('[data-content]');
+  if (!content) return () => {};
+  const c = content.getBoundingClientRect();
+  const prints: HTMLElement[] = [];
+  const pairs: [Element[], Element[]][] = [];
+  for (const face of paper.querySelectorAll<HTMLElement>('[data-face$="-in"]')) {
+    const f = face.getBoundingClientRect();
+    const print = document.createElement('div');
+    print.className = 'inside-print';
+    print.setAttribute('aria-hidden', 'true');
+    print.inert = true;
+    const copy = content.cloneNode(true) as HTMLElement;
+    copy.removeAttribute('data-content');
+    for (const el of [copy, ...copy.querySelectorAll('[id]')]) el.removeAttribute('id');
+    Object.assign(copy.style, {
+      inset: 'auto',
+      left: `${(c.left - f.left).toFixed(1)}px`,
+      top: `${(c.top - f.top).toFixed(1)}px`,
+      width: `${c.width.toFixed(1)}px`,
+      height: `${c.height.toFixed(1)}px`,
+      opacity: '1',
+      transform: 'none',
+    });
+    print.append(copy);
+    face.prepend(print);
+    prints.push(print);
+    pairs.push([[content, ...content.querySelectorAll('*')], [copy, ...copy.querySelectorAll('*')]]);
+  }
+  // Scrolled lists keep their place (the log usually sits at its newest line).
+  const sync = () => {
+    for (const [from, to] of pairs) {
+      from.forEach((el, i) => {
+        const t = to[i];
+        if (t && (el.scrollTop || el.scrollLeft)) {
+          t.scrollTop = el.scrollTop;
+          t.scrollLeft = el.scrollLeft;
+        }
+      });
+    }
+  };
+  sync();
+  requestAnimationFrame(sync);
+  return () => prints.forEach((p) => p.remove());
+}
+
 type Target = { el: Element; frames: Keyframe[] };
 
 function targets(
@@ -492,6 +545,7 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   const paper = root.querySelector<HTMLElement>('[data-sheet]') ?? root;
   const steps = plan(mode, dir);
   let geo: Geometry | null = null;
+  const unprint = mode === 'paper' ? printInside(paper) : () => {};
   if (mode !== 'fade') {
     geo = geometry(box, paper, mode);
     paper.style.transformOrigin = geo.origin;
@@ -526,6 +580,7 @@ function run(dir: Direction, box: HTMLElement, root: HTMLElement, mode: FoldMode
   for (const el of layers) el.style.willChange = 'transform';
   void done(anims).then(() => {
     for (const el of layers) el.style.willChange = '';
+    unprint();
   });
   if (dir === 'unfold') {
     // Every part of the sheet ends in its own resting style, so hand each
