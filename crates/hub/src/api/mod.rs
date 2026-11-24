@@ -20,6 +20,7 @@ pub mod openapi;
 pub mod prometheus;
 pub mod public;
 pub mod settings;
+pub mod snapshot;
 pub mod stream;
 pub mod tokens;
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 use clap::Parser;
 use loghub_hub::api::{self, settings};
 use loghub_hub::cli::Cli;
-use loghub_hub::crypto::secretbox::SecretBox;
+use loghub_hub::crypto::secretbox::{self, SecretBox};
 use loghub_hub::crypto::tls::{self, ServerTls};
 use loghub_hub::logging::log_filter;
 use loghub_hub::proxmox::{self, CONFIG_SETTING};
@@ -22,7 +22,6 @@ use loghub_hub::state::AppState;
 use loghub_hub::store::{SqliteStore, Store};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-const SECRET_KEY_ENV: &str = "LOGHUB_SECRET_KEY";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[tokio::main]
@@ -68,10 +67,10 @@ fn prepare_data_dir(dir: &Path) -> Result<(), String> {
 /// Refuses to start when `secret.key` is gone (and no env key is set) while
 /// sealed Proxmox credentials are stored: a new key could not open them.
 fn check_secret_key(dir: &Path, store: &dyn Store) -> Result<(), String> {
-    if std::env::var_os(SECRET_KEY_ENV).is_some() {
+    if std::env::var_os(secretbox::ENV_VAR).is_some() {
         return Ok(());
     }
-    let path = dir.join("secret.key");
+    let path = dir.join(secretbox::KEY_FILE);
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Ok(()),
@@ -83,8 +82,9 @@ fn check_secret_key(dir: &Path, store: &dyn Store) -> Result<(), String> {
         None => Ok(()),
         Some(_) => Err(format!(
             "{} is missing but Proxmox credentials sealed with it are stored; \
-             restore the file or set {SECRET_KEY_ENV} (a new key would make them unreadable)",
-            path.display()
+             restore the file or set {env} (a new key would make them unreadable)",
+            path.display(),
+            env = secretbox::ENV_VAR
         )),
     }
 }

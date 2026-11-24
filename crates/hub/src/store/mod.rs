@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use loghub_proto::{ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, Stream};
-use serde::{Deserialize, Serialize};
 
 use crate::auth::scope::Scope;
 
@@ -31,33 +30,28 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HostId(pub String);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CollectorId(pub String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceId(pub i64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Origin {
     Collector,
     Proxmox,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestKind {
     Qemu,
     Lxc,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProxmoxGuest {
     pub node: String,
     pub vmid: u32,
@@ -68,7 +62,7 @@ pub struct ProxmoxGuest {
     pub mem_pct: Option<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostRow {
     pub id: HostId,
     pub name: String,
@@ -81,7 +75,7 @@ pub struct HostRow {
 }
 
 /// Collector metadata. The token hash is deliberately not part of this type.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectorRow {
     pub id: CollectorId,
     pub host_id: HostId,
@@ -91,13 +85,13 @@ pub struct CollectorRow {
     pub cipher: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SourceRow {
     pub id: SourceId,
     pub info: SourceInfo,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredLine {
     pub id: i64,
     pub source_id: SourceId,
@@ -107,14 +101,14 @@ pub struct StoredLine {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostSample {
     pub ts_ms: i64,
     pub cpu_pct: f32,
     pub mem_pct: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SourceSample {
     pub ts_ms: i64,
     pub cpu_pct: f32,
@@ -122,7 +116,7 @@ pub struct SourceSample {
     pub mem_pct: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PerOrigin<T> {
     pub collector: Option<T>,
     pub proxmox: Option<T>,
@@ -138,7 +132,7 @@ impl<T> Default for PerOrigin<T> {
 }
 
 /// Latest sample per (owner, origin). Origin preference is applied by callers.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LatestMetrics {
     pub hosts: HashMap<HostId, PerOrigin<HostSample>>,
     pub sources: HashMap<SourceId, PerOrigin<SourceSample>>,
@@ -156,7 +150,14 @@ pub struct ApiTokenRow {
     pub revoked: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl ApiTokenRow {
+    /// True while the token is neither revoked nor expired at `now`.
+    pub fn usable_at(&self, now: i64) -> bool {
+        !self.revoked && self.expires_ms.is_none_or(|e| now < e)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
     pub id_hash: [u8; 32],
     pub csrf: String,
@@ -165,7 +166,7 @@ pub struct SessionRow {
     pub last_seen_ms: i64,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdminRow {
     pub username: String,
     pub password_hash: String,
@@ -297,11 +298,5 @@ where
     F: FnOnce(&dyn Store) -> R + Send + 'static,
     R: Send + 'static,
 {
-    match tokio::task::spawn_blocking(move || f(store.as_ref())).await {
-        Ok(r) => r,
-        Err(e) => match e.try_into_panic() {
-            Ok(p) => std::panic::resume_unwind(p),
-            Err(e) => panic!("blocking store task failed: {e}"),
-        },
-    }
+    crate::run_blocking("blocking store task", move || f(store.as_ref())).await
 }

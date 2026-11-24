@@ -13,12 +13,12 @@ use serde::Serialize;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi, ToSchema};
 
-use super::dashboard::{CollectorView, HostView, MetricsView, SourceView};
 use super::logs::{LineView, SearchLine};
 use super::public::{
     CollectorCounts, ContainerCounts, ContainerView, GuestCounts, HistoryView, Peak, SummaryView,
 };
 use super::settings::ApiSettings;
+use super::snapshot::{CollectorView, HostView, MetricsView, SourceView};
 use super::tokens::CreateBody;
 use crate::state::AppState;
 

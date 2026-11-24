@@ -50,6 +50,23 @@ impl<S: Send + Sync> FromRequestParts<S> for Session {
     }
 }
 
+/// The `Cookie` headers alone, kept to re-check a session while a socket or
+/// stream stays open.
+pub(crate) fn cookies_of(headers: &HeaderMap) -> HeaderMap {
+    let mut cookies = HeaderMap::new();
+    for v in headers.get_all(header::COOKIE) {
+        cookies.append(header::COOKIE, v.clone());
+    }
+    cookies
+}
+
+/// True while the session in `cookies` is still valid (logout, expiry).
+/// Store errors count as valid. Goes through [`lookup`], which also slides
+/// or deletes the session.
+pub(crate) async fn still_valid(st: &AppState, cookies: &HeaderMap) -> bool {
+    !matches!(lookup(st, cookies).await, Ok(None))
+}
+
 /// A valid session, plus a renewed cookie when its expiry slid forward.
 pub(crate) struct Found {
     pub session: Session,

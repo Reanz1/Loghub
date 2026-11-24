@@ -14,7 +14,7 @@
   import { collectorLabel, hostStale, isRemoved, isRunning, kindLabel, sourceStale } from '../lib/board';
   import { lookOf, unpin } from '../lib/pinned';
   import { stampLook } from '../lib/stamp';
-  import { canAnimate, heights, modeFor, readState, run, settled, trayEls } from '../lib/tray';
+  import { canAnimate, heights, modeFor, readState, release, run, settled, trayEls } from '../lib/tray';
   import type { Host, LogRow, Source } from '../lib/types';
 
   let {
@@ -67,7 +67,7 @@
     const closing = !collapsed;
     // Mid-move: read where every part is before letting go of it.
     const from = els && anims.length > 0 ? readState(els, heights(els)) : null;
-    for (const a of anims) a.cancel();
+    release(anims);
     anims = [];
     const id = ++run_id;
     collapsed = closing;
@@ -84,7 +84,7 @@
     shut = collapsed;
     moving = false;
     flushSync();
-    for (const a of anims) a.cancel();
+    release(anims);
     anims = [];
   }
 </script>

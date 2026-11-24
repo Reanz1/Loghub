@@ -82,10 +82,19 @@ fn classify_connect(e: WsError) -> LinkError {
     }
     let text = e.to_string();
     // Pin mismatch surfaces as a rustls error, usually wrapped in an io error.
-    if text.contains("certificate fingerprint mismatch") {
+    if text.contains(loghub_tls::MISMATCH_TEXT) {
         return LinkError::Rejected(text);
     }
     LinkError::Transport(text)
+}
+
+/// Drop counts and log lines in `unsent`, as `(counts, lines)`.
+fn lost(unsent: &[CollectorMsg]) -> (u64, u64) {
+    unsent.iter().fold((0u64, 0u64), |(c, l), m| match m {
+        CollectorMsg::Dropped { count } => (c + count, l),
+        CollectorMsg::Logs { lines } => (c, l + lines.len() as u64),
+        _ => (c, l),
+    })
 }
 
 fn send_text(msg: &CollectorMsg) -> Result<Message, LinkError> {
@@ -308,11 +317,7 @@ where
             // The batch is gone from the outbox. Its lines (and any drop
             // count it carried) are reported as dropped after the reconnect,
             // so the hub learns about the gap instead of losing it silently.
-            let (counts, lines) = msgs[i..].iter().fold((0u64, 0u64), |(c, l), m| match m {
-                CollectorMsg::Dropped { count } => (c + count, l),
-                CollectorMsg::Logs { lines } => (c, l + lines.len() as u64),
-                _ => (c, l),
-            });
+            let (counts, lines) = lost(&msgs[i..]);
             let mut o = lock(outbox);
             o.restore_dropped(counts);
             o.lost_in_flight(lines);

@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod cli;
 pub mod crypto;
+pub mod freshness;
 pub mod history;
 pub mod ingest;
 pub mod live;
@@ -21,4 +22,19 @@ pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Runs `f` on the blocking pool; a panic in `f` resumes here. `what` names
+/// the task in the panic raised when the pool cancels it.
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r,
+        Err(e) => match e.try_into_panic() {
+            Ok(p) => std::panic::resume_unwind(p),
+            Err(e) => panic!("{what} failed: {e}"),
+        },
+    }
 }

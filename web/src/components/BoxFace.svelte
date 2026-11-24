@@ -6,6 +6,7 @@
    * visibly the same box.
    */
   import Gauge from './Gauge.svelte';
+  import { unavailableText } from '../lib/board';
   import { time } from '../lib/format';
   import type { LogRow, Source } from '../lib/types';
 
@@ -31,7 +32,7 @@
     <Gauge label="RAM" value={source.metrics?.mem_pct} {stale} />
   </span>
   {#if !source.logs_available}
-    <span class="fbox-note">logs unavailable: {source.unavailable_reason ?? 'unknown reason'}</span>
+    <span class="fbox-note">{unavailableText(source)}</span>
   {:else if last.length === 0}
     <span class="fbox-note">No lines yet.</span>
   {:else}

@@ -23,6 +23,7 @@
     stop,
     timingNow,
     viewOf,
+    REST,
     SHADOW_ROOM,
     type Marker,
     type PagePath,
@@ -139,7 +140,7 @@
     const step = deck.getBoundingClientRect().right + SHADOW_ROOM;
     const live = pages.map((p) => {
       const el = pageEl(p.id);
-      return { page: p, el, offset: el?.offsetTop ?? 0, state: el ? readState(el) : { x: 0, scale: 1, shade: 0, opacity: 1 } };
+      return { page: p, el, offset: el?.offsetTop ?? 0, state: el ? readState(el) : REST };
     });
     const plan = retarget(
       mode,
@@ -178,7 +179,7 @@
     const target = pageEl(enterId);
     if (target && plan.reuse === null) {
       target.style.transformOrigin = origin(target);
-      anims.push(...move(target, plan.enter, plan.to.get(enterId) ?? { x: 0, scale: 1, shade: 0, opacity: 1 }, t));
+      anims.push(...move(target, plan.enter, plan.to.get(enterId) ?? REST, t));
     }
     const d = moveDesk(desk(), mode, view, t);
     if (d) anims.push(d);

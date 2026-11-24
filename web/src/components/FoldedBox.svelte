@@ -8,10 +8,11 @@
    * unfolds it into the sheet.
    */
   import BoxFace from './BoxFace.svelte';
-  import { errorCount, stockFor } from '../lib/board';
+  import { errorCount, stockFor, unavailableText } from '../lib/board';
   import { pct } from '../lib/format';
   import { gaugeWord, health, worst } from '../lib/health';
-  import { crinkleUrl, packetVars } from '../lib/textures';
+  import { plural } from '../lib/words';
+  import { boxCrinkle, packetVars } from '../lib/paper';
   import type { LogRow, Source } from '../lib/types';
 
   let {
@@ -41,16 +42,16 @@
     const parts = [source.name];
     if (!running) parts.push(source.state);
     parts.push(usage('CPU', source.metrics?.cpu_pct), usage('RAM', source.metrics?.mem_pct));
-    if (!source.logs_available) parts.push(`logs unavailable: ${source.unavailable_reason ?? 'unknown reason'}`);
+    if (!source.logs_available) parts.push(unavailableText(source));
     const errs = errorCount(lines);
-    if (errs > 0) parts.push(`${errs} error ${errs === 1 ? 'line' : 'lines'}`);
+    if (errs > 0) parts.push(plural(errs, 'error line'));
     return parts.join(', ');
   });
   // Placed by hand: each box sits a fraction of a degree off square, always the same way.
   const tilt = $derived((((source.id * 7919) % 11) - 5) * 0.1);
   // Folded by hand: the layers under the top flap never line up exactly, and
   // the paper has picked up a few creases of its own.
-  const crinkle = $derived(crinkleUrl(source.id, { w: 340, h: 210, count: 6, strength: 2.4 }));
+  const crinkle = $derived(boxCrinkle(source.id));
   const fold = $derived(packetVars(source.id));
 </script>
 

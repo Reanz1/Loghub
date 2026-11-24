@@ -14,7 +14,10 @@ use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
 use super::{CryptoError, Result, write_atomic};
 
 const NONCE_LEN: usize = 24;
-const ENV_VAR: &str = "LOGHUB_SECRET_KEY";
+/// Env var holding the key; it wins over the key file.
+pub const ENV_VAR: &str = "LOGHUB_SECRET_KEY";
+/// Key file name inside the data dir.
+pub const KEY_FILE: &str = "secret.key";
 
 pub struct SecretBox {
     cipher: XChaCha20Poly1305,
@@ -52,9 +55,9 @@ impl SecretBox {
         let key = match env {
             Some(v) => decode_key(v, ENV_VAR)?,
             None => {
-                let path = data_dir.join("secret.key");
+                let path = data_dir.join(KEY_FILE);
                 match std::fs::read_to_string(&path) {
-                    Ok(s) => decode_key(&s, "secret.key")?,
+                    Ok(s) => decode_key(&s, KEY_FILE)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let mut k = [0u8; 32];
                         rand::fill(&mut k);

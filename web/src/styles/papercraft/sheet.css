@@ -1,0 +1,164 @@
+/* Papercraft theme: unfolded sheet. */
+/* ---------- the unfolded sheet ----------
+   The same paper, opened: the inside is the plain stock, the outside the
+   warmer tone of the box. Once flat, every panel still leans a little its
+   own way and the creases stay in it as relief. */
+[data-style='papercraft'] .sheet-dialog {
+  --focus: #1f1c18;
+}
+[data-style='papercraft'] .sheet-scrim {
+  background: rgba(16, 10, 4, 0.36);
+}
+[data-style='papercraft'] .sheet {
+  --flap-x: 30px;
+  width: min(1040px, calc(100vw - 56px));
+  height: min(840px, calc(100vh - 48px));
+}
+[data-style='papercraft'] .face-in {
+  background-color: var(--stock);
+  background-image: var(--lean, none), var(--crinkle-in, none), var(--tex-paper, none);
+  background-size: 100% 100%, 200% 300%, auto;
+  background-position: 0 0, var(--at, 0 0), 0 0;
+  background-repeat: no-repeat, no-repeat, repeat;
+}
+/* where each panel sits in the sheet, for textures that run across it */
+[data-style='papercraft'] .leaf-l0 { --at: 0% 0%; }
+[data-style='papercraft'] .leaf-r0 { --at: 100% 0%; }
+[data-style='papercraft'] .leaf-l1 { --at: 0% 50%; }
+[data-style='papercraft'] .leaf-r1 { --at: 100% 50%; }
+[data-style='papercraft'] .leaf-l2 { --at: 0% 100%; }
+[data-style='papercraft'] .leaf-r2 { --at: 100% 100%; }
+/* each panel leans: lit where it rises from a valley, shaded where it runs
+   down into one */
+[data-style='papercraft'] .leaf-l0 .face-in {
+  --lean: linear-gradient(176deg, rgba(255, 255, 255, 0.224), rgba(255, 255, 255, 0) 45%, rgba(60, 40, 20, 0.07));
+}
+[data-style='papercraft'] .leaf-r0 .face-in {
+  --lean: linear-gradient(98deg, rgba(60, 40, 20, 0.056), rgba(255, 255, 255, 0.14) 40%, rgba(255, 255, 255, 0) 80%);
+}
+[data-style='papercraft'] .leaf-l1 .face-in {
+  --lean: linear-gradient(8deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0) 50%, rgba(60, 40, 20, 0.063));
+}
+[data-style='papercraft'] .leaf-r1 .face-in {
+  --lean: linear-gradient(190deg, rgba(60, 40, 20, 0.07), rgba(60, 40, 20, 0) 45%, rgba(255, 255, 255, 0.14));
+}
+[data-style='papercraft'] .leaf-l2 .face-in {
+  --lean: linear-gradient(185deg, rgba(255, 255, 255, 0.196), rgba(255, 255, 255, 0) 55%, rgba(60, 40, 20, 0.056));
+}
+[data-style='papercraft'] .leaf-r2 .face-in {
+  --lean: linear-gradient(80deg, rgba(60, 40, 20, 0.07), rgba(60, 40, 20, 0) 50%, rgba(255, 255, 255, 0.112));
+}
+[data-style='papercraft'] .face-out {
+  background-color: var(--out);
+  background-image: var(--crinkle-out, none), var(--tex-paper, none);
+  background-size: 200% 300%, auto;
+  background-position: var(--at, 0 0), 0 0;
+  background-repeat: no-repeat, repeat;
+  /* a paper edge, so the layers of the packet read apart */
+  --rim: inset 0 0 0 1px rgba(90, 65, 40, 0.3);
+  color: var(--text);
+}
+/* The sheet's shadow on the board: the open part of the paper, at the
+   set-down offset. */
+[data-style='papercraft'] .sheet-cast::before,
+[data-style='papercraft'] .sheet-cast::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+}
+/* Filled and blurred, not a box-shadow: a box-shadow leaves its own box
+   clear, and wherever the paper does not cover that box (a flap still
+   standing, the camera's perspective) it shows as a see-through pane. */
+[data-style='papercraft'] .sheet-cast::before {
+  translate: 22px 34px;
+  background: rgba(10, 5, 0, 0.7);
+  filter: blur(25px);
+}
+[data-style='papercraft'] .sheet-cast::after {
+  translate: 5px 8px;
+  background: rgba(10, 5, 0, 0.45);
+  filter: blur(6px);
+}
+/* In the air it is the box's lifted shadow (tokens: --shadow-lift), at the
+   box's size whatever the sheet's scale (--air, set by fold.ts). */
+[data-style='papercraft'] .sheet-air {
+  --a: var(--air, 1.5);
+  border-radius: 3px;
+  box-shadow:
+    calc(14px * var(--a)) calc(22px * var(--a)) calc(30px * var(--a)) calc(-4px * var(--a)) rgba(35, 20, 5, 0.42),
+    calc(30px * var(--a)) calc(46px * var(--a)) calc(60px * var(--a)) calc(-12px * var(--a)) rgba(35, 20, 5, 0.32);
+}
+[data-style='papercraft'] .box-print {
+  background: transparent;
+  box-shadow: none;
+}
+/* the whole sheet's shadow on the board, once it lies flat */
+[data-style='papercraft'] .sheet::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  box-shadow: 3px 5px 0 rgba(10, 5, 0, 0.22), 24px 40px 70px -10px rgba(10, 5, 0, 0.55);
+  opacity: 0;
+}
+/* Fades in once the sheet lies flat; gone at once when it starts to fold, so
+   no full-size shadow stays behind the closing flaps. */
+[data-style='papercraft'] .sheet-dialog[data-phase='open'] .sheet::before {
+  opacity: 1;
+  transition: opacity 0.2s;
+}
+[data-style='papercraft'] .flap-print {
+  color: var(--muted);
+}
+/* Creases, lit from the top left. A valley: shade on the near slope, light
+   on the far one. A ridge: the other way round. */
+[data-style='papercraft'] .crease-v {
+  background: linear-gradient(
+    90deg,
+    rgba(60, 40, 20, 0) 0,
+    rgba(60, 40, 20, 0.05) 28%,
+    rgba(60, 40, 20, 0.21) 47%,
+    rgba(255, 255, 255, 0.75) 54%,
+    rgba(255, 255, 255, 0.16) 72%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+[data-style='papercraft'] .crease-h.is-valley {
+  background: linear-gradient(
+    rgba(60, 40, 20, 0) 0,
+    rgba(60, 40, 20, 0.05) 28%,
+    rgba(60, 40, 20, 0.21) 47%,
+    rgba(255, 255, 255, 0.75) 54%,
+    rgba(255, 255, 255, 0.16) 72%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+[data-style='papercraft'] .crease-h.is-ridge {
+  background: linear-gradient(
+    rgba(255, 255, 255, 0) 0,
+    rgba(255, 255, 255, 0.16) 28%,
+    rgba(255, 255, 255, 0.75) 46%,
+    rgba(60, 40, 20, 0.21) 53%,
+    rgba(60, 40, 20, 0.05) 72%,
+    rgba(60, 40, 20, 0) 100%
+  );
+}
+/* where two creases cross the paper is worn */
+[data-style='papercraft'] .crease-x {
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(60, 40, 20, 0.22), rgba(60, 40, 20, 0.08) 55%, rgba(60, 40, 20, 0));
+}
+[data-style='papercraft'] .sheet-title {
+  font-size: 24px;
+}
+[data-style='papercraft'] .sheet-foot {
+  color: var(--muted);
+}
+[data-style='papercraft'] .sheet-more {
+  color: var(--text);
+}
+
+[data-style='papercraft'] .modal::backdrop {
+  background: rgba(16, 10, 4, 0.36);
+}

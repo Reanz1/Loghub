@@ -107,12 +107,6 @@ async fn link_loop(
     }
 }
 
-fn sample_ticker(secs: u32) -> tokio::time::Interval {
-    let mut t = tokio::time::interval(Duration::from_secs(u64::from(secs.max(1))));
-    t.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    t
-}
-
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).ok();
@@ -165,7 +159,7 @@ pub async fn run(cfg: Config) -> u8 {
     let mut states: HashMap<String, BlockState> = HashMap::new();
     let mut sampler = HostSampler::new();
     let mut containers: Vec<ContainerMetrics> = Vec::new();
-    let mut sample_tick = sample_ticker(CollectorConfig::default().sample_interval_s);
+    let mut sample_tick = crate::ticker(CollectorConfig::default().sample_interval_s);
     let mut save_tick = tokio::time::interval(POSITIONS_SAVE_EVERY);
     save_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut config_open = true;
@@ -217,7 +211,7 @@ pub async fn run(cfg: Config) -> u8 {
                 let secs = new.sample_interval_s.max(1);
                 if secs != *interval_tx.borrow() {
                     interval_tx.send_replace(secs);
-                    sample_tick = sample_ticker(secs);
+                    sample_tick = crate::ticker(secs);
                 }
             }
             _ = sample_tick.tick() => {

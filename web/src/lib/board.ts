@@ -1,6 +1,7 @@
 /** Pure helpers behind the dashboard: labels, filtering, sorting, the summary line. */
 import { health } from './health';
 import type { Host, LogRow, Source } from './types';
+import { plural } from './words';
 
 export type SortKey = 'name' | 'cpu' | 'ram' | 'errors';
 export interface Filters {
@@ -59,6 +60,10 @@ export function collectorLabel(h: Pick<Host, 'collector'>): string {
   if (!h.collector) return 'no collector';
   return h.collector.online ? 'collector online' : 'collector offline';
 }
+
+/** What a box and its sheet say when the logs cannot be read. */
+export const unavailableText = (s: Pick<Source, 'unavailable_reason'>): string =>
+  `logs unavailable: ${s.unavailable_reason ?? 'unknown reason'}`;
 
 export const errorCount = (lines: LogRow[] | undefined): number =>
   lines ? lines.reduce((n, l) => n + (l.level === 'error' ? 1 : 0), 0) : 0;
@@ -143,10 +148,10 @@ export function summary(hosts: Host[], linesOf: LinesOf, now = Date.now()): stri
     for (const s of h.sources) {
       usage(s.name, s.metrics?.cpu_pct, s.metrics?.mem_pct);
       const errs = (linesOf(s.id) ?? []).filter((l) => l.level === 'error' && now - l.ts_ms <= RECENT_MS).length;
-      if (errs > 0) found.push({ rank: 4, text: `${s.name} logged ${errs} ${errs === 1 ? 'error' : 'errors'} in 15 minutes` });
+      if (errs > 0) found.push({ rank: 4, text: `${s.name} logged ${plural(errs, 'error')} in 15 minutes` });
     }
   }
-  const guests = `${hosts.length} ${hosts.length === 1 ? 'guest' : 'guests'}`;
+  const guests = plural(hosts.length, 'guest');
   if (found.length === 0) return `${guests}, all running, no recent errors.`;
   found.sort((a, b) => a.rank - b.rank);
   const shown = found.slice(0, 2).map((f) => f.text);

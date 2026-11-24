@@ -150,7 +150,7 @@ pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Nex
         let Some(row) = s.api_token_by_hash(&hash)? else {
             return Ok(Lookup::Unknown);
         };
-        if row.revoked || row.expires_ms.is_some_and(|e| now >= e) {
+        if !row.usable_at(now) {
             return Ok(Lookup::Stale);
         }
         // `last_used_ms` is informational: a failed write must not fail
@@ -178,11 +178,11 @@ pub async fn require_api(State(st): State<AppState>, mut req: Request, next: Nex
 
 /// True if the browser says the request comes from another site: an
 /// `Origin` that is not this hub (same rule as the live socket,
-/// [`same_origin`](crate::live::same_origin)), or a `Sec-Fetch-Site` other
+/// [`same_origin`](super::origin::same_origin)), or a `Sec-Fetch-Site` other
 /// than `same-origin` or `none`. Requests carrying neither header (curl,
 /// older browsers' same-origin GETs) pass.
 fn cross_site(headers: &HeaderMap) -> bool {
-    if headers.contains_key(header::ORIGIN) && !crate::live::same_origin(headers) {
+    if headers.contains_key(header::ORIGIN) && !super::origin::same_origin(headers) {
         return true;
     }
     headers
@@ -231,13 +231,18 @@ fn check_scope(State(needed): State<Scope>, req: Request, next: Next) -> NeedFut
         match req.extensions().get::<Principal>() {
             None => unauthorized(),
             Some(p) if p.allows(needed) => next.run(req).await,
-            Some(_) => (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "scope", "needed": needed.as_str() })),
-            )
-                .into_response(),
+            Some(_) => missing_scope(needed),
         }
     })
+}
+
+/// `403 {"error":"scope","needed":...}`: the credential lacks `needed`.
+pub(crate) fn missing_scope(needed: Scope) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "scope", "needed": needed.as_str() })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

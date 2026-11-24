@@ -8,6 +8,7 @@
  */
 import { ApiError } from './api';
 import { apiErrorText } from './format';
+import { plural } from './words';
 
 export const SCOPES = ['read:metrics', 'read:logs', 'read:integrations', 'admin'] as const;
 export type Scope = (typeof SCOPES)[number];
@@ -75,8 +76,6 @@ export function newTokenBody(name: string, scopes: Iterable<Scope>, expiry: Expi
   if (days !== undefined) body.expires_in_days = days;
   return body;
 }
-
-const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
 
 /** "just now", "5 minutes ago", "in 30 days", "3 years ago". Units are rounded. */
 export function relTime(ts_ms: number, now = Date.now()): string {

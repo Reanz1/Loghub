@@ -169,8 +169,7 @@
 [data-style='minimal'] .note-pin {
   display: none;
 }
-[data-style='minimal'] .sticker,
-[data-style='minimal'] .tray-stamp {
+[data-style='minimal'] .sticker {
   border-radius: 999px;
   background: #ebedee;
   color: #353736;
@@ -179,8 +178,7 @@
   background: #dcfae5;
   color: #04250e;
 }
-[data-style='minimal'] .sticker-offline,
-[data-style='minimal'] .tray-stamp {
+[data-style='minimal'] .sticker-offline {
   background: #ffedea;
   color: #831c1e;
 }

@@ -121,11 +121,20 @@ fn parse_secret(raw: Option<String>) -> Result<Option<String>, Response> {
     Ok(Some(s.to_string()))
 }
 
-async fn load(st: &AppState) -> Result<Option<ProxmoxConfig>, Response> {
-    let v = store::blocking(st.store.clone(), |s| s.get_setting(CONFIG_SETTING))
+async fn read(st: &AppState, key: &'static str) -> Result<Option<serde_json::Value>, Response> {
+    store::blocking(st.store.clone(), move |s| s.get_setting(key))
         .await
-        .map_err(internal)?;
-    match v {
+        .map_err(internal)
+}
+
+async fn write(st: &AppState, key: &'static str, value: serde_json::Value) -> Result<(), Response> {
+    store::blocking(st.store.clone(), move |s| s.set_setting(key, &value))
+        .await
+        .map_err(internal)
+}
+
+async fn load(st: &AppState) -> Result<Option<ProxmoxConfig>, Response> {
+    match read(st, CONFIG_SETTING).await? {
         None => Ok(None),
         Some(v) => match ProxmoxConfig::from_json(&v) {
             Some(c) => Ok(Some(c)),
@@ -161,9 +170,7 @@ async fn view_with_status(
     st: &AppState,
     cfg: Option<&ProxmoxConfig>,
 ) -> Result<serde_json::Value, Response> {
-    let status = store::blocking(st.store.clone(), |s| s.get_setting(STATUS_SETTING))
-        .await
-        .map_err(internal)?;
+    let status = read(st, STATUS_SETTING).await?;
     let mut v = view(cfg);
     v["status"] = status.unwrap_or(serde_json::Value::Null);
     Ok(v)
@@ -213,12 +220,7 @@ async fn put_proxmox(
         token_secret_sealed: sealed,
         fingerprint,
     };
-    let value = cfg.to_json();
-    store::blocking(st.store.clone(), move |s| {
-        s.set_setting(CONFIG_SETTING, &value)
-    })
-    .await
-    .map_err(internal)?;
+    write(&st, CONFIG_SETTING, cfg.to_json()).await?;
     tracing::info!(
         base_url = %cfg.base_url,
         pinned = cfg.fingerprint.is_some(),
@@ -303,9 +305,7 @@ impl Default for Appearance {
 }
 
 async fn get_appearance(State(st): State<AppState>) -> Result<Response, Response> {
-    let v = store::blocking(st.store.clone(), |s| s.get_setting(APPEARANCE_SETTING))
-        .await
-        .map_err(internal)?;
+    let v = read(&st, APPEARANCE_SETTING).await?;
     let a = v
         .and_then(|v| serde_json::from_value::<Appearance>(v).ok())
         .filter(|a| STYLES.contains(&a.style.as_str()))
@@ -321,11 +321,7 @@ async fn put_appearance(
         return Err(unprocessable("bad_request"));
     }
     let value = serde_json::to_value(&a).map_err(internal)?;
-    store::blocking(st.store.clone(), move |s| {
-        s.set_setting(APPEARANCE_SETTING, &value)
-    })
-    .await
-    .map_err(internal)?;
+    write(&st, APPEARANCE_SETTING, value).await?;
     Ok(Json(a).into_response())
 }
 
@@ -376,11 +372,7 @@ async fn put_strength(
         Some(tls) => Some(tls.build(strength).map_err(internal)?),
         None => None,
     };
-    store::blocking(st.store.clone(), move |s| {
-        s.set_setting(STRENGTH_SETTING, &value)
-    })
-    .await
-    .map_err(internal)?;
+    write(&st, STRENGTH_SETTING, value).await?;
     if let (Some(tls), Some(config)) = (&st.server_tls, config) {
         tls.reload(config);
     }
@@ -524,11 +516,7 @@ async fn put_api(
         allowed_origins: origins,
     };
     let value = serde_json::to_value(&new).map_err(internal)?;
-    store::blocking(st.store.clone(), move |s| {
-        s.set_setting(API_SETTING, &value)
-    })
-    .await
-    .map_err(internal)?;
+    write(&st, API_SETTING, value).await?;
     let new = Arc::new(new);
     st.api_settings.set(new.clone());
     Ok(Json(&*new).into_response())

@@ -1,0 +1,323 @@
+/*
+ * Layout and structure shared by both styles. Colours, materials and depth
+ * come from papercraft/ or minimal.css through the custom properties in
+ * styles/tokens.css.
+ */
+
+/* ---------- camera stage ---------- */
+.stage {
+  position: relative;
+  min-height: 100vh;
+  isolation: isolate;
+  /* Boards sliding off to the side must not make the page scroll. */
+  overflow: clip;
+}
+.stage-table {
+  position: fixed;
+  inset: -12px;
+  z-index: -1;
+  background-color: var(--ground);
+}
+.stage-vignette,
+.stage-grain,
+.sheet-grain {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+}
+/* The open sheet sits in the top layer and brings its own grain over the
+   whole frame. The stage's would lie under it, the same pattern twice: a
+   speckled film over the board the moment a box is clicked, gone the moment
+   the sheet is folded away. Only ever one. */
+html.sheet-open .stage-grain {
+  visibility: hidden;
+}
+
+/* ---------- shell ---------- */
+.shell {
+  display: grid;
+  grid-template-columns: var(--sidebar) minmax(0, 1fr);
+  min-height: 100vh;
+}
+.side {
+  padding: 20px 16px 20px 20px;
+}
+.side-card {
+  position: sticky;
+  z-index: 2;
+  top: 20px;
+  padding: 22px 18px 18px;
+}
+.side-home {
+  display: inline-block;
+  color: inherit;
+  text-decoration: none;
+}
+.side .side-menu {
+  display: none;
+}
+.side ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.side-links {
+  margin-top: 26px;
+}
+.side-links a {
+  position: relative;
+  display: block;
+  padding: 6px 10px;
+  margin: 2px -10px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 15px;
+}
+.side-links a[aria-current='page'] {
+  font-weight: 650;
+}
+.side-group {
+  margin: 22px 0 4px;
+  font-size: var(--fs-small);
+  color: var(--muted);
+}
+.side-out {
+  margin: 26px 0 0 -8px;
+}
+/* The pages: one board each, stacked in the deck. While a slide runs, the
+   boards leaving are held out of the flow where they were (lib/slide.ts). */
+.deck {
+  position: relative;
+  margin: 20px 20px 20px 0;
+  min-width: 0;
+}
+.felt {
+  position: relative;
+  isolation: isolate;
+  padding: 30px 36px 56px;
+  min-width: 0;
+  min-height: calc(100vh - 40px);
+  box-sizing: border-box;
+}
+.felt.is-leaving {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+.felt.is-moving {
+  pointer-events: none;
+}
+/* the light a board loses as it leaves frame */
+.felt::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  border-radius: inherit;
+  background: #0b0703;
+  opacity: 0;
+  pointer-events: none;
+}
+/* focus lands on a page's heading after a slide; it is not a control */
+.felt h1[tabindex='-1']:focus {
+  outline: none;
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.wordmark-mark {
+  width: 34px;
+  height: 34px;
+  flex: none;
+}
+.wordmark-name {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+/* ---------- controls ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--control-h);
+  padding: 0 14px;
+  margin: 0;
+  border: 0;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: var(--fs-body);
+  white-space: nowrap;
+  flex: none;
+}
+.btn:disabled {
+  cursor: default;
+}
+.btn-quiet {
+  min-height: 28px;
+  padding: 0 8px;
+}
+label {
+  display: block;
+  margin: 16px 0 6px;
+  font-weight: 600;
+}
+input[type='text'],
+input[type='password'],
+input[type='url'],
+input[type='search'],
+select {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 38px;
+  padding: 6px 10px;
+}
+fieldset {
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+legend {
+  padding: 0;
+  font-weight: 650;
+  font-size: var(--fs-section);
+  margin-bottom: 4px;
+}
+.check,
+.style-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  font-weight: 400;
+}
+.check input,
+.style-opt input {
+  margin-top: 4px;
+}
+.style-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.opt-help {
+  color: var(--muted);
+  font-size: var(--fs-small);
+  max-width: 52ch;
+}
+.style-swatch {
+  position: relative;
+  flex: none;
+  width: 74px;
+  height: 52px;
+  overflow: hidden;
+}
+.style-swatch i {
+  position: absolute;
+  width: 26px;
+  height: 18px;
+  top: 18px;
+}
+.style-swatch i:first-child {
+  left: 9px;
+}
+.style-swatch i:last-child {
+  left: 39px;
+}
+.error {
+  color: var(--negative);
+}
+.muted {
+  color: var(--muted);
+}
+pre {
+  padding: 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+th,
+td {
+  text-align: left;
+  padding: 8px 16px 8px 0;
+}
+th {
+  font-weight: 500;
+  font-size: var(--fs-small);
+  color: var(--muted);
+}
+
+/* ---------- entry (login, setup) ---------- */
+.entry {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 24px 16px;
+  box-sizing: border-box;
+}
+.entry-card {
+  width: min(100%, 26rem);
+  box-sizing: border-box;
+  padding: 34px 32px 26px;
+}
+.entry-card h1 {
+  margin: 26px 0 4px;
+  font-size: var(--fs-title);
+  letter-spacing: -0.01em;
+}
+.entry-card .btn-primary {
+  margin-top: 20px;
+  width: 100%;
+}
+.card-status {
+  width: fit-content;
+  margin: 30vh auto 0;
+  padding: 14px 20px;
+}
+
+/* ---------- settings pages ---------- */
+.page {
+  max-width: 52rem;
+}
+.page > h1 {
+  margin: 0;
+  font-size: var(--fs-title);
+  letter-spacing: -0.01em;
+}
+.page-lede {
+  margin: 6px 0 26px;
+  font-size: 16px;
+}
+.paper {
+  position: relative;
+  padding: 24px 28px 22px;
+  margin: 0 0 28px;
+}
+.paper h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+}
+.style-pick {
+  display: grid;
+  gap: 14px;
+}
+.modal {
+  max-width: 42rem;
+  border: 0;
+}
+/* A modal dialog is centred in the viewport; `.paper`'s position and margin
+   must not undo that. */
+.modal:modal {
+  position: fixed;
+  margin: auto;
+}

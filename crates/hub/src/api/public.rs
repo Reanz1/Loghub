@@ -18,7 +18,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use super::openapi::{ContainersBody, ErrorBody, GuestsBody};
 
-use super::dashboard::{HostView, MetricsView, SourceView, spawn_blocking_resume, spawn_snapshot};
+use super::snapshot::{HostView, MetricsView, SourceView, origin_str, spawn_snapshot};
 use crate::auth::scope::Scope;
 use crate::auth::{error, internal_in, need};
 use crate::history::{Point, SeriesKey};
@@ -120,7 +120,7 @@ fn peak(hosts: &[HostView], pick: impl Fn(&MetricsView) -> f32) -> Option<Peak> 
 /// inventory status). A container is down when its state is `exited` or
 /// `restarting`; a guest is down when it is `stopped`. Peaks ignore stale samples.
 pub(crate) fn summary(st: &AppState, now: i64) -> Result<SummaryView, StoreError> {
-    let hosts = super::dashboard::snapshot(st, now, true)?;
+    let hosts = super::snapshot::snapshot(st, now, true)?;
     let collectors = st.store.list_collectors()?;
     let online = collectors
         .iter()
@@ -195,7 +195,7 @@ pub(crate) fn summary(st: &AppState, now: i64) -> Result<SummaryView, StoreError
 )]
 pub(crate) async fn summary_handler(State(st): State<AppState>) -> Result<Response, Response> {
     let now = now_ms();
-    let view = spawn_blocking_resume(move || summary(&st, now))
+    let view = crate::run_blocking("blocking task", move || summary(&st, now))
         .await
         .map_err(internal)?;
     Ok(Json(view).into_response())
@@ -325,7 +325,7 @@ async fn history(
     let (origin, points) = found.unwrap_or((Origin::Collector, Vec::new()));
     Ok(Json(HistoryView {
         points,
-        origin: super::dashboard::origin_str(origin),
+        origin: origin_str(origin),
     })
     .into_response())
 }

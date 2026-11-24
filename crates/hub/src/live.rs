@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
@@ -42,12 +42,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use url::Url;
 
-use crate::api::dashboard::{collector_times, host_metrics_json, show_host, source_metrics_json};
+use crate::api::dashboard::{collector_times, host_metrics_json, source_metrics_json};
 use crate::api::logs::LineView;
+use crate::api::snapshot::origin_str;
 use crate::auth::error;
+use crate::auth::origin::same_origin;
 use crate::auth::session;
+use crate::freshness::show_host;
 use crate::ingest::LiveEvent;
 use crate::now_ms;
 use crate::state::AppState;
@@ -75,32 +77,6 @@ pub fn router() -> Router<AppState> {
         .layer(middleware::map_response(crate::api::no_store))
 }
 
-/// True if `Origin` is an `https://` origin naming the same host and port as
-/// `Host` (443 when either omits the port). The hub is only ever served over
-/// HTTPS, so a plain-HTTP page (another vhost, or injected by a MITM) never
-/// passes. A missing or opaque Origin is not same-origin.
-pub fn same_origin(headers: &HeaderMap) -> bool {
-    let get = |k| headers.get(k).and_then(|v| v.to_str().ok());
-    let (Some(origin), Some(host)) = (get(header::ORIGIN), get(header::HOST)) else {
-        return false;
-    };
-    let Ok(o) = Url::parse(origin) else {
-        return false;
-    };
-    if o.scheme() != "https" || o.host_str().is_none() {
-        return false;
-    }
-    let Ok(h) = Url::parse(&format!("https://{host}")) else {
-        return false;
-    };
-    // `Host` must be a bare authority.
-    if h.path() != "/" || h.query().is_some() || !h.username().is_empty() || h.password().is_some()
-    {
-        return false;
-    }
-    o.host_str() == h.host_str() && o.port_or_known_default() == h.port_or_known_default()
-}
-
 async fn live(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -114,10 +90,7 @@ async fn live(
         Err(rejection) => return rejection.into_response(),
     };
     // Kept to re-check the session while the socket is open.
-    let mut cookies = HeaderMap::new();
-    for v in headers.get_all(header::COOKIE) {
-        cookies.append(header::COOKIE, v.clone());
-    }
+    let cookies = session::cookies_of(&headers);
     ws.max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
         .on_upgrade(move |socket| run(st, cookies, socket))
@@ -243,7 +216,7 @@ impl Subscriber {
             self.hosts.insert(
                 host.0.clone(),
                 // Just received, so never stale.
-                host_metrics_json(m.cpu_pct, m.mem_pct, origin, m.ts_ms, false),
+                host_metrics_json(m.cpu_pct, m.mem_pct, origin_str(origin), m.ts_ms, false),
             );
         }
         for (sid, c) in sources {
@@ -410,12 +383,6 @@ impl Conn {
     }
 }
 
-/// True while the session that opened the socket is still valid (logout,
-/// expiry). Store errors keep the socket open.
-async fn session_alive(st: &AppState, headers: &HeaderMap) -> bool {
-    !matches!(session::lookup(st, headers).await, Ok(None))
-}
-
 async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
     // Subscribe before anything else so no event is missed.
     let mut rx = st.live.subscribe();
@@ -467,7 +434,7 @@ async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
             },
             _ = flush.tick() => conn.flush(),
             _ = ping.tick() => {
-                if !session_alive(&st, &cookies).await {
+                if !session::still_valid(&st, &cookies).await {
                     // Logged out or expired: stop now, queued data included.
                     writer.abort();
                     return;
@@ -493,7 +460,6 @@ async fn run(st: AppState, cookies: HeaderMap, socket: WebSocket) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
     use loghub_proto::{Level, Stream};
 
     fn lines(n: usize) -> Vec<StoredLine> {
@@ -675,42 +641,5 @@ mod tests {
         // Pings and close frames cost nothing against the budget.
         assert_eq!(msg_bytes(&Message::Ping(Default::default())), 0);
         assert_eq!(msg_bytes(&Message::Close(None)), 0);
-    }
-
-    fn headers(origin: Option<&str>, host: Option<&str>) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        if let Some(o) = origin {
-            h.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
-        }
-        if let Some(v) = host {
-            h.insert(header::HOST, HeaderValue::from_str(v).unwrap());
-        }
-        h
-    }
-
-    #[test]
-    fn origin_rules() {
-        let ok = |o, h| same_origin(&headers(Some(o), Some(h)));
-        assert!(ok("https://192.0.2.10:8443", "192.0.2.10:8443"));
-        // Plain-HTTP pages never pass, whatever the Host.
-        assert!(!ok("http://logs.example.org", "logs.example.org"));
-        assert!(!ok("http://logs.example.org:80", "logs.example.org:80"));
-        assert!(!ok("http://192.0.2.10:8443", "192.0.2.10:8443"));
-        assert!(ok("https://logs.example.org", "logs.example.org"));
-        assert!(ok("https://logs.example.org:443", "logs.example.org"));
-        assert!(!ok("https://logs.example.org:8443", "logs.example.org"));
-        assert!(!ok("null", "x"));
-        assert!(ok("https://Logs.Example.org", "logs.example.org"));
-        assert!(ok("https://logs.example.org", "logs.example.org:443"));
-        assert!(ok("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"));
-        assert!(!ok("https://192.0.2.10:8443", "192.0.2.10:9443"));
-        assert!(!ok("https://evil.example", "logs.example.org"));
-        assert!(!ok("https://logs.example.org:8443", "logs.example.org"));
-        assert!(!ok("null", "logs.example.org"));
-        assert!(!ok("https://a.example", "a.example/x"));
-        assert!(!ok("https://a.example", "u@a.example"));
-        assert!(!ok("file:///x", "x"));
-        assert!(!same_origin(&headers(None, Some("a.example"))));
-        assert!(!same_origin(&headers(Some("https://a.example"), None)));
     }
 }

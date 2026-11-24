@@ -51,10 +51,24 @@ impl SqliteStore {
         })
     }
 
-    pub fn user_version(&self) -> Result<u32> {
-        Ok(self
+    fn api_token_where(
+        &self,
+        cond: &'static str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<ApiTokenRow>> {
+        let raw = self
             .conn()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+            .query_row(
+                &format!("{API_TOKEN_SELECT} WHERE {cond}"),
+                params,
+                api_token_raw,
+            )
+            .optional()?;
+        raw.map(api_token_row).transpose()
+    }
+
+    pub fn user_version(&self) -> Result<u32> {
+        Ok(self_version(&self.conn())?)
     }
 
     /// Row count of `table` (a fixed name from a test).
@@ -190,6 +204,48 @@ fn origin_to_int(o: Origin) -> i64 {
     match o {
         Origin::Collector => 0,
         Origin::Proxmox => 1,
+    }
+}
+
+type LineRaw = (i64, i64, i64, i64, i64, String);
+
+fn line_raw(r: &Row<'_>) -> rusqlite::Result<LineRaw> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
+}
+
+fn stored_line((id, sid, ts_ms, level, stream, text): LineRaw) -> Result<StoredLine> {
+    Ok(StoredLine {
+        id,
+        source_id: SourceId(sid),
+        ts_ms,
+        level: level_from_int(level)?,
+        stream: stream_from_int(stream)?,
+        text,
+    })
+}
+
+/// A write that matched no row means the id does not exist.
+fn require_row(n: usize) -> Result<()> {
+    if n == 0 {
+        Err(StoreError::NotFound)
+    } else {
+        Ok(())
+    }
+}
+
+/// Origin 0 is the collector; every other value is Proxmox.
+fn set_origin<T>(e: &mut PerOrigin<T>, origin: i64, s: T) {
+    if origin == 0 {
+        e.collector = Some(s)
+    } else {
+        e.proxmox = Some(s)
     }
 }
 
@@ -336,11 +392,7 @@ impl Store for SqliteStore {
             "UPDATE collectors SET version = ?2, cipher = ?3, last_seen_ms = ?4 WHERE id = ?1",
             params![id.0, version, cipher, ts_ms],
         )?;
-        if n == 0 {
-            Err(StoreError::NotFound)
-        } else {
-            Ok(())
-        }
+        require_row(n)
     }
 
     fn list_collectors(&self) -> Result<Vec<CollectorRow>> {
@@ -358,11 +410,7 @@ impl Store for SqliteStore {
         let n = self
             .conn()
             .execute("DELETE FROM collectors WHERE id = ?1", params![id.0])?;
-        if n == 0 {
-            Err(StoreError::NotFound)
-        } else {
-            Ok(())
-        }
+        require_row(n)
     }
 
     fn upsert_sources(
@@ -476,39 +524,13 @@ impl Store for SqliteStore {
         before: Option<i64>,
         limit: u32,
     ) -> Result<Vec<StoredLine>> {
-        let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT id, source_id, ts_ms, level, stream, text FROM log_lines
-             WHERE source_id = ?1 AND (?2 IS NULL OR id < ?2)
-             ORDER BY id DESC LIMIT ?3",
-        )?;
-        let raw: Vec<(i64, i64, i64, i64, i64, String)> = st
-            .query_map(params![source.0, before, limit], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut out = raw
-            .into_iter()
-            .map(|(id, sid, ts_ms, level, stream, text)| {
-                Ok(StoredLine {
-                    id,
-                    source_id: SourceId(sid),
-                    ts_ms,
-                    level: level_from_int(level)?,
-                    stream: stream_from_int(stream)?,
-                    text,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        out.reverse();
-        Ok(out)
+        let rows = self.query_logs(&LogQuery {
+            sources: Some(vec![source]),
+            before_id: before,
+            limit,
+            ..Default::default()
+        })?;
+        Ok(rows.into_iter().map(|(_, l)| l).collect())
     }
 
     fn query_logs(&self, q: &LogQuery) -> Result<Vec<(SourceId, StoredLine)>> {
@@ -560,33 +582,12 @@ impl Store for SqliteStore {
         );
         let conn = self.conn();
         let mut st = conn.prepare(&sql)?;
-        let raw: Vec<(i64, i64, i64, i64, i64, String)> = st
-            .query_map(rusqlite::params_from_iter(args), |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?
+        let raw: Vec<LineRaw> = st
+            .query_map(rusqlite::params_from_iter(args), line_raw)?
             .collect::<rusqlite::Result<_>>()?;
         let mut out = raw
             .into_iter()
-            .map(|(id, sid, ts_ms, level, stream, text)| {
-                Ok((
-                    SourceId(sid),
-                    StoredLine {
-                        id,
-                        source_id: SourceId(sid),
-                        ts_ms,
-                        level: level_from_int(level)?,
-                        stream: stream_from_int(stream)?,
-                        text,
-                    },
-                ))
-            })
+            .map(|raw| stored_line(raw).map(|l| (l.source_id, l)))
             .collect::<Result<Vec<_>>>()?;
         out.reverse();
         Ok(out)
@@ -708,11 +709,7 @@ impl Store for SqliteStore {
                         cpu_pct: cpu,
                         mem_pct: mem,
                     };
-                    if origin == 0 {
-                        e.collector = Some(s)
-                    } else {
-                        e.proxmox = Some(s)
-                    }
+                    set_origin(e, origin, s);
                 }
                 "source" => {
                     let id = owner
@@ -726,11 +723,7 @@ impl Store for SqliteStore {
                         cpu_docker_pct: docker.unwrap_or(0.0),
                         mem_pct: mem,
                     };
-                    if origin == 0 {
-                        e.collector = Some(s)
-                    } else {
-                        e.proxmox = Some(s)
-                    }
+                    set_origin(e, origin, s);
                 }
                 other => return Err(StoreError::Corrupt(format!("bad owner_kind {other}"))),
             }
@@ -868,27 +861,11 @@ impl Store for SqliteStore {
     }
 
     fn api_token_by_hash(&self, hash: &[u8; 32]) -> Result<Option<ApiTokenRow>> {
-        let raw = self
-            .conn()
-            .query_row(
-                &format!("{API_TOKEN_SELECT} WHERE token_hash = ?1"),
-                params![hash.as_slice()],
-                api_token_raw,
-            )
-            .optional()?;
-        raw.map(api_token_row).transpose()
+        self.api_token_where("token_hash = ?1", params![hash.as_slice()])
     }
 
     fn api_token_by_id(&self, id: i64) -> Result<Option<ApiTokenRow>> {
-        let raw = self
-            .conn()
-            .query_row(
-                &format!("{API_TOKEN_SELECT} WHERE id = ?1"),
-                params![id],
-                api_token_raw,
-            )
-            .optional()?;
-        raw.map(api_token_row).transpose()
+        self.api_token_where("id = ?1", params![id])
     }
 
     fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>> {

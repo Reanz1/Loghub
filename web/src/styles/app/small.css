@@ -1,0 +1,129 @@
+/* Shared structure: phone and tablet, then the printed sheet text. */
+/* ---------- phone and tablet ---------- */
+@media (max-width: 900px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .side {
+    padding: 8px 8px 0;
+  }
+  .side-card {
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+  }
+  .side .side-menu {
+    display: inline-flex;
+  }
+  .side-links {
+    display: none;
+    flex-basis: 100%;
+    margin-top: 10px;
+  }
+  .side.is-open .side-links {
+    display: block;
+  }
+  .wordmark-name {
+    font-size: 22px;
+  }
+  .deck {
+    margin: 8px;
+  }
+  .felt {
+    padding: 20px 16px 40px;
+    min-height: auto;
+  }
+}
+@media (max-width: 640px) {
+  .board-tools {
+    gap: 10px 14px;
+  }
+  .tool-search {
+    flex: 1 1 100%;
+  }
+  .tool-search input {
+    width: 100%;
+  }
+  .tray-head {
+    padding: 14px 14px 10px;
+  }
+  .tray-floor {
+    padding: 6px 14px 20px;
+  }
+  .tray-boxes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tray-meters {
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    gap: 14px;
+  }
+  .tray-meters .gauge {
+    flex: 1 1 0;
+    width: auto;
+  }
+  .sticker {
+    margin-left: 0;
+  }
+  .sheet {
+    --flap-x: 12px;
+    --flap-top: 154px;
+    --flap-bottom: 64px;
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+  }
+  .sheet-head {
+    flex-wrap: wrap;
+    padding: 12px 12px 0;
+    align-content: center;
+  }
+  .sheet-meters {
+    flex-direction: row;
+    gap: 14px;
+  }
+  .gauge-large {
+    width: 140px;
+  }
+  .sheet-actions {
+    width: 100%;
+  }
+  .sheet-foot {
+    flex-wrap: wrap;
+    padding: 0 12px;
+  }
+  .sheet-hint {
+    margin-left: 0;
+  }
+  .flap-print {
+    display: none;
+  }
+  .ll {
+    padding: 0 12px;
+  }
+  .entry-card {
+    padding: 28px 22px 22px;
+  }
+  .ex-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .folder-body {
+    padding: 20px 16px 4px;
+  }
+  .folder-tab {
+    padding: 8px 12px 7px;
+  }
+  .op-sum,
+  .op-body {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}
+/* the sheet's text, printed on a panel while the paper folds (foldPrint.ts) */
+.inside-print {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
