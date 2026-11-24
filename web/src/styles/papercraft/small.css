@@ -1,0 +1,37 @@
+/* Papercraft theme: appearance swatches and narrow screens. */
+/* ---------- appearance swatches ---------- */
+[data-style='papercraft'] .style-swatch {
+  border-radius: 3px;
+}
+.swatch-papercraft {
+  background: #2d4a62;
+}
+.swatch-papercraft i {
+  background: #f2e7c4;
+  box-shadow: 2px 3px 3px rgba(0, 0, 0, 0.45);
+}
+.swatch-papercraft i:last-child {
+  background: #d9e6ef;
+}
+.swatch-minimal {
+  background: #fff;
+  box-shadow: inset 0 0 0 1px #d6d8db;
+}
+.swatch-minimal i {
+  background: #f4f6f8;
+  box-shadow: inset 0 0 0 1px #cdced1;
+}
+
+@media (max-width: 900px) {
+  [data-style='papercraft'] .felt {
+    padding: 26px 24px 40px;
+  }
+  [data-style='papercraft'] .felt::before {
+    inset: 7px;
+  }
+  [data-style='papercraft'] .sheet {
+    --flap-x: 12px;
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+  }
+}

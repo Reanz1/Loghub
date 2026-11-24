@@ -14,7 +14,6 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use loghub_proto::CollectorConfig;
-use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::store::CollectorId;
@@ -26,7 +25,7 @@ pub const PROMOTE_AFTER: Duration = Duration::from_secs(1);
 const MAX_PER_COLLECTOR: usize = 4;
 
 /// What the hub knows about a live (promoted) connection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnInfo {
     /// Collector version from its `Hello`.
     pub version: String,

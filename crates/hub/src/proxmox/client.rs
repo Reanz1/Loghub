@@ -26,8 +26,6 @@ use crate::store::{GuestKind, ProxmoxGuest};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest accepted response body.
 const MAX_BODY: usize = 8 << 20;
-/// Text carried by the pinned verifier's mismatch error.
-const MISMATCH_TEXT: &str = "certificate fingerprint mismatch";
 
 /// Why a Proxmox call failed. `Display` is short, fixed, secret-free text:
 /// the poller stores it in `proxmox_status`, `GET /api/v1/settings/proxmox`
@@ -255,7 +253,7 @@ impl ProxmoxClient {
         {
             return ProxmoxError::Untrusted { fingerprint };
         }
-        if chain.contains(MISMATCH_TEXT) {
+        if chain.contains(loghub_tls::MISMATCH_TEXT) {
             return ProxmoxError::PinMismatch;
         }
         if e.is_timeout() {

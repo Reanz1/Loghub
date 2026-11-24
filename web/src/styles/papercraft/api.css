@@ -1,0 +1,679 @@
+/* Papercraft theme: API page. */
+/* ---------- API page: luggage tags on pins, a torn ticket ----------
+   Each token is a manila luggage tag hung from a pin pushed into the felt by
+   a loop of twine through its punched hole, the hole backed by a paper
+   reinforcement ring. Its scopes are rubber-stamped on it in coloured inks.
+   A revoked tag is grey and stamped VOID. */
+[data-style='papercraft'] .api-head h2 {
+  color: var(--felt-ink);
+}
+[data-style='papercraft'] .api-head .btn-primary {
+  background-color: #f2e7c4;
+  color: var(--text);
+}
+[data-style='papercraft'] .api-empty,
+[data-style='papercraft'] .api-error {
+  position: relative;
+  padding: 12px 16px;
+  background-color: var(--card);
+  background-image: var(--tex-paper, none);
+  box-shadow: 1px 2px 2px rgba(10, 5, 0, 0.35), 4px 8px 12px -4px rgba(10, 5, 0, 0.4);
+  rotate: -0.8deg;
+}
+[data-style='papercraft'] .api-empty {
+  color: var(--text);
+}
+[data-style='papercraft'] .ltag {
+  --manila: #ebd59e;
+  --ink: var(--text);
+  color: var(--ink);
+}
+[data-style='papercraft'] .ltag:nth-child(4n + 2) { --pin: #e8b93a; --pin-hi: #ffe7a0; --pin-lo: #9a6f0c; }
+[data-style='papercraft'] .ltag:nth-child(4n + 3) { --pin: #3f7fb0; --pin-hi: #a9d2f0; --pin-lo: #1c4466; }
+[data-style='papercraft'] .ltag:nth-child(4n + 4) { --pin: #4f8f55; --pin-hi: #b7e0b0; --pin-lo: #24512a; }
+/* a push pin: a glossy plastic head, lit from the top left (the pinned
+   notes on the dashboard use the same pins) */
+[data-style='papercraft'] .ltag-pin,
+[data-style='papercraft'] .note-pin {
+  background: radial-gradient(
+    circle at 34% 30%,
+    var(--pin-hi, #ffb4a6) 0 1.5px,
+    var(--pin, #d2503f) 5px,
+    var(--pin-lo, #7d1d14) 9px
+  );
+  box-shadow:
+    inset -1px -1px 1px rgba(0, 0, 0, 0.25),
+    1px 2px 0 rgba(10, 5, 0, 0.35),
+    3px 5px 5px rgba(10, 5, 0, 0.45);
+}
+/* The tag itself: card cut with the two top corners clipped. The clip
+   removes the box's own shadow, so the shadows sit on the item behind it:
+   a soft one from the body and a tight one in the tag's own shape. */
+[data-style='papercraft'] .ltag::before,
+[data-style='papercraft'] .ltag::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+[data-style='papercraft'] .ltag::before {
+  top: calc(var(--card-top) + 24px);
+  box-shadow: 8px 12px 16px -4px rgba(10, 5, 0, 0.5);
+}
+[data-style='papercraft'] .ltag::after {
+  top: var(--card-top);
+  translate: 2px 3px;
+  background: rgba(10, 5, 0, 0.34);
+  clip-path: polygon(22px 0, calc(100% - 22px) 0, 100% 22px, 100% 100%, 0 100%, 0 22px);
+}
+[data-style='papercraft'] .ltag-card {
+  background-color: var(--manila);
+  background-image:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0) 38%, rgba(90, 60, 20, 0.07)),
+    var(--tex-paper, none);
+  clip-path: polygon(22px 0, calc(100% - 22px) 0, 100% 22px, 100% 100%, 0 100%, 0 22px);
+  /* the cut edges catch the light on the top left and turn away on the bottom right */
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 248, 225, 0.7),
+    inset -1px -1px 0 rgba(120, 90, 40, 0.45);
+}
+/* the clipped corners' cut edges */
+[data-style='papercraft'] .ltag-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(-45deg, transparent calc(50% - 1px), rgba(255, 248, 225, 0.8) 50%, transparent calc(50% + 1px)) 0 0 / 22px 22px no-repeat,
+    linear-gradient(45deg, transparent calc(50% - 1px), rgba(120, 90, 40, 0.55) 50%, transparent calc(50% + 1px)) 100% 0 / 22px 22px no-repeat;
+}
+/* the punched hole, with a paper reinforcement ring stuck round it */
+[data-style='papercraft'] .ltag-hole {
+  background: radial-gradient(
+    circle,
+    #172a3a 0 4px,
+    #233c51 5px,
+    rgba(70, 50, 20, 0.55) 5.5px,
+    #f6ecd2 6.5px,
+    #efe2bf 10.5px,
+    rgba(120, 90, 40, 0.5) 11.5px,
+    transparent 12px
+  );
+  box-shadow: 1px 1px 1px -0.5px rgba(80, 55, 20, 0.35);
+}
+/* the twine loop from the pin through the hole */
+[data-style='papercraft'] .ltag-loop {
+  border: 1.6px solid #9b7444;
+  border-top-color: #b88f5a;
+  box-shadow: 1px 2px 0 -0.5px rgba(10, 5, 0, 0.3);
+}
+[data-style='papercraft'] .ltag-name {
+  font-weight: 750;
+}
+[data-style='papercraft'] .ltag-when {
+  /* a printed rule above, like the address lines on a tag */
+  padding-top: 8px;
+  background: linear-gradient(rgba(90, 60, 20, 0.35), rgba(90, 60, 20, 0.35)) 0 0 / 100% 1px no-repeat;
+}
+[data-style='papercraft'] .ltag-when dt {
+  font-variation-settings: 'CASL' 0;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  line-height: 1.7;
+}
+[data-style='papercraft'] .ltag-serial {
+  font-variation-settings: 'CASL' 0;
+}
+/* rubber stamps: an inked frame, a little crooked, ink soaked into the card */
+[data-style='papercraft'] .scope-stamp {
+  --ink: #22508f;
+  border: 2px solid var(--ink);
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+  color: var(--ink);
+  font-variation-settings: 'CASL' 0;
+  rotate: var(--r, -2deg);
+  mix-blend-mode: multiply;
+}
+[data-style='papercraft'] .scope-read-logs { --ink: #5b2a86; }
+[data-style='papercraft'] .scope-read-integrations { --ink: #24583a; }
+[data-style='papercraft'] .scope-admin { --ink: #a3231b; }
+/* void: grey card, grey ink, a big red stamp across */
+[data-style='papercraft'] .ltag.is-void {
+  --manila: #d9d4c8;
+  --ink: #3f3a34;
+}
+[data-style='papercraft'] .ltag.is-void .scope-stamp {
+  --ink: #5d574f;
+}
+[data-style='papercraft'] .ltag.is-void .ltag-hole {
+  background: radial-gradient(
+    circle,
+    #172a3a 0 4px,
+    #233c51 5px,
+    rgba(70, 60, 50, 0.55) 5.5px,
+    #ece9e1 6.5px,
+    #e2ded4 10.5px,
+    rgba(100, 90, 80, 0.5) 11.5px,
+    transparent 12px
+  );
+}
+[data-style='papercraft'] .ltag-void {
+  color: #a3231b;
+  border: 3px solid currentColor;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 2px var(--manila), inset 0 0 0 3.5px currentColor;
+  opacity: 0.85;
+  mix-blend-mode: multiply;
+  font-variation-settings: 'CASL' 0;
+}
+
+/* The revoked pile: voided tags squared up roughly and held by a bulldog
+   clip, lying on the felt under the board's tags. */
+[data-style='papercraft'] .pile-btn {
+  color: var(--felt-ink);
+}
+[data-style='papercraft'] .pile-label {
+  text-decoration: underline 1.5px;
+  text-underline-offset: 4px;
+}
+[data-style='papercraft'] .pile-stack {
+  transition: translate 0.15s;
+}
+[data-style='papercraft'] .pile-btn:hover .pile-stack {
+  translate: -1px -2px;
+}
+/* the pile's shadow on the felt (the tags are clipped and cannot cast one) */
+[data-style='papercraft'] .pile-stack::before {
+  content: '';
+  position: absolute;
+  inset: 30px 12px 4px;
+  box-shadow: 6px 9px 12px -2px rgba(10, 5, 0, 0.55), 2px 3px 2px rgba(10, 5, 0, 0.35);
+}
+[data-style='papercraft'] .pile-tag {
+  background-color: #d9d4c8;
+  background-image:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0) 40%, rgba(60, 50, 40, 0.1)),
+    radial-gradient(circle at 50% 13px, #172a3a 0 3px, rgba(70, 60, 50, 0.5) 3.5px, #ece9e1 4.5px 7px, transparent 7.5px),
+    var(--tex-paper, none);
+  clip-path: polygon(13px 0, calc(100% - 13px) 0, 100% 13px, 100% 100%, 0 100%, 0 13px);
+  box-shadow: inset -1px -1px 0 rgba(90, 80, 70, 0.5), inset 1px 1px 0 rgba(255, 255, 255, 0.6);
+}
+[data-style='papercraft'] .pile-tag:nth-child(1) {
+  rotate: -9deg;
+  translate: -5px 3px;
+  background-color: #cfcabe;
+}
+[data-style='papercraft'] .pile-tag:nth-child(2) {
+  rotate: 6deg;
+  translate: 5px 1px;
+  background-color: #d4cfc3;
+}
+[data-style='papercraft'] .pile-tag:nth-child(3) {
+  rotate: -1.5deg;
+}
+[data-style='papercraft'] .pile-void {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  translate: -50% 0;
+  rotate: -16deg;
+  padding: 0 4px;
+  border: 2px solid currentColor;
+  border-radius: 3px;
+  color: #a3231b;
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  line-height: 1.3;
+  text-transform: uppercase;
+  opacity: 0.85;
+  mix-blend-mode: multiply;
+  font-variation-settings: 'CASL' 0;
+}
+/* a black bulldog clip with its silver wire handle folded up */
+[data-style='papercraft'] .pile-clip {
+  border-radius: 6px 6px 3px 3px / 4px 4px 3px 3px;
+  background: linear-gradient(#4a4b4d, #1b1b1c 45%, #2c2c2e 70%, #0e0e0f);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 1px 3px 2px rgba(10, 5, 0, 0.5), 3px 6px 8px rgba(10, 5, 0, 0.35);
+}
+[data-style='papercraft'] .pile-clip::before {
+  content: '';
+  position: absolute;
+  left: -3px;
+  right: -3px;
+  bottom: 7px;
+  height: 14px;
+  box-sizing: border-box;
+  border: 2px solid #c9ccd1;
+  border-bottom: 0;
+  border-radius: 7px 7px 0 0;
+  box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.5), 1px 1px 0 rgba(10, 5, 0, 0.4);
+}
+
+/* the origins: label-maker tape on the card */
+[data-style='papercraft'] .origin-name {
+  padding: 4px 10px 4px 12px;
+  border-radius: 2px;
+  background: #171615;
+  color: #f4f4f2;
+  font-family: var(--font-label);
+  font-variation-settings: 'CASL' 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-shadow: 0 -1px 0 rgba(255, 255, 255, 0.22), 0 1px 0 #000;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 1px 2px 0 rgba(0, 0, 0, 0.45), 2px 4px 6px rgba(0, 0, 0, 0.3);
+}
+[data-style='papercraft'] .origin:nth-child(odd) .origin-name {
+  rotate: -0.8deg;
+}
+[data-style='papercraft'] .origin:nth-child(even) .origin-name {
+  rotate: 0.7deg;
+}
+[data-style='papercraft'] .api-saved {
+  color: #2f6f45;
+  font-weight: 650;
+}
+
+/* the ticket: torn off a roll on the left, a stub behind a perforation on
+   the right, printed in red ink on pink card */
+[data-style='papercraft'] .ticket-wrap {
+  --tear: polygon(
+    5px 0, 100% 0, 100% 100%, 3px 100%, 0 95%, 5px 90%, 1px 84%, 6px 78%, 2px 72%, 5px 66%, 0 60%, 4px 54%,
+    1px 48%, 6px 42%, 2px 36%, 5px 30%, 0 24%, 4px 18%, 1px 12%, 6px 6%
+  );
+  rotate: -0.6deg;
+}
+[data-style='papercraft'] .ticket-shadow {
+  position: absolute;
+  inset: 0;
+  translate: 2px 3px;
+  background: rgba(40, 20, 5, 0.3);
+  clip-path: var(--tear);
+}
+[data-style='papercraft'] .ticket {
+  --ticket-ink: #8e1e17;
+  background-color: #f3cfc4;
+  background-image:
+    linear-gradient(170deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0) 45%),
+    var(--tex-paper, none);
+  clip-path: var(--tear);
+  /* the perforation's notches, top and bottom */
+  -webkit-mask: radial-gradient(circle 5px at calc(100% - var(--stub-w, 46px)) 0, transparent 98%, #000) top / 100% 51% no-repeat,
+    radial-gradient(circle 5px at calc(100% - var(--stub-w, 46px)) 100%, transparent 98%, #000) bottom / 100% 51% no-repeat;
+  mask: radial-gradient(circle 5px at calc(100% - var(--stub-w, 46px)) 0, transparent 98%, #000) top / 100% 51% no-repeat,
+    radial-gradient(circle 5px at calc(100% - var(--stub-w, 46px)) 100%, transparent 98%, #000) bottom / 100% 51% no-repeat;
+}
+/* the printed frame */
+[data-style='papercraft'] .ticket-main {
+  margin: 7px 0 7px 12px;
+  padding: 10px 16px 12px;
+  border: 1.5px solid rgba(142, 30, 23, 0.55);
+  border-right: 0;
+}
+[data-style='papercraft'] .ticket-kind,
+[data-style='papercraft'] .ticket-stub {
+  color: var(--ticket-ink);
+}
+[data-style='papercraft'] .ticket-kind {
+  font-variation-settings: 'CASL' 0;
+}
+[data-style='papercraft'] .ticket-stub {
+  width: var(--stub-w, 46px);
+  box-sizing: border-box;
+  padding: 10px 0;
+  /* the perforation: a line of punched dots */
+  background: radial-gradient(circle 1.3px, rgba(90, 20, 15, 0.55) 98%, transparent) 0 0 / 3px 7px repeat-y;
+}
+[data-style='papercraft'] .ticket-stub span {
+  font-variation-settings: 'CASL' 0;
+}
+[data-style='papercraft'] .ticket-secret {
+  background: #fbefe9;
+  box-shadow: inset 1px 1px 0 rgba(142, 30, 23, 0.25);
+  color: var(--text);
+}
+[data-style='papercraft'] .ticket-warn strong {
+  color: var(--ticket-ink);
+}
+
+/* ---------- API page: the configs folder ----------
+   A manila file folder lying on the felt. Its tabs stand up from the back
+   flap, staggered as a box of folders is cut; the open one is the front
+   flap's colour, the others sit lower, in the shade behind it. Each config
+   is typed on a sheet of bond paper paper-clipped into the folder; the scope
+   is rubber-stamped on the folder and the certificate advice is a sticky note. */
+[data-style='papercraft'] .api-h2,
+[data-style='papercraft'] .ex-intro code {
+  color: var(--felt-ink);
+}
+[data-style='papercraft'] .ex-intro {
+  color: var(--felt-muted);
+}
+[data-style='papercraft'] .folder {
+  --folder: #e6cb8f;
+  --folder-back: #cfae6c;
+  --focus: #1f1c18;
+  color: var(--text);
+}
+/* the tabs cast their shadow on the felt as one shape */
+[data-style='papercraft'] .folder-tabs {
+  filter: drop-shadow(2px -1px 1px rgba(10, 5, 0, 0.28));
+}
+[data-style='papercraft'] .folder-tab {
+  margin-bottom: -2px;
+  padding-bottom: 11px;
+  background-color: var(--folder-back);
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.12), rgba(80, 50, 10, 0.12)),
+    var(--tex-paper, none);
+  clip-path: polygon(12px 0, calc(100% - 12px) 0, 100% 100%, 0 100%);
+  border-radius: 10px 10px 0 0;
+  translate: 0 4px;
+  transition: translate 0.15s;
+}
+[data-style='papercraft'] .folder-tab:hover {
+  translate: 0 1px;
+}
+[data-style='papercraft'] .folder-tab:focus-visible {
+  outline-offset: -5px;
+}
+[data-style='papercraft'] .folder-tab[aria-selected='true'] {
+  z-index: 2;
+  translate: none;
+  background-color: var(--folder);
+  background-image:
+    linear-gradient(rgba(255, 250, 230, 0.4), rgba(255, 250, 230, 0) 60%),
+    var(--tex-paper, none);
+}
+[data-style='papercraft'] .folder-body {
+  border-radius: 3px 10px 6px 6px;
+  background-color: var(--folder);
+  background-image:
+    linear-gradient(170deg, rgba(255, 250, 230, 0.3), rgba(255, 250, 230, 0) 30%, rgba(90, 60, 20, 0.07)),
+    var(--tex-paper, none);
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 248, 225, 0.6),
+    inset -1px -1px 0 rgba(120, 90, 40, 0.4),
+    var(--shadow-rest);
+}
+/* the front flap's fold line, scored across the bottom */
+[data-style='papercraft'] .folder-body::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 14px;
+  height: 3px;
+  background: linear-gradient(rgba(120, 90, 40, 0.28), rgba(255, 248, 225, 0.45));
+  pointer-events: none;
+}
+[data-style='papercraft'] .ex-needs-label {
+  font-variation-settings: 'CASL' 0;
+}
+[data-style='papercraft'] .ex-stamp {
+  --ink: #173f73;
+  font-size: 13px;
+  padding: 1px 8px;
+  rotate: -3deg;
+}
+/* a sticky note: stuck down along its top, its free end lifting off the
+   folder, so the shadow grows towards the bottom */
+[data-style='papercraft'] .ex-tls {
+  background-color: #f8e47c;
+  background-image:
+    linear-gradient(rgba(150, 110, 0, 0.12), rgba(150, 110, 0, 0) 20px),
+    linear-gradient(175deg, rgba(255, 255, 255, 0) 60%, rgba(120, 90, 0, 0.08)),
+    var(--tex-paper, none);
+  rotate: 1.6deg;
+  border-radius: 0 0 2px 10px / 0 0 2px 4px;
+  box-shadow:
+    0 1px 1px rgba(80, 60, 0, 0.3),
+    2px 10px 9px -6px rgba(40, 25, 5, 0.5),
+    6px 16px 18px -10px rgba(40, 25, 5, 0.35);
+}
+/* bond paper, typed */
+[data-style='papercraft'] .ex-sheet {
+  background-color: #fbfaf5;
+  background-image:
+    linear-gradient(165deg, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 35%),
+    var(--tex-paper, none);
+  border-radius: 1px;
+  box-shadow: 1px 2px 1px rgba(60, 40, 15, 0.3), 5px 9px 14px -4px rgba(60, 40, 15, 0.38);
+  rotate: -0.3deg;
+}
+[data-style='papercraft'] .ex-sheet:nth-of-type(even) {
+  rotate: 0.35deg;
+}
+[data-style='papercraft'] .ex-file {
+  padding: 0 2px 2px;
+  border-bottom: 1.5px solid rgba(31, 28, 24, 0.55);
+}
+[data-style='papercraft'] .ex-code,
+[data-style='papercraft'] .receipt-body {
+  background: none;
+  color: #24211d;
+}
+/* a steel paper clip over the top edge: two loops of wire */
+[data-style='papercraft'] .ex-clip {
+  position: absolute;
+  z-index: 1;
+  top: -16px;
+  left: 4px;
+  width: 15px;
+  height: 46px;
+  box-sizing: border-box;
+  border: 2.5px solid #9ea5ac;
+  border-top-color: #c9ced3;
+  border-radius: 8px;
+  rotate: -5deg;
+  filter: drop-shadow(1px 2px 1px rgba(30, 20, 10, 0.4));
+}
+[data-style='papercraft'] .ex-clip::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 7px;
+  bottom: -2px;
+  box-sizing: border-box;
+  border: 2.5px solid #a9b0b6;
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+}
+
+/* Glance layouts: three paper slips laid on the folder; the chosen one is
+   lifted off it and ringed in the stamp's blue ink */
+[data-style='papercraft'] .ex-legend {
+  font-variation-settings: 'CASL' 0;
+}
+[data-style='papercraft'] .ex-opt {
+  background-color: #f4ecd8;
+  background-image:
+    linear-gradient(170deg, rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0) 40%),
+    var(--tex-paper, none);
+  border-radius: 2px;
+  box-shadow: 0 1px 1px rgba(60, 40, 15, 0.3), 1px 3px 4px -2px rgba(60, 40, 15, 0.3);
+  rotate: -0.4deg;
+  transition: translate 0.15s, box-shadow 0.15s;
+}
+[data-style='papercraft'] .ex-opt:nth-child(2) {
+  rotate: 0.5deg;
+}
+[data-style='papercraft'] .ex-opt:nth-child(3) {
+  rotate: -0.2deg;
+}
+[data-style='papercraft'] .ex-opt:hover {
+  translate: 0 -1px;
+}
+[data-style='papercraft'] .ex-opt.is-on {
+  background-color: #fbfaf5;
+  translate: 0 -2px;
+  box-shadow:
+    inset 0 0 0 2px #173f73,
+    1px 2px 1px rgba(60, 40, 15, 0.3),
+    4px 8px 12px -4px rgba(60, 40, 15, 0.4);
+}
+[data-style='papercraft'] .ex-opt:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+[data-style='papercraft'] .ex-opt input,
+[data-style='papercraft'] .ex-guest input {
+  accent-color: #173f73;
+}
+[data-style='papercraft'] .ex-opt-desc {
+  color: #4a4238;
+}
+[data-style='papercraft'] .ex-guest-kind {
+  color: #4f3f22;
+}
+
+/* ---------- API page: the reference, a card file ----------
+   A label-maker divider per tag on the felt; each operation is a ruled
+   index card, its method rubber-stamped in an ink of its own. Try it prints
+   the answer on a till receipt, torn off at the bottom. */
+[data-style='papercraft'] .docs-intro code {
+  color: var(--text);
+}
+[data-style='papercraft'] .docs-intro .docs-spec {
+  color: var(--muted);
+}
+[data-style='papercraft'] .docs-tab-name {
+  border-radius: 2px;
+  background: #171615;
+  color: #f4f4f2;
+  font-variation-settings: 'CASL' 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-shadow: 0 -1px 0 rgba(255, 255, 255, 0.22), 0 1px 0 #000;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 1px 2px 0 rgba(0, 0, 0, 0.45), 2px 4px 6px rgba(0, 0, 0, 0.3);
+  rotate: -1deg;
+}
+[data-style='papercraft'] .docs-group:nth-child(odd) .docs-tab-name {
+  rotate: 0.8deg;
+}
+[data-style='papercraft'] .docs-gdesc {
+  color: var(--felt-muted);
+}
+[data-style='papercraft'] .op {
+  --focus: #1f1c18;
+  background-color: #fbfaf4;
+  background-image: var(--tex-paper, none);
+  border-radius: 3px;
+  color: var(--text);
+  box-shadow: 1px 2px 1px rgba(10, 5, 0, 0.32), 5px 8px 12px -4px rgba(10, 5, 0, 0.42);
+  rotate: -0.2deg;
+  transition: translate 0.15s;
+}
+[data-style='papercraft'] .op:nth-child(even) {
+  rotate: 0.25deg;
+}
+[data-style='papercraft'] .op:not([open]):hover {
+  translate: -1px -2px;
+}
+[data-style='papercraft'] .op[open] {
+  rotate: none;
+}
+/* an index card's ruling: the red head line, pale blue lines below */
+[data-style='papercraft'] .op[open] > .op-sum {
+  box-shadow: inset 0 -2px 0 rgba(205, 70, 70, 0.55);
+}
+[data-style='papercraft'] .op[open] > .op-body {
+  background: repeating-linear-gradient(transparent 0 23px, rgba(70, 120, 180, 0.2) 23px 24px) 0 6px;
+}
+[data-style='papercraft'] .op-sum:focus-visible {
+  outline-offset: -4px;
+}
+[data-style='papercraft'] .op-method {
+  --ink: #2a6a3c;
+  border: 2px solid var(--ink);
+  border-radius: 3px;
+  color: var(--ink);
+  font-variation-settings: 'CASL' 0;
+  rotate: -3deg;
+  mix-blend-mode: multiply;
+}
+[data-style='papercraft'] .method-post { --ink: #22508f; }
+[data-style='papercraft'] .method-put { --ink: #7f5200; }
+[data-style='papercraft'] .method-delete { --ink: #a3231b; }
+[data-style='papercraft'] .op-scope {
+  rotate: 2deg;
+}
+[data-style='papercraft'] .scope-session { --ink: #5d574f; }
+[data-style='papercraft'] .op-h {
+  font-variation-settings: 'CASL' 0;
+  color: #8e2a22;
+}
+[data-style='papercraft'] .op-code {
+  color: var(--text);
+}
+[data-style='papercraft'] .op-code.code-2xx {
+  color: #2a6a3c;
+}
+[data-style='papercraft'] .op-code.code-4xx,
+[data-style='papercraft'] .op-code.code-5xx {
+  color: #a3231b;
+}
+[data-style='papercraft'] .op a {
+  color: #22508f;
+  text-underline-offset: 3px;
+}
+[data-style='papercraft'] .op .schema-table th {
+  color: var(--muted);
+}
+[data-style='papercraft'] .op .schema-table td {
+  border-top: 1px solid rgba(70, 120, 180, 0.25);
+}
+/* the till receipt: thermal roll paper, torn off in a zigzag */
+[data-style='papercraft'] .receipt-wrap {
+  filter: drop-shadow(1px 2px 1px rgba(40, 25, 5, 0.3)) drop-shadow(4px 7px 7px rgba(40, 25, 5, 0.22));
+  rotate: -0.4deg;
+}
+[data-style='papercraft'] .receipt {
+  background-color: #fdfcf8;
+  background-image: linear-gradient(90deg, rgba(120, 110, 90, 0.07), rgba(120, 110, 90, 0) 8%, rgba(120, 110, 90, 0) 92%, rgba(120, 110, 90, 0.07));
+  color: #22201c;
+  -webkit-mask:
+    linear-gradient(#000 0 0) top / 100% calc(100% - 7px) no-repeat,
+    conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) bottom / 14px 7px repeat-x;
+  mask:
+    linear-gradient(#000 0 0) top / 100% calc(100% - 7px) no-repeat,
+    conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) bottom / 14px 7px repeat-x;
+  animation: receipt-print 0.5s steps(10, end);
+}
+[data-style='papercraft'] .receipt-head {
+  border-bottom: 1.5px dashed rgba(34, 32, 28, 0.5);
+}
+[data-style='papercraft'] .receipt.is-ok .receipt-status {
+  color: #2a6a3c;
+}
+[data-style='papercraft'] .receipt:not(.is-ok) .receipt-status {
+  color: #a3231b;
+}
+[data-style='papercraft'] .receipt-note {
+  color: var(--muted);
+}
+/* the printer feeds it out a line at a time */
+@keyframes receipt-print {
+  from {
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+:root[data-motion='reduce'] .receipt {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-style='papercraft'] .receipt {
+    animation: none;
+  }
+}

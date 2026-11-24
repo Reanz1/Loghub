@@ -29,6 +29,7 @@ use crate::state::AppState;
 use crate::store;
 
 pub mod api_auth;
+pub mod origin;
 pub mod ratelimit;
 pub mod scope;
 pub mod session;

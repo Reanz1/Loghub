@@ -8,7 +8,7 @@
  * camera and is gone. Reduced motion: a short fade. Minimal: it just goes.
  */
 import type { TransitionConfig } from 'svelte/transition';
-import { FADE_MS, modeFor } from './fold';
+import { FADE_MS, clamp01, modeFor } from './motion';
 
 /** How long the pull-off takes, ms; the pin comes out in the first part. */
 export const UNPIN_MS = 300;
@@ -45,7 +45,7 @@ export function lookOf(key: string): Look {
   };
 }
 
-const lift = (u: number) => Math.min(1, Math.max(0, (u - PIN_OUT) / (1 - PIN_OUT)));
+const lift = (u: number) => clamp01((u - PIN_OUT) / (1 - PIN_OUT));
 
 /**
  * Svelte `out:` transition for a pinned note. The note is taken out of the

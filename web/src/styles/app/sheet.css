@@ -1,0 +1,402 @@
+/* Shared structure: unfolded sheet. */
+/* ---------- unfolded sheet ---------- */
+.sheet-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  color: var(--text);
+}
+.sheet-dialog::backdrop {
+  background: transparent;
+}
+.sheet-scrim {
+  position: absolute;
+  inset: 0;
+}
+.sheet {
+  --flap-x: 52px;
+  --flap-top: 104px;
+  --flap-bottom: 52px;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(1120px, calc(100vw - 64px));
+  height: min(780px, calc(100vh - 64px));
+  translate: -50% -50%;
+}
+.sheet-panels {
+  position: absolute;
+  inset: 0;
+  /* The camera looks down from above the sheet and a little to the left, so
+     a flap standing up shows its face and the right column, swinging open,
+     shows the inside of the paper. */
+  perspective: 2200px;
+  perspective-origin: 42% 10%;
+}
+/* The map fold: nested hinges, each turning about its crease. The middle
+   left panel is the base and never moves. */
+.fold,
+.hinge,
+.leaf {
+  position: absolute;
+  transform-style: preserve-3d;
+}
+.fold {
+  inset: 0;
+}
+.hinge-row {
+  left: 0;
+  width: 100%;
+  height: calc(100% / 3);
+}
+.hinge-top {
+  top: 0;
+  transform-origin: 50% 100%;
+}
+.hinge-bottom {
+  top: calc(200% / 3);
+  transform-origin: 50% 0;
+}
+.hinge-col {
+  left: 50%;
+  top: 0;
+  width: 50%;
+  height: 100%;
+  transform-origin: 0 50%;
+}
+.hinge-mid {
+  top: calc(100% / 3);
+  height: calc(100% / 3);
+}
+.leaf {
+  left: 0;
+  top: 0;
+  width: 50%;
+  height: 100%;
+}
+.hinge-col > .leaf {
+  width: 100%;
+}
+.leaf-l1 {
+  top: calc(100% / 3);
+  height: calc(100% / 3);
+}
+.face {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  backface-visibility: hidden;
+  box-shadow: var(--e-t, 0 0 #0000), var(--e-r, 0 0 #0000), var(--e-b, 0 0 #0000), var(--e-l, 0 0 #0000),
+    var(--rim, 0 0 #0000);
+}
+/* the edges that are creases: a pressed line and the paper easing into it;
+   fainter on the inside, where the log is printed over them */
+.face {
+  --edge-line: 0.34;
+  --edge-soft: 0.24;
+}
+.face-in {
+  --edge-line: 0.1;
+  --edge-soft: 0.16;
+}
+.face.c-t {
+  --e-t: inset 0 1.5px 0 rgba(60, 40, 20, var(--edge-line)), inset 0 8px 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+.face.c-b {
+  --e-b: inset 0 -1.5px 0 rgba(60, 40, 20, var(--edge-line)), inset 0 -8px 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+.face.c-l {
+  --e-l: inset 1.5px 0 0 rgba(60, 40, 20, var(--edge-line)), inset 8px 0 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+.face.c-r {
+  --e-r: inset -1.5px 0 0 rgba(60, 40, 20, var(--edge-line)), inset -8px 0 8px -6px rgba(60, 40, 20, var(--edge-soft));
+}
+/* children animate on their own layers; they hide with their face */
+.face > * {
+  backface-visibility: hidden;
+}
+/* the outside of the paper; turned so it reads upright when folded */
+.face-out {
+  transform: rotateX(180deg);
+}
+.hinge-col .face-out {
+  transform: rotateY(180deg);
+}
+.shade,
+.shine,
+.cast-on {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+/* A turning flap is darkest along its crease, where it bends away. */
+.shade {
+  background: linear-gradient(var(--to, to bottom), #1a120a, rgba(26, 18, 10, 0.62) 55%, rgba(26, 18, 10, 0.4));
+}
+.leaf-l0 .face-in { --to: to top left; }
+.leaf-r0 .face-in { --to: to top right; }
+.leaf-r1 .face-in { --to: to right; }
+.leaf-l2 .face-in { --to: to bottom left; }
+.leaf-r2 .face-in { --to: to bottom right; }
+.leaf-l0 .face-out { --to: to bottom left; }
+.leaf-r0 .face-out { --to: to top left; }
+.leaf-r1 .face-out { --to: to left; }
+.leaf-l2 .face-out { --to: to top left; }
+.leaf-r2 .face-out { --to: to bottom left; }
+/* the shadow a standing flap throws on the paper it rises from */
+.cast-on-top {
+  background: linear-gradient(to bottom, rgba(20, 12, 5, 0.95), rgba(20, 12, 5, 0.4) 35%, rgba(20, 12, 5, 0) 80%);
+}
+.cast-on-bottom {
+  background: linear-gradient(to top, rgba(20, 12, 5, 0.95), rgba(20, 12, 5, 0.4) 35%, rgba(20, 12, 5, 0) 80%);
+}
+.cast-on-right {
+  background: linear-gradient(to left, rgba(20, 12, 5, 0.95), rgba(20, 12, 5, 0.4) 35%, rgba(20, 12, 5, 0) 80%);
+}
+/* the print on the outside of the sheet, one block per panel */
+.leaflet {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+  padding: 26px 34px;
+  box-sizing: border-box;
+  min-width: 0;
+}
+.leaflet-name {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.leaflet-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+.leaflet .flap-print {
+  position: static;
+  translate: none;
+}
+.leaflet-tail {
+  font-family: var(--font-log);
+  font-variation-settings: normal;
+  font-size: 12px;
+  line-height: 21px;
+  gap: 0;
+}
+.leaflet-tail .line {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.leaflet-back {
+  align-items: flex-start;
+  gap: 4px;
+}
+.leaflet-host {
+  font-size: 24px;
+  font-weight: 800;
+}
+.leaflet-kind {
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+.leaflet-back .stamp {
+  margin-top: 14px;
+}
+.shine {
+  background: radial-gradient(130% 150% at 30% 20%, #fffaf0, rgba(255, 250, 240, 0.6));
+}
+.flap-print {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+.sheet-creases {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.crease,
+.crease-x {
+  position: absolute;
+  pointer-events: none;
+}
+.crease-v {
+  left: calc(50% - 6px);
+  top: 0;
+  bottom: 0;
+  width: 12px;
+}
+.crease-h {
+  height: 12px;
+  width: 50%;
+}
+.crease-h1 {
+  top: calc(100% / 3 - 6px);
+}
+.crease-h2 {
+  top: calc(200% / 3 - 6px);
+}
+.crease-h.is-valley {
+  left: 0;
+}
+.crease-h.is-ridge {
+  left: 50%;
+}
+.crease-x {
+  left: calc(50% - 9px);
+  width: 18px;
+  height: 18px;
+}
+.crease-x1 {
+  top: calc(100% / 3 - 9px);
+}
+.crease-x2 {
+  top: calc(200% / 3 - 9px);
+}
+.sheet-content {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: var(--flap-top) minmax(0, 1fr) var(--flap-bottom);
+  /* One column the paper's width: a long log line scrolls inside the list
+     instead of stretching the sheet off screen. */
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 var(--flap-x);
+}
+.sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 16px 28px;
+  padding: 0 24px;
+  min-width: 0;
+}
+.sheet-id {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sheet-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 750;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sheet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 4px 0 0;
+  font-size: var(--fs-small);
+  font-weight: 550;
+}
+.sheet-meters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+}
+.sheet-actions {
+  display: flex;
+  gap: 10px;
+  flex: none;
+}
+.sheet-body {
+  min-height: 0;
+  display: flex;
+}
+.sheet-note {
+  margin: 24px;
+  font-size: var(--fs-section);
+  font-weight: 600;
+}
+.sheet-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 0 24px;
+  font-size: var(--fs-small);
+  min-width: 0;
+}
+.sheet-more {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+}
+.sheet-hint {
+  margin-left: auto;
+}
+
+/* log list */
+.ll {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-family: var(--font-log);
+  font-variation-settings: normal;
+  font-size: var(--fs-log);
+  line-height: var(--lh-log);
+  padding: 0 24px;
+}
+.ll-older {
+  display: flex;
+  align-items: center;
+  height: 40px;
+  font-family: var(--font-label);
+  font-variation-settings: 'CASL' var(--casl);
+  font-size: var(--fs-small);
+  color: var(--muted);
+}
+.ll-empty {
+  font-family: var(--font-label);
+  margin: 0;
+  color: var(--muted);
+}
+.ll-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: max-content;
+  min-width: 100%;
+}
+.ll .line {
+  display: flex;
+  height: 20px;
+  white-space: pre;
+}
+.ll time {
+  flex: none;
+  width: 9ch;
+}
+.ll .lvl {
+  flex: none;
+  width: 7ch;
+  color: var(--muted);
+}

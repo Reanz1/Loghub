@@ -10,6 +10,7 @@
 //! Never log tokens or line text here.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -274,6 +275,30 @@ async fn read_hello(ws: &mut WebSocket) -> Result<Hello, End> {
     }
 }
 
+/// Group per source, keeping order.
+fn group_by_source(
+    ids: Vec<i64>,
+    rows: Vec<(SourceId, LogLine)>,
+) -> Vec<(SourceId, Vec<StoredLine>)> {
+    let mut groups: Vec<(SourceId, Vec<StoredLine>)> = Vec::new();
+    let mut index: HashMap<SourceId, usize> = HashMap::new();
+    for (id, (sid, l)) in ids.into_iter().zip(rows) {
+        let i = *index.entry(sid).or_insert_with(|| {
+            groups.push((sid, Vec::new()));
+            groups.len() - 1
+        });
+        groups[i].1.push(StoredLine {
+            id,
+            source_id: sid,
+            ts_ms: l.ts_ms,
+            level: l.level,
+            stream: l.stream,
+            text: l.text,
+        });
+    }
+    groups
+}
+
 /// One collector connection after the upgrade.
 struct Connection {
     st: AppState,
@@ -321,13 +346,16 @@ impl Connection {
             cap_warned: false,
         };
         let end = match conn.start(&mut ws).await {
-            Ok(()) => conn.serve(&mut ws, &mut reg.rx).await,
+            Ok(()) => {
+                let Err(end) = conn.serve(&mut ws, &mut reg.rx).await;
+                end
+            }
             Err(end) => end,
         };
         st.registry.disconnect(&id, reg.conn_id);
         if conn.promoted {
             // The collector went offline: boards must re-read the inventory.
-            conn.publish(LiveEvent::InventoryChanged);
+            conn.st.publish(LiveEvent::InventoryChanged);
         }
         finish(&mut ws, &id, end).await;
     }
@@ -364,7 +392,7 @@ impl Connection {
         &mut self,
         ws: &mut WebSocket,
         control: &mut tokio::sync::mpsc::UnboundedReceiver<registry::Control>,
-    ) -> End {
+    ) -> Result<Infallible, End> {
         let promote = tokio::time::sleep(registry::PROMOTE_AFTER);
         tokio::pin!(promote);
         let mut ping =
@@ -374,38 +402,29 @@ impl Connection {
             tokio::select! {
                 incoming = ws.recv() => {
                     last_rx = Instant::now();
-                    let res = match incoming {
-                        Some(Ok(Message::Text(t))) => self.handle_text(t.as_str()).await,
-                        Some(Ok(Message::Close(_))) | None => return End::Gone,
-                        Some(Ok(_)) => Ok(()), // binary ignored; pings answered by axum
-                        Some(Err(e)) => return self.read_error(e),
-                    };
-                    if let Err(end) = res {
-                        return end;
+                    match incoming {
+                        Some(Ok(Message::Text(t))) => self.handle_text(t.as_str()).await?,
+                        Some(Ok(Message::Close(_))) | None => return Err(End::Gone),
+                        Some(Ok(_)) => {} // binary ignored; pings answered by axum
+                        Some(Err(e)) => return Err(self.read_error(e)),
                     }
-                    if let Err(end) = self.maybe_touch().await {
-                        return end;
-                    }
+                    self.maybe_touch().await?;
                 }
                 ctl = control.recv() => match ctl {
                     Some(registry::Control::Config(cfg)) => {
                         self.masker = masker_for(&cfg.custom_mask_rules);
-                        if let Err(end) = send_msg(ws, &HubMsg::Config { config: cfg }).await {
-                            return end;
-                        }
+                        send_msg(ws, &HubMsg::Config { config: cfg }).await?;
                     }
-                    Some(registry::Control::Close(reason)) => return End::Close(reason),
+                    Some(registry::Control::Close(reason)) => return Err(End::Close(reason)),
                     // The registry is part of AppState; it outlives us.
-                    None => return End::Close("hub shutting down"),
+                    None => return Err(End::Close("hub shutting down")),
                 },
                 _ = &mut promote, if !self.promoted => self.promote(),
                 _ = ping.tick() => {
                     if last_rx.elapsed() >= IDLE_TIMEOUT {
-                        return fail("idle_timeout", "nothing received for 90 s");
+                        return Err(fail("idle_timeout", "nothing received for 90 s"));
                     }
-                    if let Err(end) = send_raw(ws, Message::Ping(Default::default())).await {
-                        return end;
-                    }
+                    send_raw(ws, Message::Ping(Default::default())).await?;
                 }
             }
         }
@@ -430,7 +449,7 @@ impl Connection {
         self.promoted = true;
         self.st.registry.promote(&self.collector.id, self.conn_id);
         // The collector is now online: boards must re-read the inventory.
-        self.publish(LiveEvent::InventoryChanged);
+        self.st.publish(LiveEvent::InventoryChanged);
     }
 
     /// What `touch_collector` needs: `(id, version, cipher, now)`.
@@ -480,10 +499,6 @@ impl Connection {
                 Ok(())
             }
         }
-    }
-
-    fn publish(&self, ev: LiveEvent) {
-        self.st.publish(ev);
     }
 
     async fn refresh_sources(&mut self) -> Result<(), End> {
@@ -556,21 +571,15 @@ impl Connection {
         // Any difference from the previous list (added, removed, renamed or
         // changed state); the first list on a connection always counts.
         if self.last_sources.as_ref() != Some(&sources) {
-            self.publish(LiveEvent::InventoryChanged);
+            self.st.publish(LiveEvent::InventoryChanged);
         }
         self.last_sources = Some(sources);
         Ok(())
     }
 
-    async fn on_logs(&mut self, lines: Vec<LogLine>) -> Result<(), End> {
-        if lines.len() > MAX_BATCH_LINES {
-            return Err(fail(
-                "batch_too_large",
-                format!("at most {MAX_BATCH_LINES} lines per message"),
-            ));
-        }
-        self.resolve(lines.iter().map(|l| l.source.as_str()))
-            .await?;
+    /// Masks each line in order; lines of unknown sources are dropped and
+    /// counted.
+    fn mask_lines(&mut self, lines: Vec<LogLine>) -> (Vec<(SourceId, LogLine)>, usize) {
         let mut rows: Vec<(SourceId, LogLine)> = Vec::with_capacity(lines.len());
         let mut unknown = 0usize;
         for mut l in lines {
@@ -583,6 +592,19 @@ impl Connection {
             l.text = text;
             rows.push((sid, l));
         }
+        (rows, unknown)
+    }
+
+    async fn on_logs(&mut self, lines: Vec<LogLine>) -> Result<(), End> {
+        if lines.len() > MAX_BATCH_LINES {
+            return Err(fail(
+                "batch_too_large",
+                format!("at most {MAX_BATCH_LINES} lines per message"),
+            ));
+        }
+        self.resolve(lines.iter().map(|l| l.source.as_str()))
+            .await?;
+        let (rows, unknown) = self.mask_lines(lines);
         if unknown > 0 {
             tracing::warn!(
                 collector = %self.collector.id.0,
@@ -599,25 +621,8 @@ impl Connection {
         .await
         .map_err(internal)?;
 
-        // Group per source, keeping order.
-        let mut groups: Vec<(SourceId, Vec<StoredLine>)> = Vec::new();
-        let mut index: HashMap<SourceId, usize> = HashMap::new();
-        for (id, (sid, l)) in ids.into_iter().zip(rows) {
-            let i = *index.entry(sid).or_insert_with(|| {
-                groups.push((sid, Vec::new()));
-                groups.len() - 1
-            });
-            groups[i].1.push(StoredLine {
-                id,
-                source_id: sid,
-                ts_ms: l.ts_ms,
-                level: l.level,
-                stream: l.stream,
-                text: l.text,
-            });
-        }
-        for (source, lines) in groups {
-            self.publish(LiveEvent::Lines {
+        for (source, lines) in group_by_source(ids, rows) {
+            self.st.publish(LiveEvent::Lines {
                 source,
                 lines: lines.into(),
             });
@@ -651,7 +656,7 @@ impl Connection {
         })
         .await
         .map_err(internal)?;
-        self.publish(LiveEvent::Metrics {
+        self.st.publish(LiveEvent::Metrics {
             host: self.collector.host_id.clone(),
             origin: Origin::Collector,
             host_metrics,
@@ -691,5 +696,31 @@ mod tests {
         assert_eq!(truncate("abc", 2), "ab");
         assert_eq!(truncate("éé", 3), "é");
         assert_eq!(truncate("x", 10), "x");
+    }
+
+    #[test]
+    fn grouping_keeps_first_seen_and_line_order() {
+        use loghub_proto::{Level, Stream};
+        let line = |text: &str| LogLine {
+            source: String::new(),
+            ts_ms: 1,
+            level: Level::Info,
+            stream: Stream::Stdout,
+            text: text.into(),
+        };
+        let rows = vec![
+            (SourceId(2), line("a")),
+            (SourceId(1), line("b")),
+            (SourceId(2), line("c")),
+        ];
+        let groups = group_by_source(vec![10, 11, 12], rows);
+        let shape: Vec<(i64, Vec<(i64, &str)>)> = groups
+            .iter()
+            .map(|(s, ls)| (s.0, ls.iter().map(|l| (l.id, l.text.as_str())).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![(2, vec![(10, "a"), (12, "c")]), (1, vec![(11, "b")])]
+        );
     }
 }

@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
-use crate::api::dashboard::COLLECTOR_FRESH_MS;
+use crate::freshness::pick_origin;
 use crate::ingest::LiveEvent;
 use crate::state::AppState;
 use crate::store::{self, HostId, Origin, SourceId, Store};
@@ -137,12 +137,7 @@ impl History {
         let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let pair = map.get(key)?;
         let (c, p) = (pair.collector.newest(), pair.proxmox.newest());
-        let origin = match (c, p) {
-            (Some(c), _) if now - c.ts_ms < COLLECTOR_FRESH_MS => Origin::Collector,
-            (_, Some(_)) => Origin::Proxmox,
-            (Some(_), None) => Origin::Collector,
-            (None, None) => return None,
-        };
+        let origin = pick_origin(c.map(|c| c.ts_ms), p.is_some(), now)?;
         let ring = match origin {
             Origin::Collector => &pair.collector,
             Origin::Proxmox => &pair.proxmox,
@@ -230,6 +225,7 @@ pub fn spawn(state: &AppState) -> JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freshness::COLLECTOR_FRESH_MS;
 
     fn k() -> SeriesKey {
         SeriesKey::Host(HostId("h".into()))

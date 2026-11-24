@@ -9,12 +9,13 @@
   import Gauge from './Gauge.svelte';
   import LogList from './LogList.svelte';
   import { apiFetch } from '../lib/api';
-  import { errorCount, kindLabel, sourceStale, stockFor } from '../lib/board';
+  import { errorCount, kindLabel, sourceStale, stockFor, unavailableText } from '../lib/board';
   import { done, fold, release, unfold, type PanelId } from '../lib/fold';
-  import { crinkleUrl, packetVars } from '../lib/textures';
+  import { boxCrinkle, crinkleUrl, packetVars } from '../lib/paper';
   import { time } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import { mergeRows } from '../lib/virtual';
+  import { plural } from '../lib/words';
   import type { Host, LogRow, Source } from '../lib/types';
 
   let { source, host, box, onclosed }: { source: Source; host: Host; box: HTMLElement; onclosed: () => void } =
@@ -36,7 +37,7 @@
   const titleId = $derived(`sheet-title-${source.id}`);
   // The same creases as the box on the board (its outside), and the sheet's
   // own across the inside, continuous over the panels.
-  const crinkle = $derived(crinkleUrl(source.id, { w: 340, h: 210, count: 6, strength: 2.4 }));
+  const crinkle = $derived(boxCrinkle(source.id));
   const crinkleIn = $derived(crinkleUrl(source.id + 7919, { w: 1040, h: 840, count: 15, strength: 0.9 }));
   const packetStyle = $derived(packetVars(source.id));
   const tail = $derived(rows.slice(-9));
@@ -217,7 +218,7 @@
         <span class="leaflet leaflet-back">
           <span class="leaflet-host">{host.name}</span>
           <span class="leaflet-kind">{kindLabel(host)}</span>
-          <span class="stamp">{errors > 0 ? `${errors} ${errors === 1 ? 'error' : 'errors'}` : 'all clear'}</span>
+          <span class="stamp">{errors > 0 ? plural(errors, 'error') : 'all clear'}</span>
         </span>
       {/if}
     {/if}
@@ -306,11 +307,11 @@
         {#if source.logs_available}
           <LogList {rows} label="Log of {source.name}" bind:follow {older} onolder={loadOlder} />
         {:else}
-          <p class="sheet-note">logs unavailable: {source.unavailable_reason ?? 'unknown reason'}</p>
+          <p class="sheet-note">{unavailableText(source)}</p>
         {/if}
       </div>
       <footer class="sheet-foot">
-        <span class="num">{rows.length} {rows.length === 1 ? 'line' : 'lines'} loaded</span>
+        <span class="num">{plural(rows.length, 'line')} loaded</span>
         {#if skipped > 0}
           <span class="sheet-more">
             +{skipped} more, logged faster than the live view sends.

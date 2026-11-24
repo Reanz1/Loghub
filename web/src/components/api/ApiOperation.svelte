@@ -12,6 +12,7 @@
   import { apiResponse } from '../../lib/api';
   import { opText, parseSse, prettyBody, statusText, tryUrl, type Operation, type SseEvent } from '../../lib/apiDocs';
   import { scopeClass } from '../../lib/apiTokens';
+  import { plural } from '../../lib/words';
   import InlineText from './InlineText.svelte';
 
   let { op }: { op: Operation } = $props();
@@ -52,7 +53,7 @@
       timedOut = true;
       mine.abort();
     }, STREAM_WAIT_MS);
-    const n = () => `${events.length} event${events.length === 1 ? '' : 's'}`;
+    const n = () => plural(events.length, 'event');
     try {
       while (events.length < STREAM_EVENTS) {
         const { value, done } = await reader.read();

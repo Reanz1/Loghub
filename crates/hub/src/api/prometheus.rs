@@ -1,6 +1,6 @@
 //! Prometheus text exposition of the dashboard snapshot (`read:metrics`).
 //!
-//! Same data as the summary: [`dashboard::snapshot`](super::dashboard).
+//! Same data as the summary: [`snapshot::snapshot`](super::snapshot).
 //! Stale samples and missing figures are omitted, so Prometheus marks the
 //! series stale instead of graphing an old value.
 //!
@@ -22,9 +22,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use loghub_proto::SourceState;
 
-use super::dashboard::{HostView, spawn_snapshot};
 use super::openapi::ErrorBody;
 use super::settings::load_api;
+use super::snapshot::{HostView, spawn_snapshot};
 use crate::auth::scope::Scope;
 use crate::auth::{error, internal_in, need};
 use crate::now_ms;

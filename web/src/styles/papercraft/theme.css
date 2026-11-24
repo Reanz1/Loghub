@@ -1,0 +1,271 @@
+/*
+ * Papercraft: a handmade tabletop diorama filmed by a camera. One soft key
+ * light from the top left, so every shadow falls to the bottom right.
+ * Materials: walnut table (out of focus), denim felt board with running
+ * stitches, corrugated kraft trays, card stock boxes, masking tape,
+ * pushpinned notes, stickers and rubber stamps.
+ *
+ * Contrast: text never sits on texture alone. Every surface that carries text
+ * has a solid colour of its own; textures over it are faint fibre images that
+ * darken it by at most a few percent, so the AA ratios hold on every stock.
+ */
+:root[data-style='papercraft'] {
+  --casl: 1;
+  --ground: #4a3324;
+  --text: #1f1c18;
+  --muted: #554e47;
+  --negative: #a3231b;
+  --focus: #1f1c18;
+  --selection: rgba(255, 207, 74, 0.6);
+
+  --felt: #2d4a62;
+  --felt-ink: #f4efe4;
+  --felt-muted: #d3dbe3;
+  --kraft: #c09668;
+  --kraft-ink: #1f150b;
+  --card: #f4f3ee;
+  --tape: rgba(234, 222, 186, 0.92);
+
+  --fill-ok: #7aa872;
+  --fill-high: #e8b93a;
+  --fill-critical: #d2503f;
+
+  --shadow-rest: 2px 3px 2px rgba(35, 20, 5, 0.36), 8px 12px 16px -3px rgba(35, 20, 5, 0.34);
+  --shadow-lift: 14px 22px 30px -4px rgba(35, 20, 5, 0.42), 30px 46px 60px -12px rgba(35, 20, 5, 0.32);
+  --jagged: polygon(
+    0 12%, 3px 0, 7px 14%, 11px 2%, 14px 10%, calc(100% - 13px) 4%, calc(100% - 9px) 15%, calc(100% - 5px) 0,
+    100% 12%, calc(100% - 2px) 50%, 100% 88%, calc(100% - 6px) 100%, calc(100% - 10px) 88%, calc(100% - 14px) 97%,
+    13px 92%, 9px 100%, 5px 86%, 1px 98%, 2px 50%
+  );
+}
+
+[data-style='papercraft'] .stock-white { --stock: #f4f3ee; }
+[data-style='papercraft'] .stock-sky { --stock: #d9e6ef; }
+[data-style='papercraft'] .stock-mint { --stock: #dcebd9; }
+[data-style='papercraft'] .stock-butter { --stock: #f2e7c4; }
+[data-style='papercraft'] .stock-rose { --stock: #f2dcd7; }
+
+/* ---------- camera ---------- */
+/* The desk runs on to the right, so the camera can travel along it (the
+   pages further down the sidebar lie further right: 11vw per page, so four
+   steps past the first page, plus room for the hand-held drift). The plate
+   is sized and placed as a cover of the viewport. */
+[data-style='papercraft'] .stage-table {
+  --desk-w: max(100vw + 24px, (100vh + 24px) * 1.6);
+  --desk-x: calc((100vw + 24px - var(--desk-w)) / 2);
+  right: calc(-12px - 52vw);
+  background: var(--tex-table, none) var(--desk-x) 50% / var(--desk-w) auto no-repeat, var(--ground);
+}
+/* Past the plate's right edge the table runs on with the plate's own bare
+   middle, faded in over the edge so the things lying there trail off into
+   the blur instead of ending at a seam. */
+[data-style='papercraft'] .stage-table::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--desk-x) + var(--desk-w) - 90px);
+  right: 0;
+  background: var(--tex-table, none) calc(90px - var(--desk-w) * 0.35) 50% / var(--desk-w) auto no-repeat;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 90px);
+  mask-image: linear-gradient(to right, transparent, #000 90px);
+}
+[data-style='papercraft'] .stage-vignette {
+  background: var(--tex-vignette, none) center / 100% 100% no-repeat;
+}
+[data-style='papercraft'] .stage-grain,
+[data-style='papercraft'] .sheet-grain {
+  background-image: var(--tex-grain, none);
+  opacity: 0.6;
+}
+[data-style='papercraft'] .sheet-grain {
+  z-index: 3;
+}
+
+/* ---------- shared materials ---------- */
+[data-style='papercraft'] .paper,
+[data-style='papercraft'] .side-card,
+[data-style='papercraft'] .card {
+  background-color: var(--card);
+  background-image: var(--tex-paper, none);
+  border-radius: 2px;
+  box-shadow: var(--shadow-rest);
+  color: var(--text);
+}
+/* Masking tape holding a sheet to the board. */
+[data-style='papercraft'] .paper::before,
+[data-style='papercraft'] .side-card::before,
+[data-style='papercraft'] .entry-card::before {
+  content: '';
+  position: absolute;
+  top: -11px;
+  left: 50%;
+  width: 104px;
+  height: 24px;
+  margin-left: -52px;
+  background-color: var(--tape);
+  background-image: var(--tex-tape, none);
+  background-size: cover;
+  clip-path: var(--jagged);
+  rotate: -2.5deg;
+  opacity: 0.92;
+}
+[data-style='papercraft'] .paper::before {
+  left: 28px;
+  margin-left: 0;
+  rotate: -4deg;
+}
+[data-style='papercraft'] .side-card {
+  rotate: -0.7deg;
+}
+
+/* buttons: card stock with a real edge */
+[data-style='papercraft'] .btn {
+  border-radius: 3px;
+  background-color: #fbfaf6;
+  background-image: var(--tex-paper, none);
+  color: var(--text);
+  box-shadow: 1px 2px 0 rgba(60, 40, 20, 0.35), 2px 4px 6px rgba(40, 25, 10, 0.22);
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+[data-style='papercraft'] .btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 2px 3px 0 rgba(60, 40, 20, 0.35), 4px 7px 10px rgba(40, 25, 10, 0.24);
+}
+[data-style='papercraft'] .btn:active:not(:disabled) {
+  transform: translate(1px, 2px);
+  box-shadow: 0 0 0 rgba(60, 40, 20, 0.35), 1px 1px 2px rgba(40, 25, 10, 0.25);
+}
+[data-style='papercraft'] .btn-primary {
+  background-color: #26221e;
+  color: #f7f3ea;
+}
+[data-style='papercraft'] .btn-quiet {
+  background: transparent;
+  box-shadow: none;
+  text-decoration: underline 1.5px;
+  text-underline-offset: 3px;
+}
+[data-style='papercraft'] .btn-quiet:hover:not(:disabled),
+[data-style='papercraft'] .btn-quiet:active:not(:disabled) {
+  box-shadow: none;
+}
+[data-style='papercraft'] .btn:disabled {
+  color: var(--muted);
+  box-shadow: none;
+}
+[data-style='papercraft'] .btn-toggle[aria-pressed='true'] {
+  background-color: #dfe8d3;
+  box-shadow: inset 1px 2px 3px rgba(40, 25, 10, 0.3);
+}
+[data-style='papercraft'] .btn-toggle[aria-pressed='true']::before {
+  content: '✓';
+  font-weight: 800;
+}
+
+[data-style='papercraft'] input[type='text'],
+[data-style='papercraft'] input[type='password'],
+[data-style='papercraft'] input[type='url'],
+[data-style='papercraft'] input[type='search'],
+[data-style='papercraft'] select {
+  border: 1px solid #9c9486;
+  border-radius: 2px;
+  background: #fffefa;
+  color: var(--text);
+}
+[data-style='papercraft'] input::placeholder {
+  color: #6a6259;
+}
+[data-style='papercraft'] input[type='checkbox'],
+[data-style='papercraft'] input[type='radio'] {
+  accent-color: #26221e;
+  width: 16px;
+  height: 16px;
+}
+[data-style='papercraft'] pre {
+  background: #ebe8df;
+}
+
+/* ---------- side nav: an index card ---------- */
+[data-style='papercraft'] .wordmark-mark path {
+  stroke: #1f1c18;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+[data-style='papercraft'] .wm-lid { fill: #f2e7c4; }
+[data-style='papercraft'] .wm-front { fill: #d9e6ef; }
+[data-style='papercraft'] .wm-side { fill: #a9bccb; }
+[data-style='papercraft'] .wm-lines { fill: none; }
+/* The tape lies on the card, under every label: it slides from item to item
+   (lib/slide.ts) and must not cover the ones it passes. */
+[data-style='papercraft'] .side-links a[aria-current='page']::before,
+[data-style='papercraft'] .side-links a:hover::before {
+  content: '';
+  position: absolute;
+  inset: 3px -2px 2px -6px;
+  z-index: -1;
+  background-color: var(--tape);
+  background-image: var(--tex-tape, none);
+  background-size: cover;
+  clip-path: var(--jagged);
+  rotate: -1deg;
+}
+[data-style='papercraft'] .side-links a:hover:not([aria-current='page'])::before {
+  opacity: 0.45;
+}
+
+/* ---------- felt board ---------- */
+[data-style='papercraft'] .felt {
+  --focus: #ffcf4a;
+  color: var(--felt-ink);
+  border-radius: 18px;
+  background-color: var(--felt);
+  background-image: var(--tex-felt, none);
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.07),
+    inset -3px -4px 8px rgba(0, 0, 0, 0.28),
+    3px 4px 0 rgba(15, 8, 2, 0.35),
+    10px 18px 34px rgba(15, 8, 2, 0.5);
+}
+/* running stitch around the edge */
+[data-style='papercraft'] .felt::before {
+  content: '';
+  position: absolute;
+  inset: 11px;
+  border-radius: 10px;
+  pointer-events: none;
+  background:
+    var(--tex-stitch, none) left top / 24px 10px repeat-x,
+    var(--tex-stitch, none) left bottom / 24px 10px repeat-x,
+    var(--tex-stitchV, none) left top / 10px 24px repeat-y,
+    var(--tex-stitchV, none) right top / 10px 24px repeat-y;
+}
+[data-style='papercraft'] .felt > * {
+  position: relative;
+}
+[data-style='papercraft'] .board-finding,
+[data-style='papercraft'] .page-lede,
+[data-style='papercraft'] .tool-label {
+  color: var(--felt-muted);
+}
+[data-style='papercraft'] .live-state {
+  border-radius: 999px;
+  background: #e9dcc0;
+  color: #1f1c18;
+  rotate: 3deg;
+  box-shadow: 1px 2px 2px rgba(0, 0, 0, 0.35);
+}
+[data-style='papercraft'] .live-state.is-live {
+  background: #2f6f45;
+  color: #fff;
+}
+[data-style='papercraft'] .tool-search input,
+[data-style='papercraft'] .tool-sort select {
+  border: 0;
+  background-color: var(--card);
+  background-image: var(--tex-paper, none);
+  box-shadow: 1px 2px 0 rgba(0, 0, 0, 0.3), 3px 5px 8px rgba(0, 0, 0, 0.25);
+}
+[data-style='papercraft'] .tool-check input {
+  accent-color: #f2e7c4;
+}

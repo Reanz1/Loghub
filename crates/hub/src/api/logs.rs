@@ -261,7 +261,7 @@ async fn search(
         .map_err(|e| internal_in("logs api", e))?;
     let mut names: HashMap<i64, (String, String)> = HashMap::new();
     if !lines.is_empty() {
-        let hosts = super::dashboard::spawn_snapshot(st, now_ms(), false)
+        let hosts = super::snapshot::spawn_snapshot(st, now_ms(), false)
             .await
             .map_err(|e| internal_in("logs api", e))?;
         for h in hosts {

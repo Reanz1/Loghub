@@ -46,7 +46,8 @@ const LINE_OVERHEAD_BYTES: usize = 64;
 ///
 /// Anything handed out by [`Outbox::drain`] is removed. If the connection fails
 /// while sending that batch, the link counts its lines as dropped through
-/// [`Outbox::restore_dropped`] (no ack protocol in phase 1).
+/// [`Outbox::lost_in_flight`] and re-queues any drop count the batch carried
+/// through [`Outbox::restore_dropped`] (no ack protocol in phase 1).
 pub struct Outbox {
     max_bytes: usize,
     bytes: usize,

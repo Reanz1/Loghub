@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 use url::{Host, Url};
 
-use super::dashboard::version_cipher;
+use super::snapshot::version_cipher;
 use crate::auth::{JsonBody, error, internal_in};
 use crate::crypto::tokens;
 use crate::state::AppState;

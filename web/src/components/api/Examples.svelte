@@ -161,8 +161,8 @@
               <p><strong>Self-signed certificate.</strong> {t.tls}</p>
             </aside>
           </div>
-          {#if t.layouts}
-            {@const current = t.layouts.find((l) => l.id === layout) ?? t.layouts[0]}
+          {@const current = t.layouts ? (t.layouts.find((l) => l.id === layout) ?? t.layouts[0]) : null}
+          {#if current && t.layouts}
             <fieldset class="ex-layouts">
               <legend class="ex-legend">Layout</legend>
               <div class="ex-seg">
@@ -212,7 +212,7 @@
               </fieldset>
             {/if}
           {/if}
-          {#each t.layouts ? (t.layouts.find((l) => l.id === layout) ?? t.layouts[0]).blocks : t.blocks as b, bi (b.title)}
+          {#each current ? current.blocks : t.blocks as b, bi (b.title)}
             {@const key = `${t.id}-${t.layouts ? layout : ''}-${bi}`}
             <figure class="ex-sheet" aria-labelledby="ex-file-{key}">
               <figcaption class="ex-cap">

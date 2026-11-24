@@ -1,0 +1,359 @@
+/* Shared structure: dashboard board. */
+/* ---------- dashboard ---------- */
+.board-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+}
+.board h1 {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+  line-height: 1.15;
+}
+.board-finding {
+  margin: 6px 0 0;
+  font-size: 16px;
+  max-width: 72ch;
+}
+.live-state {
+  margin: 4px 0 0;
+  flex: none;
+  font-size: var(--fs-small);
+  font-weight: 650;
+  padding: 3px 10px;
+}
+.board-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  margin: 20px 0 30px;
+}
+.tool {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+.tool-label {
+  font-size: var(--fs-small);
+}
+.tool-search input {
+  width: 17rem;
+  min-height: var(--control-h);
+}
+.tool-sort select {
+  width: auto;
+  min-height: var(--control-h);
+}
+.tool-check input {
+  margin: 0;
+}
+.board-empty,
+.board-error {
+  font-size: 16px;
+}
+
+.trays {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 34px 30px;
+  align-items: flex-start;
+}
+.tray {
+  position: relative;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.tray.is-small {
+  flex: 1 1 380px;
+}
+.tray-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  padding: 16px 20px 12px;
+}
+.tray-title {
+  margin: 0;
+  font-size: inherit;
+}
+.tray-label {
+  border: 0;
+  cursor: pointer;
+}
+.tray-kind {
+  font-weight: 600;
+}
+.tray-meters {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.tray-meters .gauge {
+  width: 150px;
+}
+.sticker {
+  margin-left: auto;
+  font-size: var(--fs-small);
+  font-weight: 650;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+.tray-floor {
+  position: relative;
+  padding: 8px 20px 24px;
+}
+.tray-boxes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 30px 28px;
+}
+.tray-note {
+  margin: 4px 0 0;
+  font-size: var(--fs-body);
+}
+/* Folding the tray shut (lib/tray.ts). The header stays above the lid; the
+   body's height is animated between the floor's and the closed lid's
+   (--lid-h), and the well clips the floor while it moves or is shut. */
+.tray-head {
+  position: relative;
+  z-index: 2;
+}
+.tray-body {
+  position: relative;
+}
+.tray.is-moving .tray-well,
+.tray.is-shut .tray-well {
+  height: 100%;
+  overflow: clip;
+}
+.tray.is-shut .tray-body {
+  height: var(--lid-h, 0px);
+}
+.tray-lid,
+.tray-dark {
+  display: none;
+}
+
+/* gauge */
+.gauge {
+  display: grid;
+  grid-template-columns: auto minmax(36px, 1fr) auto;
+  align-items: center;
+  gap: 2px 7px;
+  font-size: var(--fs-small);
+  min-width: 0;
+}
+.g-label {
+  font-weight: 650;
+}
+.g-track {
+  position: relative;
+  height: 9px;
+  overflow: hidden;
+}
+.g-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  transition: transform 0.6s cubic-bezier(0.2, 0, 0, 1);
+}
+.g-num {
+  font-weight: 650;
+  min-width: 3.2ch;
+  text-align: right;
+}
+.g-word {
+  grid-column: 2 / -1;
+  justify-self: start;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  padding: 0 4px;
+}
+/* An old figure: the bar fades and the word "stale" is printed; the number
+   keeps full contrast. */
+.gauge.is-stale .g-track {
+  opacity: 0.4;
+}
+.gauge.is-stale .g-word {
+  border: 1px dashed currentColor;
+  border-radius: 2px;
+}
+/* A guest deleted in Proxmox stays on the board, drained of colour. */
+.tray.is-removed {
+  filter: grayscale(1);
+}
+.gauge-large {
+  font-size: var(--fs-body);
+  width: 200px;
+}
+.gauge-large .g-track {
+  height: 12px;
+}
+
+/* folded box */
+.fbox {
+  --lid: 19px;
+  position: relative;
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: var(--lid) var(--lid) 0 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+.fbox[data-out] {
+  visibility: hidden;
+}
+.fbox-ply,
+.fbox-shadow,
+.fbox-lift {
+  position: absolute;
+  pointer-events: none;
+}
+.fbox-shadow,
+.fbox-lift {
+  inset: var(--lid) 0 0 0;
+}
+.fbox-lift {
+  opacity: 0;
+}
+.fbox-ply {
+  display: none;
+}
+.fbox-front {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 190px;
+  box-sizing: border-box;
+}
+/* the tuck flap folded down over the top of the front, carrying the name */
+.face-flap {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 14px 10px;
+}
+.flap-notch {
+  display: none;
+}
+.face-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 9px;
+  padding: 10px 14px 12px;
+  min-width: 0;
+}
+.fbox-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.005em;
+}
+.tag {
+  flex: none;
+  font-size: var(--fs-small);
+  font-weight: 650;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+/* the box's print, on the outside of the sheet's top flap; fold.ts sizes it
+   and keeps it centred and in proportion while the sheet changes shape */
+.box-print {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-origin: 0 0;
+  min-height: 0;
+  pointer-events: none;
+}
+.sheet-dialog[data-phase='open'] .box-print,
+.sheet-dialog[data-phase='closed'] .box-print,
+:root[data-motion='reduce'] .box-print {
+  display: none;
+}
+.sheet-cast {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+  /* resting offset of the set-down shadow; foldPlan.ts footprint() must match */
+  transform: translate3d(6px, 10px, 0);
+}
+/* The folded sheet's shadow while it is carried. It lies under the base
+   panel, which always covers it, so the paper never shows it as a pane. */
+.sheet-air {
+  position: absolute;
+  left: 1px;
+  top: calc(100% / 3 + 1px);
+  width: calc(50% - 2px);
+  height: calc(100% / 3 - 2px);
+  pointer-events: none;
+  opacity: 0;
+}
+.fbox-meters {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 16px;
+}
+.fbox-log {
+  display: flex;
+  flex-direction: column;
+  font-family: var(--font-log);
+  font-variation-settings: normal;
+  font-size: 11.5px;
+  line-height: 19px;
+  min-width: 0;
+}
+.fbox-log .line {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fbox-log time,
+.ll time {
+  color: var(--muted);
+}
+.fbox-note {
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+.fbox-more {
+  align-self: flex-end;
+  margin-top: auto;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 0 6px;
+}
+.stamp {
+  font-size: var(--fs-small);
+  font-weight: 800;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.line.lvl-error .txt {
+  padding: 1px 3px;
+  margin: 0 -3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}

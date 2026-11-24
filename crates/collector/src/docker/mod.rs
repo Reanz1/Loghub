@@ -42,7 +42,6 @@ use bollard::query_parameters::{EventsOptionsBuilder, ListContainersOptionsBuild
 use futures_util::StreamExt;
 use loghub_proto::{ContainerMetrics, LogLine, SourceInfo, SourceKind, SourceState};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::positions::Positions;
 use crate::stats::CpuSample;
@@ -213,7 +212,7 @@ impl Session {
         let opts = EventsOptionsBuilder::default().filters(&filters).build();
         let mut events = Box::pin(self.docker.events(Some(opts)));
         // Ticks also reconcile, which covers events missed while subscribing.
-        let mut ticker = new_ticker(*interval.borrow_and_update());
+        let mut ticker = crate::ticker(*interval.borrow_and_update());
         let mut interval_open = true;
         loop {
             tokio::select! {
@@ -237,7 +236,7 @@ impl Session {
                     self.sample_stats().await?;
                 }
                 changed = interval.changed(), if interval_open => match changed {
-                    Ok(()) => ticker = new_ticker(*interval.borrow_and_update()),
+                    Ok(()) => ticker = crate::ticker(*interval.borrow_and_update()),
                     Err(_) => interval_open = false,
                 },
                 _ = self.tx.closed() => return Err(End::Closed),
@@ -349,12 +348,6 @@ impl Session {
             .await
             .map_err(|_| End::Closed)
     }
-}
-
-fn new_ticker(secs: u32) -> Interval {
-    let mut t = tokio::time::interval(Duration::from_secs(secs.max(1).into()));
-    t.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    t
 }
 
 /// Compose renames the old container aside to `<12 hex>_<name>` while it

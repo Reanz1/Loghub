@@ -24,10 +24,10 @@
  * Like fold.ts: a pure, unit-tested plan (directions, timings, states) and a
  * thin Web Animations runner on transform and opacity only.
  */
-import { FADE_MS, modeFor, type FoldMode } from './fold';
+import { FADE_MS, canAnimate, clamp01, matrixOf, modeFor, settled, smooth, type Mode } from './motion';
 
-export type SlideMode = FoldMode;
-export { modeFor };
+export type SlideMode = Mode;
+export { canAnimate, modeFor, settled };
 
 /** The shell's views in sidebar order. */
 export const PAGE_ORDER = ['/', '/settings/sources', '/settings/appearance', '/settings/security', '/connect'] as const;
@@ -72,9 +72,6 @@ export const IN_SHADE = 0.1;
 export const DESK_STEP_VW = 11;
 /** Room for the board's shadow beyond the viewport edge, px. */
 export const SHADOW_ROOM = 48;
-
-const smooth = (p: number) => (p < 0.5 ? 4 * p * p * p : 1 - (-2 * p + 2) ** 3 / 2);
-const clamp01 = (p: number) => Math.min(1, Math.max(0, p));
 
 /** How far the camera has travelled (0..1) at time `p` (0..1): soft start, a hair past, soft settle. */
 export function dolly(p: number): number {
@@ -161,7 +158,7 @@ const transformOf = (s: PageState) => `translate3d(${s.x.toFixed(1)}px,0px,0px) 
 /** Where a page is now, mid-animation or not. */
 export function readState(el: HTMLElement): PageState {
   const cs = getComputedStyle(el);
-  const m = cs.transform && cs.transform !== 'none' ? new DOMMatrixReadOnly(cs.transform) : null;
+  const m = matrixOf(cs.transform);
   const shade = Number(getComputedStyle(el, '::after').opacity);
   return {
     x: m ? m.m41 : 0,
@@ -170,8 +167,6 @@ export function readState(el: HTMLElement): PageState {
     opacity: Number(cs.opacity),
   };
 }
-
-export const canAnimate = (): boolean => typeof Element !== 'undefined' && typeof Element.prototype.animate === 'function';
 
 const linearSupported = (): boolean => globalThis.CSS?.supports?.('animation-timing-function', 'linear(0, 1)') ?? false;
 
@@ -258,8 +253,3 @@ function handBack(a: Animation): Animation {
 
 /** The timing for the current mode, with `linear()` where the browser has it. */
 export const timingNow = (mode: SlideMode = modeFor()): Timing => timing(mode, linearSupported());
-
-/** Resolves when every animation has finished or was cancelled. */
-export async function settled(anims: Animation[]): Promise<void> {
-  await Promise.all(anims.map((a) => a.finished.catch(() => undefined)));
-}

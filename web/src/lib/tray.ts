@@ -35,11 +35,26 @@
  *       [data-flap="back|front"]  each with [data-shade] and [data-shine]
  *       [data-tape]
  */
-import { FADE_MS, faceLight, modeFor, type FoldMode } from './fold';
+import { faceLight } from './foldPlan';
+import {
+  EASE_MOVE,
+  EASE_OUT,
+  FADE_MS,
+  canAnimate,
+  clamp01,
+  matrixOf,
+  modeFor,
+  release,
+  samples,
+  settled,
+  smooth,
+  totalMs,
+  type Mode,
+} from './motion';
 
-export type TrayMode = FoldMode;
+export type TrayMode = Mode;
 export type TrayDir = 'close' | 'open';
-export { FADE_MS, modeFor };
+export { FADE_MS, canAnimate, modeFor, release, settled, totalMs };
 
 /** Where a tray is, in the plan's own units. */
 export interface TrayState {
@@ -84,8 +99,6 @@ export interface Step {
   to: number;
 }
 
-const EASE_MOVE = 'cubic-bezier(.45,0,.2,1)';
-const EASE_OUT = 'cubic-bezier(.2,0,0,1)';
 const EASE_IN = 'cubic-bezier(.5,0,.9,.6)';
 
 /** The resting state each way. Paper keeps the contents opaque under the lid; the others fade them. */
@@ -188,13 +201,7 @@ export function plan(mode: TrayMode, dir: TrayDir, from: TrayState | null = null
   return out;
 }
 
-/** When the last step of a plan ends. */
-export const totalMs = (steps: Step[]): number => steps.reduce((m, st) => Math.max(m, st.delay + st.duration), 0);
-
 // ---------- curves ----------
-
-const clamp01 = (p: number) => Math.min(1, Math.max(0, p));
-const smooth = (p: number) => (p < 0.5 ? 4 * p * p * p : 1 - (-2 * p + 2) ** 3 / 2);
 
 /**
  * A flap falling shut (0..1 of the way): it tips over slowly, falls faster,
@@ -248,9 +255,6 @@ export function flapLight(flap: Flap, angle: number): { shade: number; shine: nu
   const a = (angle * Math.PI) / 180;
   return faceLight([0, SIGN[flap] * Math.sin(a), Math.cos(a)]);
 }
-
-const SAMPLES = 16;
-const samples = (n = SAMPLES) => Array.from({ length: n + 1 }, (_, i) => i / n);
 
 /**
  * The shadow a back flap throws on what is under it, as a scale of the flap's
@@ -377,17 +381,13 @@ export function heights(els: TrayEls): Heights {
 export function readState(els: TrayEls, h: Heights): TrayState {
   const angle = (el: HTMLElement | null) => {
     if (!el) return 0;
-    const t = getComputedStyle(el).transform;
-    if (!t || t === 'none') return 0;
-    const m = new DOMMatrixReadOnly(t);
-    return Math.abs((Math.atan2(m.m23, m.m22) * 180) / Math.PI);
+    const m = matrixOf(getComputedStyle(el).transform);
+    return m ? Math.abs((Math.atan2(m.m23, m.m22) * 180) / Math.PI) : 0;
   };
   const scaleX = (el: HTMLElement | null) => {
     if (!el) return 1;
-    const t = getComputedStyle(el).transform;
-    if (!t || t === 'none') return 1;
-    const m = new DOMMatrixReadOnly(t);
-    return Math.hypot(m.a, m.b);
+    const m = matrixOf(getComputedStyle(el).transform);
+    return m ? Math.hypot(m.a, m.b) : 1;
   };
   const opacity = (el: HTMLElement | null) => (el ? Number(getComputedStyle(el).opacity) : 1);
   const span = h.full - h.lid;
@@ -401,8 +401,6 @@ export function readState(els: TrayEls, h: Heights): TrayState {
     lid: opacity(els.lid),
   };
 }
-
-export const canAnimate = (): boolean => typeof Element !== 'undefined' && typeof Element.prototype.animate === 'function';
 
 /** The boxes and notes that drop in, in reading order. */
 const itemsOf = (floor: HTMLElement) => [...floor.querySelectorAll<HTMLElement>('[data-box], .tray-note')];
@@ -457,9 +455,4 @@ export function run(els: TrayEls, mode: TrayMode, dir: TrayDir, from: TrayState 
     }
   }
   return anims;
-}
-
-/** Resolves when every animation has finished or was cancelled. */
-export async function settled(anims: Animation[]): Promise<void> {
-  await Promise.all(anims.map((a) => a.finished.catch(() => undefined)));
 }

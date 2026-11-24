@@ -27,31 +27,35 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::{Instant, MissedTickBehavior};
 use utoipa::IntoParams;
 
-use super::dashboard::{
-    collector_times, host_metrics_json, show_host, source_metrics_json, spawn_blocking_resume,
-};
+mod slots;
+mod summary_cache;
+
+pub use slots::{MAX_STREAMS, MAX_STREAMS_PER_TOKEN, StreamSlot, StreamSlots};
+use summary_cache::SUMMARY_EVERY;
+pub use summary_cache::SummaryCache;
+
+use super::dashboard::{collector_times, host_metrics_json, source_metrics_json};
 use super::logs::LineView;
 use super::openapi::ErrorBody;
-use super::public::{SummaryView, summary};
+use super::snapshot::origin_str;
+use crate::auth::api_auth::missing_scope;
 use crate::auth::scope::Scope;
 use crate::auth::{Principal, error, need, session};
+use crate::freshness::show_host;
 use crate::ingest::LiveEvent;
 use crate::now_ms;
 use crate::state::AppState;
@@ -59,14 +63,8 @@ use crate::store::{self, HostId, SourceId};
 
 /// Quiet time before a `: ping` comment.
 const PING_EVERY: Duration = Duration::from_secs(15);
-/// Least time between two `summary` events.
-const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 /// Most ids in `sources`; the rest are ignored.
 const MAX_SOURCES: usize = 500;
-/// Most open streams per API token.
-pub const MAX_STREAMS_PER_TOKEN: usize = 4;
-/// Most open streams hub-wide, sessions included.
-pub const MAX_STREAMS: usize = 64;
 
 /// Public stream route. Mount behind [`require_api`](crate::auth::require_api).
 pub fn router() -> Router<AppState> {
@@ -115,9 +113,9 @@ fn parse_events(q: Option<&str>) -> Option<Wanted> {
     Some(w)
 }
 
-fn parse_sources(q: Option<&str>) -> Option<HashSet<SourceId>> {
+fn parse_sources(q: &str) -> Option<HashSet<SourceId>> {
     let mut set = HashSet::new();
-    for id in q?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for id in q.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         set.insert(SourceId(id.parse().ok()?));
     }
     Some(set)
@@ -147,7 +145,7 @@ async fn stream(
     let sources = match q.sources.as_deref() {
         None => None,
         Some(s) => {
-            let mut set = parse_sources(Some(s)).ok_or_else(bad)?;
+            let mut set = parse_sources(s).ok_or_else(bad)?;
             if set.len() > MAX_SOURCES {
                 set = set.into_iter().take(MAX_SOURCES).collect();
             }
@@ -155,15 +153,15 @@ async fn stream(
         }
     };
     if wanted.lines && !principal.allows(Scope::ReadLogs) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "scope", "needed": Scope::ReadLogs.as_str() })),
-        )
-            .into_response());
+        return Err(missing_scope(Scope::ReadLogs));
     }
-    let token = match &principal {
-        Principal::Token { id, .. } => Some(*id),
-        Principal::Session(_) => None,
+    let who = match &principal {
+        Principal::Token { id, .. } => Who::Token(*id),
+        Principal::Session(_) => Who::Session(session::cookies_of(&headers)),
+    };
+    let token = match &who {
+        Who::Token(id) => Some(*id),
+        Who::Session(_) => None,
     };
     let slot = StreamSlots::acquire(&st.streams, token)
         .ok_or_else(|| error(StatusCode::TOO_MANY_REQUESTS, "too_many_streams"))?;
@@ -173,17 +171,6 @@ async fn stream(
         collector_times(&st).await
     } else {
         HashMap::new()
-    };
-    let who = match &principal {
-        Principal::Token { id, .. } => Who::Token(*id),
-        Principal::Session(_) => {
-            // Kept to re-check the session while the stream is open.
-            let mut cookies = HeaderMap::new();
-            for v in headers.get_all(header::COOKIE) {
-                cookies.append(header::COOKIE, v.clone());
-            }
-            Who::Session(cookies)
-        }
     };
     let mut check = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     // A slow credential check must not cause a burst of catch-up checks.
@@ -225,134 +212,6 @@ enum Who {
     Token(i64),
     /// The request's cookies.
     Session(HeaderMap),
-}
-
-/// Open-stream counts behind [`MAX_STREAMS_PER_TOKEN`] and [`MAX_STREAMS`].
-#[derive(Debug, Default)]
-pub struct StreamSlots(StdMutex<SlotCounts>);
-
-#[derive(Debug, Default)]
-struct SlotCounts {
-    total: usize,
-    per_token: HashMap<i64, usize>,
-}
-
-impl StreamSlots {
-    /// Takes a slot for a stream of `token` (`None`: a session), or `None`
-    /// when a cap is reached. The slot is given back when the guard drops.
-    pub fn acquire(slots: &Arc<StreamSlots>, token: Option<i64>) -> Option<StreamSlot> {
-        let mut c = slots.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = token.map_or(0, |id| c.per_token.get(&id).copied().unwrap_or(0));
-        if c.total >= MAX_STREAMS || mine >= MAX_STREAMS_PER_TOKEN {
-            return None;
-        }
-        c.total += 1;
-        if let Some(id) = token {
-            c.per_token.insert(id, mine + 1);
-        }
-        Some(StreamSlot {
-            slots: slots.clone(),
-            token,
-        })
-    }
-
-    /// Streams open now.
-    pub fn open(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).total
-    }
-}
-
-/// One open stream; frees its slot on drop (the client went away or the
-/// stream ended).
-#[derive(Debug)]
-pub struct StreamSlot {
-    slots: Arc<StreamSlots>,
-    token: Option<i64>,
-}
-
-impl Drop for StreamSlot {
-    fn drop(&mut self) {
-        let mut c = self.slots.0.lock().unwrap_or_else(|e| e.into_inner());
-        c.total = c.total.saturating_sub(1);
-        if let Some(id) = self.token
-            && let Some(n) = c.per_token.get_mut(&id)
-        {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                c.per_token.remove(&id);
-            }
-        }
-    }
-}
-
-/// The newest summary, shared by all streams so K widgets cost about one
-/// build per [`SUMMARY_EVERY`], not K. A young entry is always served; it
-/// counts as fresh for a caller only if it was built after the change that
-/// made the caller ask.
-#[derive(Default)]
-pub struct SummaryCache {
-    slot: Mutex<Option<Cached>>,
-    /// Bumped once per published change, by
-    /// [`AppState::publish`](crate::state::AppState::publish).
-    generation: AtomicU64,
-    builds: AtomicU64,
-}
-
-struct Cached {
-    /// Taken before the build started.
-    at: Instant,
-    /// Generation read before the build started.
-    generation: u64,
-    view: Arc<SummaryView>,
-}
-
-impl SummaryCache {
-    /// Summaries built so far (tests).
-    pub fn builds(&self) -> u64 {
-        self.builds.load(Ordering::Relaxed)
-    }
-
-    /// Records a change; call before publishing it.
-    pub(crate) fn bump(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// The generation of the newest published change.
-    fn current(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    /// The cached summary if it is less than [`SUMMARY_EVERY`] old, else a
-    /// new one. The flag is true when the body was built at or after
-    /// generation `min_gen`, i.e. it shows the caller's change. Concurrent
-    /// callers wait for one build.
-    async fn get(&self, st: &AppState, min_gen: u64) -> Option<(Arc<SummaryView>, bool)> {
-        let mut slot = self.slot.lock().await;
-        if let Some(c) = slot.as_ref()
-            && c.at.elapsed() < SUMMARY_EVERY
-        {
-            return Some((c.view.clone(), c.generation >= min_gen));
-        }
-        let at = Instant::now();
-        let generation = self.generation.load(Ordering::SeqCst);
-        let (s, now) = (st.clone(), now_ms());
-        match spawn_blocking_resume(move || summary(&s, now)).await {
-            Ok(v) => {
-                self.builds.fetch_add(1, Ordering::Relaxed);
-                let view = Arc::new(v);
-                *slot = Some(Cached {
-                    at,
-                    generation,
-                    view: view.clone(),
-                });
-                Some((view, generation >= min_gen))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "stream: cannot build summary");
-                None
-            }
-        }
-    }
 }
 
 struct Conn {
@@ -445,14 +304,12 @@ impl Conn {
     /// ended. Store errors keep the stream open.
     async fn alive(&self) -> bool {
         match &self.who {
-            Who::Session(cookies) => !matches!(session::lookup(&self.st, cookies).await, Ok(None)),
+            Who::Session(cookies) => session::still_valid(&self.st, cookies).await,
             Who::Token(id) => {
                 let id = *id;
                 let now = now_ms();
                 match store::blocking(self.st.store.clone(), move |s| s.api_token_by_id(id)).await {
-                    Ok(row) => {
-                        row.is_some_and(|r| !r.revoked && r.expires_ms.is_none_or(|e| now < e))
-                    }
+                    Ok(row) => row.is_some_and(|r| r.usable_at(now)),
                     Err(_) => true,
                 }
             }
@@ -503,7 +360,7 @@ impl Conn {
                     &json!({
                         "guest_id": host.0,
                         // Just received, so never stale.
-                        "metrics": host_metrics_json(m.cpu_pct, m.mem_pct, origin, m.ts_ms, false),
+                        "metrics": host_metrics_json(m.cpu_pct, m.mem_pct, origin_str(origin), m.ts_ms, false),
                         "sources": sources,
                     }),
                 ))
@@ -515,63 +372,5 @@ impl Conn {
                     .then(|| event("inventory", &json!({})))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::{GuestKind, ProxmoxGuest, SqliteStore};
-
-    #[tokio::test(start_paused = true)]
-    async fn cache_serves_young_body_then_rebuilds() {
-        let st = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
-        let cache = &st.summary_cache;
-        let total = |r: Option<(Arc<SummaryView>, bool)>| {
-            let (v, fresh) = r.unwrap();
-            (v.guests.total, fresh)
-        };
-        assert_eq!(total(cache.get(&st, 0).await), (0, true));
-        st.store
-            .upsert_proxmox_guests(&[ProxmoxGuest {
-                node: "pve1".into(),
-                vmid: 101,
-                kind: GuestKind::Qemu,
-                name: "vm-a".into(),
-                status: "running".into(),
-                cpu_pct: None,
-                mem_pct: None,
-            }])
-            .unwrap();
-        // Young: the cached body is reused, but it predates change `g`.
-        assert_eq!(total(cache.get(&st, 0).await), (0, true));
-        let g = cache.bump();
-        assert_eq!(total(cache.get(&st, g).await), (0, false));
-        assert_eq!(cache.builds(), 1);
-        tokio::time::advance(SUMMARY_EVERY).await;
-        assert_eq!(total(cache.get(&st, g).await), (1, true));
-        assert_eq!(cache.builds(), 2);
-    }
-
-    #[test]
-    fn slots_cap_per_token_and_overall() {
-        let slots = Arc::new(StreamSlots::default());
-        let mine: Vec<_> = (0..MAX_STREAMS_PER_TOKEN)
-            .map(|_| StreamSlots::acquire(&slots, Some(1)).unwrap())
-            .collect();
-        assert!(StreamSlots::acquire(&slots, Some(1)).is_none());
-        let other = StreamSlots::acquire(&slots, Some(2)).unwrap();
-        drop(mine);
-        assert_eq!(slots.open(), 1);
-        let _again = StreamSlots::acquire(&slots, Some(1)).unwrap();
-        drop(other);
-        let rest: Vec<_> = (1..MAX_STREAMS)
-            .map(|_| StreamSlots::acquire(&slots, None).unwrap())
-            .collect();
-        assert_eq!(slots.open(), MAX_STREAMS);
-        assert!(StreamSlots::acquire(&slots, None).is_none());
-        assert!(StreamSlots::acquire(&slots, Some(3)).is_none());
-        drop(rest);
-        assert_eq!(slots.open(), 1);
     }
 }

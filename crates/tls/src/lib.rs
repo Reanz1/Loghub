@@ -131,11 +131,14 @@ struct FingerprintMismatch {
     got: Fingerprint,
 }
 
+/// Text of the pin verifier's error; callers match it in wrapped error chains.
+pub const MISMATCH_TEXT: &str = "certificate fingerprint mismatch";
+
 impl fmt::Display for FingerprintMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "certificate fingerprint mismatch: expected {}, got {}",
+            "{MISMATCH_TEXT}: expected {}, got {}",
             self.expected, self.got
         )
     }
