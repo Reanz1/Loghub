@@ -1,5 +1,5 @@
 # Loghub collector image. Build from the repository root:
-#   podman build -t loghub-collector:dev -f deploy/collector/Dockerfile .
+#   podman build -t docker.io/randomsi/loghub-collector:latest -f deploy/collector/Dockerfile .
 #
 # Build stage: Alpine's musl toolchain yields a fully static binary.
 # Runtime stage: `scratch`. The binary is static and needs no libc, shell or CA

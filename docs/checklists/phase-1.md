@@ -67,7 +67,7 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
 ## 5. Enrol one guest in Docker mode
 
 - [ ] Add another collector and copy the Docker Compose snippet.
-- [ ] On the Docker guest, build or load `loghub-collector:dev`
+- [ ] On the Docker guest, pull or build `docker.io/randomsi/loghub-collector:latest`
       (`deploy/collector/Dockerfile`), save the snippet as `compose.yaml`, and
       replace `<DOCKER_GID>` under `group_add` with the Docker socket's group
       id: `getent group docker | cut -d: -f3`.

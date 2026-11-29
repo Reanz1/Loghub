@@ -2,7 +2,7 @@
 # code in the container log:  docker compose logs loghub-hub
 services:
   loghub-hub:
-    image: loghub-hub:dev
+    image: docker.io/randomsi/loghub-hub:latest
     container_name: loghub-hub
     restart: unless-stopped
     ports:

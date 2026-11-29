@@ -139,7 +139,7 @@ fn compose_snippet(hub_url: &str, token: &str, fingerprint: &str) -> String {
     format!(
         "services:
   loghub-collector:
-    image: loghub-collector:dev
+    image: docker.io/randomsi/loghub-collector:latest
     container_name: loghub-collector
     # A rejected token exits 3; stop retrying after five attempts.
     restart: on-failure:5

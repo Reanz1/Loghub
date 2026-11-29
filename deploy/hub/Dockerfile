@@ -1,5 +1,5 @@
 # Loghub hub image. Build from the repository root:
-#   podman build -t loghub-hub:dev -f deploy/hub/Dockerfile .
+#   podman build -t docker.io/randomsi/loghub-hub:latest -f deploy/hub/Dockerfile .
 #
 # Stage 1 builds the web UI, stage 2 embeds it in a static musl binary, the
 # runtime is `scratch` (no shell, no packages, nothing but the binary).

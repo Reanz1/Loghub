@@ -766,7 +766,7 @@ async fn enrol_returns_token_once() {
     let compose = r.json["commands"]["docker_compose"].as_str().unwrap();
     for want in [
         "loghub-collector:",
-        "image: loghub-collector:dev",
+        "image: docker.io/randomsi/loghub-collector:latest",
         "restart: on-failure:5",
         "LOGHUB_HUB_URL: \"wss://192.0.2.10:8443\"",
         &format!("LOGHUB_TOKEN: \"{token}\""),

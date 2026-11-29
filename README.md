@@ -36,7 +36,7 @@ cargo build --release -p loghub-hub
 Or as an image:
 
 ```sh
-podman build -t loghub-hub:dev -f deploy/hub/Dockerfile .
+podman build -t docker.io/randomsi/loghub-hub:latest -f deploy/hub/Dockerfile .   # optional: compose pulls it otherwise
 podman compose -f deploy/hub/compose.yaml up -d      # docker compose works the same
 podman logs loghub-hub                                 # fingerprint and setup code
 ```
@@ -74,7 +74,7 @@ sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token <token> --fingerprint 
 Docker:
 
 ```sh
-podman build -t loghub-collector:dev -f deploy/collector/Dockerfile .
+podman build -t docker.io/randomsi/loghub-collector:latest -f deploy/collector/Dockerfile .   # optional
 # edit the LOGHUB_* values in deploy/collector/compose.yaml and replace
 # <DOCKER_GID> with the output of: getent group docker | cut -d: -f3
 docker compose -f deploy/collector/compose.yaml up -d
