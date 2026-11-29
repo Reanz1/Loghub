@@ -21,8 +21,10 @@ use url::{Host, Url};
 use super::snapshot::version_cipher;
 use crate::auth::{JsonBody, error, internal_in};
 use crate::crypto::tokens;
+use crate::ingest::LiveEvent;
+use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, poller};
 use crate::state::AppState;
-use crate::store::{self, CollectorId, HostId, StoreError};
+use crate::store::{self, CollectorId, HostDetach, HostId, Store, StoreError};
 
 /// Longest standalone host name, in chars, after trimming.
 pub const MAX_HOST_NAME_CHARS: usize = 64;
@@ -33,6 +35,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/collectors", get(list).post(enrol))
         .route("/api/v1/collectors/{id}", delete(revoke))
+        .route("/api/v1/hosts/{id}", delete(remove_host))
         .layer(middleware::map_response(super::no_store))
 }
 
@@ -205,14 +208,17 @@ async fn enrol(
         let collector = s.create_collector(&host, &hash)?;
         Ok::<_, StoreError>(Enrolled::Created(collector, host))
     })
-    .await
-    .map_err(internal)?;
+    .await;
     let (collector, host) = match created {
-        Enrolled::Created(c, h) => (c, h),
-        Enrolled::NoHost => return Err(error(StatusCode::NOT_FOUND, "not_found")),
-        Enrolled::HostHasCollector => {
+        Ok(Enrolled::Created(c, h)) => (c, h),
+        // NotFound: the host was deleted since it was listed.
+        Ok(Enrolled::NoHost) | Err(StoreError::NotFound) => {
+            return Err(error(StatusCode::NOT_FOUND, "not_found"));
+        }
+        Ok(Enrolled::HostHasCollector) => {
             return Err(error(StatusCode::CONFLICT, "host_has_collector"));
         }
+        Err(e) => return Err(internal(e)),
     };
     tracing::info!(collector = %collector.0, host = %host.0, "collector enrolled");
     let fingerprint = st.tls_fingerprint.to_string();
@@ -265,8 +271,8 @@ async fn list(State(st): State<AppState>) -> Result<Response, Response> {
 
 async fn revoke(State(st): State<AppState>, Path(id): Path<String>) -> Result<Response, Response> {
     let id = CollectorId(id);
-    let del = id.clone();
-    match store::blocking(st.store.clone(), move |s| s.delete_collector(&del)).await {
+    let target = id.clone();
+    match store::blocking(st.store.clone(), move |s| s.delete_collector(&target)).await {
         Ok(()) => {}
         Err(StoreError::NotFound) => return Err(error(StatusCode::NOT_FOUND, "not_found")),
         Err(e) => return Err(internal(e)),
@@ -274,6 +280,55 @@ async fn revoke(State(st): State<AppState>, Path(id): Path<String>) -> Result<Re
     st.registry.kick(&id);
     tracing::info!(collector = %id.0, "collector revoked");
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Deletes a host with its collectors, sources, logs and metrics. Refused
+/// while Proxmox still lists the guest, as the next poll would add it back.
+/// The collectors are disconnected before the slow log pruning starts.
+async fn remove_host(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, Response> {
+    let host = HostId(id);
+    // Keeps a Proxmox apply from recording metrics for the host while it
+    // goes. Lock order: APPLY_LOCK, then the store.
+    let _guard = poller::APPLY_LOCK.lock().await;
+    let id = host.clone();
+    let detached = store::blocking(st.store.clone(), move |s| {
+        s.detach_host_collectors(&id, proxmox_configured(s)?)
+    })
+    .await;
+    let collectors = match detached {
+        Ok(HostDetach::Detached(c)) => c,
+        Ok(HostDetach::ReportedByProxmox) => {
+            return Err(error(StatusCode::CONFLICT, "host_in_proxmox"));
+        }
+        Err(StoreError::NotFound) => return Err(error(StatusCode::NOT_FOUND, "not_found")),
+        Err(e) => return Err(internal(e)),
+    };
+    kick_all(&st, &collectors);
+    let id = host.clone();
+    let late = store::blocking(st.store.clone(), move |s| s.purge_host(&id))
+        .await
+        .map_err(internal)?;
+    kick_all(&st, &late);
+    st.publish(LiveEvent::InventoryChanged);
+    tracing::info!(host = %host.0, collectors = collectors.len() + late.len(), "host removed");
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Whether a readable Proxmox config is stored.
+fn proxmox_configured(s: &dyn Store) -> store::Result<bool> {
+    Ok(s.get_setting(CONFIG_SETTING)?
+        .as_ref()
+        .and_then(ProxmoxConfig::from_json)
+        .is_some())
+}
+
+fn kick_all(st: &AppState, collectors: &[CollectorId]) {
+    for c in collectors {
+        st.registry.kick(c);
+    }
 }
 
 #[cfg(test)]

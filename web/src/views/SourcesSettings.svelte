@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { apiFetch, postJson } from '../lib/api';
-  import { ago, apiErrorText, pollStatusText, proxmoxSaveError } from '../lib/format';
+  import { SvelteSet } from 'svelte/reactivity';
+  import { ApiError, apiFetch, postJson } from '../lib/api';
+  import { ago, apiErrorText, hostRemoveBlocked, plural, pollStatusText, proxmoxSaveError } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
-  import type { CollectorRow, ProxmoxSettings, ProxmoxStatus, ProxmoxTestResult } from '../lib/types';
+  import type { CollectorRow, Host, ProxmoxDisconnectResult, ProxmoxSettings, ProxmoxStatus, ProxmoxTestResult } from '../lib/types';
   import AddCollectorDialog from './AddCollectorDialog.svelte';
 
   // Proxmox form. The stored secret is never shown or prefilled.
@@ -19,20 +20,37 @@
   let pmMsg = $state<string | null>(null);
   let pmFailed = $state(false);
   let busy = $state(false);
+  let proxmoxSaved = $state(false);
+  let hostsError = $state<string | null>(null);
+  const removing = new SvelteSet<string>();
+  // Bumped by save/disconnect; a poll-status GET that began earlier is stale.
+  let settingsGen = 0;
 
   let collectors = $state<CollectorRow[]>([]);
   let collectorsError = $state<string | null>(null);
   let adding = $state(false);
 
+  const UNCONFIGURED: ProxmoxSettings = {
+    base_url: null,
+    token_id: null,
+    token_secret_set: false,
+    fingerprint: null,
+    status: null,
+  };
+
+  function applySettings(p: ProxmoxSettings) {
+    baseUrl = p.base_url ?? '';
+    tokenId = p.token_id ?? '';
+    secretSet = p.token_secret_set;
+    fingerprint = p.fingerprint ?? '';
+    pinned = p.fingerprint;
+    pollStatus = p.status;
+    proxmoxSaved = p.base_url !== null;
+  }
+
   async function loadProxmox() {
     try {
-      const p = await apiFetch<ProxmoxSettings>('/api/v1/settings/proxmox');
-      baseUrl = p.base_url ?? '';
-      tokenId = p.token_id ?? '';
-      secretSet = p.token_secret_set;
-      fingerprint = p.fingerprint ?? '';
-      pinned = p.fingerprint;
-      pollStatus = p.status;
+      applySettings(await apiFetch<ProxmoxSettings>('/api/v1/settings/proxmox'));
     } catch (e) {
       pmFailed = true;
       pmMsg = apiErrorText(e);
@@ -49,8 +67,12 @@
   }
 
   async function loadPollStatus() {
+    const gen = settingsGen;
     try {
-      pollStatus = (await apiFetch<ProxmoxSettings>('/api/v1/settings/proxmox')).status;
+      const p = await apiFetch<ProxmoxSettings>('/api/v1/settings/proxmox');
+      if (gen !== settingsGen) return;
+      pollStatus = p.status;
+      proxmoxSaved = p.base_url !== null;
     } catch {
       /* the form's own load reports errors */
     }
@@ -112,6 +134,7 @@
       return;
     }
     return runPm(async () => {
+      settingsGen++;
       const p = await postJson<ProxmoxSettings>(
         '/api/v1/settings/proxmox',
         { ...payload(), fingerprint: fingerprint.trim() || null },
@@ -120,9 +143,59 @@
       secretSet = p.token_secret_set;
       pinned = p.fingerprint;
       pollStatus = p.status;
+      proxmoxSaved = true;
       tokenSecret = '';
       pmMsg = 'Saved.';
     });
+  }
+
+  async function disconnect() {
+    const n = dashboard.hosts.filter((h) => h.node !== null && !h.collector).length;
+    if (
+      !confirm(
+        `Disconnect Proxmox? This removes ${plural(n, 'Proxmox guest')} with their logs and metrics. Hosts with a collector stay. This cannot be undone.`,
+      )
+    )
+      return;
+    await runPm(async () => {
+      settingsGen++;
+      const r = await apiFetch<ProxmoxDisconnectResult>('/api/v1/settings/proxmox', { method: 'DELETE' });
+      settingsGen++; // also invalidates a GET that began during the DELETE
+      applySettings(UNCONFIGURED);
+      tokenSecret = '';
+      testResult = null;
+      seen = null;
+      pmMsg = `Disconnected. Removed ${plural(r.hosts_removed, 'guest')}; kept ${plural(r.hosts_detached, 'host')} that ${r.hosts_detached === 1 ? 'has' : 'have'} a collector.`;
+      void dashboard.refresh();
+    });
+  }
+
+  const hostType = (h: Host) => (h.node !== null ? `${h.kind} ${h.vmid} on ${h.node}` : 'standalone');
+
+  async function removeHost(h: Host) {
+    hostsError = null;
+    const blocked = hostRemoveBlocked(h, proxmoxSaved);
+    if (blocked) {
+      hostsError = blocked;
+      return;
+    }
+    if (
+      !confirm(
+        `Remove host ${h.name}? This deletes ${h.collector ? 'its collector (the token stops working), ' : ''}its sources, stored logs and metrics. This cannot be undone.`,
+      )
+    )
+      return;
+    removing.add(h.id);
+    try {
+      await apiFetch<void>(`/api/v1/hosts/${encodeURIComponent(h.id)}`, { method: 'DELETE' });
+    } catch (err) {
+      // Already gone counts as done.
+      if (!(err instanceof ApiError && err.status === 404)) hostsError = apiErrorText(err);
+    } finally {
+      removing.delete(h.id);
+      void dashboard.refresh();
+      void loadCollectors();
+    }
   }
 
   async function remove(c: CollectorRow) {
@@ -166,6 +239,9 @@
     <p>
       <button type="submit" class="btn" disabled={busy}>Test</button>
       <button type="button" class="btn btn-primary" disabled={busy} onclick={save}>Save</button>
+      {#if proxmoxSaved || pollStatus}
+        <button type="button" class="btn btn-quiet" disabled={busy} onclick={disconnect}>Disconnect</button>
+      {/if}
     </p>
   </form>
   {#if testResult}
@@ -210,6 +286,34 @@
     </table>
   {/if}
   <p><button type="button" class="btn btn-primary" onclick={() => (adding = true)}>Add collector</button></p>
+</section>
+
+<section class="paper" aria-labelledby="hosts-h">
+  <h2 id="hosts-h">Hosts</h2>
+  {#if hostsError}<p role="alert" class="error">{hostsError}</p>{/if}
+  {#if dashboard.hosts.length === 0}
+    <p class="muted">No hosts yet.</p>
+  {:else}
+    <table>
+      <thead>
+        <tr><th>Host</th><th>Type</th><th>Status</th><th>Sources</th><th>Collector</th><th><span class="sr-only">Actions</span></th></tr>
+      </thead>
+      <tbody>
+        {#each dashboard.hosts as h (h.id)}
+          <tr>
+            <td>{h.name}</td>
+            <td>{hostType(h)}</td>
+            <td>{h.status ?? '–'}</td>
+            <td>{h.sources.length}</td>
+            <td>{h.collector ? (h.collector.online ? 'online' : 'offline') : 'none'}</td>
+            <td>
+              <button type="button" class="btn btn-quiet" aria-label="Remove host {h.name}" disabled={removing.has(h.id)} onclick={() => removeHost(h)}>Remove</button>
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  {/if}
 </section>
 
 </div>

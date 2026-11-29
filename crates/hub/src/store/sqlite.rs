@@ -13,9 +13,9 @@ use loghub_proto::{
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
-    AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostId, HostRow, HostSample,
-    LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxGuest, Result, SessionRow, SourceId,
-    SourceRow, SourceSample, Store, StoreError, StoredLine,
+    AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostDetach, HostId, HostRow,
+    HostSample, LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxDisconnect, ProxmoxGuest,
+    Result, SessionRow, SourceId, SourceRow, SourceSample, Store, StoreError, StoredLine,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
@@ -90,6 +90,21 @@ impl SqliteStore {
             .unwrap()
     }
 
+    /// Deletes the log lines of every source of `host` in batches of
+    /// `PRUNE_BATCH`, releasing the connection lock between batches.
+    fn prune_host_lines(&self, host: &str) -> Result<u64> {
+        let mut total = 0u64;
+        loop {
+            let n = self
+                .conn()
+                .execute(HOST_LINES_BATCH_SQL, params![host, PRUNE_BATCH])?;
+            total += n as u64;
+            if (n as i64) < PRUNE_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -101,6 +116,12 @@ impl SqliteStore {
 pub(crate) const ERROR_COUNTS_SQL: &str =
     "SELECT source_id, COUNT(*) FROM log_lines INDEXED BY idx_log_lines_ts
      WHERE ts_ms >= ?1 AND level <= ?2 GROUP BY source_id";
+
+/// One batch of `prune_host_lines`: `?1` host id, `?2` batch size.
+pub(crate) const HOST_LINES_BATCH_SQL: &str = "DELETE FROM log_lines WHERE id IN
+       (SELECT id FROM log_lines
+        WHERE source_id IN (SELECT id FROM sources WHERE host_id = ?1)
+        LIMIT ?2)";
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current = self_version(conn)? as usize;
@@ -133,6 +154,16 @@ fn map_unique(e: rusqlite::Error) -> StoreError {
         )
     {
         return StoreError::AlreadyExists;
+    }
+    StoreError::Sqlite(e)
+}
+
+/// Map a foreign-key violation (the parent row is gone) to `NotFound`.
+fn map_fk(e: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(f, _) = &e
+        && f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    {
+        return StoreError::NotFound;
     }
     StoreError::Sqlite(e)
 }
@@ -317,25 +348,139 @@ fn upsert_latest(
     Ok(())
 }
 
+/// Ids of the collectors of `host`.
+fn host_collectors(conn: &Connection, host: &str) -> rusqlite::Result<Vec<CollectorId>> {
+    let mut st = conn.prepare("SELECT id FROM collectors WHERE host_id = ?1")?;
+    st.query_map(params![host], |r| Ok(CollectorId(r.get(0)?)))?
+        .collect()
+}
+
+/// Deletes `host` and every row that belongs to it, children first. Returns
+/// the collectors it had.
+fn delete_host_rows(tx: &rusqlite::Transaction, host: &str) -> rusqlite::Result<Vec<CollectorId>> {
+    let collectors = host_collectors(tx, host)?;
+    for sql in [
+        "DELETE FROM metric_latest WHERE owner_kind = 'source' AND owner_id IN
+           (SELECT CAST(id AS TEXT) FROM sources WHERE host_id = ?1)",
+        "DELETE FROM metric_samples WHERE owner_kind = 'source' AND owner_id IN
+           (SELECT CAST(id AS TEXT) FROM sources WHERE host_id = ?1)",
+        "DELETE FROM metric_latest WHERE owner_kind = 'host' AND owner_id = ?1",
+        "DELETE FROM metric_samples WHERE owner_kind = 'host' AND owner_id = ?1",
+        "DELETE FROM log_lines WHERE source_id IN (SELECT id FROM sources WHERE host_id = ?1)",
+        "DELETE FROM sources WHERE host_id = ?1",
+        "DELETE FROM collectors WHERE host_id = ?1",
+        "DELETE FROM hosts WHERE id = ?1",
+    ] {
+        tx.execute(sql, params![host])?;
+    }
+    Ok(collectors)
+}
+
+/// Proxmox guest hosts without a collector.
+const COLLECTORLESS_GUESTS_SQL: &str = "SELECT id FROM hosts h WHERE proxmox_node IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM collectors c WHERE c.host_id = h.id)";
+
+fn collectorless_guests(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare(COLLECTORLESS_GUESTS_SQL)?;
+    st.query_map([], |r| r.get(0))?.collect()
+}
+
 impl Store for SqliteStore {
-    fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<()> {
+    fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<u64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let mut created = 0;
         for g in guests {
             let kind = match g.kind {
                 GuestKind::Qemu => "qemu",
                 GuestKind::Lxc => "lxc",
             };
-            tx.execute(
+            let fresh = new_id();
+            // An update keeps the old id, so a returned id equal to ours
+            // means the row is new.
+            let id: String = tx.query_row(
                 "INSERT INTO hosts (id, name, kind, proxmox_node, proxmox_vmid, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (proxmox_node, proxmox_vmid) DO UPDATE SET
-                   name = excluded.name, kind = excluded.kind, status = excluded.status",
-                params![new_id(), g.name, kind, g.node, g.vmid, g.status],
+                   name = excluded.name, kind = excluded.kind, status = excluded.status
+                 RETURNING id",
+                params![fresh, g.name, kind, g.node, g.vmid, g.status],
+                |r| r.get(0),
             )?;
+            created += u64::from(id == fresh);
         }
         tx.commit()?;
-        Ok(())
+        Ok(created)
+    }
+
+    fn detach_host_collectors(&self, id: &HostId, refuse_reported: bool) -> Result<HostDetach> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let (node, vmid, status): (Option<String>, Option<i64>, String) = tx
+            .query_row(
+                "SELECT proxmox_node, proxmox_vmid, status FROM hosts WHERE id = ?1",
+                params![id.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        if refuse_reported && node.is_some() && vmid.is_some() && status != "removed" {
+            return Ok(HostDetach::ReportedByProxmox);
+        }
+        let collectors = host_collectors(&tx, &id.0)?;
+        tx.execute("DELETE FROM collectors WHERE host_id = ?1", params![id.0])?;
+        tx.commit()?;
+        Ok(HostDetach::Detached(collectors))
+    }
+
+    fn purge_host(&self, id: &HostId) -> Result<Vec<CollectorId>> {
+        // The bulk of the data, without holding the lock throughout.
+        self.prune_host_lines(&id.0)?;
+        // The rest in one transaction.
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let late = delete_host_rows(&tx, &id.0)?;
+        tx.commit()?;
+        Ok(late)
+    }
+
+    fn disconnect_proxmox(&self, setting_keys: &[&str]) -> Result<ProxmoxDisconnect> {
+        // Bulk log deletion first, outside the transaction. Accepted narrow
+        // race: a candidate that gains a collector before the transaction
+        // keeps its host but has lost its logs.
+        let candidates = collectorless_guests(&self.conn())?;
+        for host in &candidates {
+            self.prune_host_lines(host)?;
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for key in setting_keys {
+            tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        }
+        // Read again: a collector may have been enrolled meanwhile.
+        let guests = collectorless_guests(&tx)?;
+        for host in &guests {
+            delete_host_rows(&tx, host)?;
+        }
+        let proxmox = origin_to_int(Origin::Proxmox);
+        tx.execute(
+            "DELETE FROM metric_latest WHERE origin = ?1",
+            params![proxmox],
+        )?;
+        tx.execute(
+            "DELETE FROM metric_samples WHERE origin = ?1",
+            params![proxmox],
+        )?;
+        let detached = tx.execute(
+            "UPDATE hosts SET kind = 'standalone', proxmox_node = NULL, proxmox_vmid = NULL,
+               status = 'unknown' WHERE proxmox_node IS NOT NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(ProxmoxDisconnect {
+            hosts_removed: guests.len() as u64,
+            hosts_detached: detached as u64,
+        })
     }
 
     fn create_standalone_host(&self, name: &str) -> Result<HostId> {
@@ -366,7 +511,10 @@ impl Store for SqliteStore {
                 "INSERT INTO collectors (id, host_id, token_hash, created_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![id, host.0, token_hash.as_slice(), now_ms()],
             )
-            .map_err(map_unique)?;
+            .map_err(|e| match map_fk(e) {
+                StoreError::Sqlite(e) => map_unique(e),
+                other => other,
+            })?;
         Ok(CollectorId(id))
     }
 
@@ -441,7 +589,8 @@ impl Store for SqliteStore {
                     enum_str(&s.state)?
                 ],
                 |r| r.get(0),
-            )?;
+            )
+            .map_err(map_fk)?;
             out.push((s.key.clone(), SourceId(id)));
         }
         tx.commit()?;
@@ -510,7 +659,8 @@ impl Store for SqliteStore {
                     level_to_int(l.level),
                     stream_to_int(l.stream),
                     l.text
-                ])?;
+                ])
+                .map_err(map_fk)?;
                 ids.push(tx.last_insert_rowid());
             }
         }
@@ -659,6 +809,16 @@ impl Store for SqliteStore {
     ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        // metric_latest has no foreign key: check the host here so a late
+        // sample cannot resurrect rows of a deleted host.
+        let known: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM hosts WHERE id = ?1)",
+            params![host.0],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Err(StoreError::NotFound);
+        }
         upsert_latest(
             &tx, "host", &host.0, origin, m.ts_ms, m.cpu_pct, m.mem_pct, None,
         )?;
