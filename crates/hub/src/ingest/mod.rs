@@ -169,11 +169,18 @@ fn fail(code: &'static str, message: impl Into<String>) -> End {
     }
 }
 
-/// A store failure ends the connection: a deleted collector was revoked,
-/// anything else is an internal error.
-fn store_end(e: StoreError) -> End {
+/// A store failure ends the connection: a deleted collector or host is a
+/// removal, anything else is an internal error.
+fn store_end(e: StoreError, collector: &CollectorRow) -> End {
     match e {
-        StoreError::NotFound => End::Close("collector revoked"),
+        StoreError::NotFound => {
+            tracing::warn!(
+                collector = %collector.id.0,
+                host = %collector.host_id.0,
+                "ingest: host or collector removed, closing connection"
+            );
+            End::Close("host or collector removed")
+        }
         e => internal(e),
     }
 }
@@ -369,7 +376,7 @@ impl Connection {
             Ok::<_, StoreError>((current_config(s)?, s.list_sources(&host)?))
         })
         .await
-        .map_err(store_end)?;
+        .map_err(|e| store_end(e, &self.collector))?;
         self.sources = sources.into_iter().map(|r| (r.info.key, r.id)).collect();
         self.masker = masker_for(&cfg.custom_mask_rules);
         tracing::info!(
@@ -472,7 +479,7 @@ impl Connection {
             s.touch_collector(&id, &version, &cipher, now)
         })
         .await
-        .map_err(store_end)
+        .map_err(|e| store_end(e, &self.collector))
     }
 
     async fn handle_text(&mut self, text: &str) -> Result<(), End> {
@@ -566,7 +573,7 @@ impl Connection {
             s.upsert_sources(&host, &input)
         })
         .await
-        .map_err(internal)?;
+        .map_err(|e| store_end(e, &self.collector))?;
         self.sources.extend(ids);
         // Any difference from the previous list (added, removed, renamed or
         // changed state); the first list on a connection always counts.
@@ -619,7 +626,7 @@ impl Connection {
             s.insert_lines(&rows).map(|ids| (ids, rows))
         })
         .await
-        .map_err(internal)?;
+        .map_err(|e| store_end(e, &self.collector))?;
 
         for (source, lines) in group_by_source(ids, rows) {
             self.st.publish(LiveEvent::Lines {
@@ -655,7 +662,7 @@ impl Connection {
             s.record_metrics(&host, Origin::Collector, &hm, &srcs)
         })
         .await
-        .map_err(internal)?;
+        .map_err(|e| store_end(e, &self.collector))?;
         self.st.publish(LiveEvent::Metrics {
             host: self.collector.host_id.clone(),
             origin: Origin::Collector,

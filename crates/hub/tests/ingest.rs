@@ -1021,6 +1021,86 @@ async fn revoke_closes_connection() {
     assert_eq!(again.status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_host_closes_connection_and_deletes_data() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let run = spawn_run(hub.link_cfg(&e.token));
+    wait_online(&hub, &e.collector, true).await;
+    run.set_sources(vec![source("docker:web")]);
+    run.push_line("docker:web", "boom");
+    run.outbox.lock().unwrap().set_metrics(
+        HostMetrics {
+            ts_ms: now_ms(),
+            cpu_pct: 1.0,
+            mem_pct: 2.0,
+            mem_used_bytes: 1,
+            mem_total_bytes: 2,
+        },
+        vec![ContainerMetrics {
+            source: "docker:web".into(),
+            ts_ms: now_ms(),
+            cpu_pct: 1.0,
+            cpu_docker_pct: 1.0,
+            mem_pct: 2.0,
+            mem_used_bytes: 1,
+            mem_limit_bytes: 2,
+        }],
+    );
+    run.notify.notify_one();
+    wait_lines(&hub, &e.host, "docker:web", 1).await;
+    let sid = source_id(&hub.store(), &e.host, "docker:web")
+        .await
+        .unwrap();
+    wait_until("metrics stored", || async {
+        !hub.store().latest_metrics().unwrap().hosts.is_empty()
+    })
+    .await;
+    let mut live = hub.state.live.subscribe();
+
+    let path = format!("/api/v1/hosts/{}", e.host.0);
+    let r = hub.api(Method::DELETE, &path, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert!(run.finished().await.is_ok());
+    assert!(!hub.state.registry.online(&e.collector));
+    let st = hub.store();
+    assert!(st.list_hosts().unwrap().is_empty());
+    assert!(st.list_collectors().unwrap().is_empty());
+    assert!(st.list_sources(&e.host).unwrap().is_empty());
+    assert!(st.logs_before(sid, None, 1000).unwrap().is_empty());
+    let latest = st.latest_metrics().unwrap();
+    assert!(latest.hosts.is_empty() && latest.sources.is_empty());
+    tokio::time::timeout(WAIT, async {
+        while !matches!(live.recv().await.unwrap(), LiveEvent::InventoryChanged) {}
+    })
+    .await
+    .expect("InventoryChanged");
+    let p = link::probe(&hub.link_cfg(&e.token)).await;
+    assert!(matches!(p, Err(LinkError::Rejected(_))), "{p:?}");
+
+    let again = hub.api(Method::DELETE, &path, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(again.json, json!({"error": "not_found"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_host_requires_session_and_csrf() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let path = format!("/api/v1/hosts/{}", e.host.0);
+    let r = hub.api_with(Method::DELETE, &path, None, false, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Session cookie without the CSRF header.
+    let res = Req::new(Method::DELETE, &path)
+        .cookie(&hub.cookie)
+        .send(&hub.app)
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(hub.store().list_hosts().unwrap().len(), 1);
+    assert_eq!(hub.store().list_collectors().unwrap().len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Fix round 1
 

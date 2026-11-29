@@ -1,5 +1,5 @@
 import { ApiError } from './api';
-import type { ProxmoxStatus } from './types';
+import type { Host, ProxmoxStatus } from './types';
 
 export function pct(v: number | null | undefined): string {
   return v == null || !Number.isFinite(v) ? '–' : `${v.toFixed(0)}%`;
@@ -35,6 +35,8 @@ export function errorText(code: string): string {
     token_secret_required: 'Enter the token secret.',
     unauthorized: 'Your session expired.',
     csrf: 'Request rejected. Reload the page.',
+    host_in_proxmox:
+      'Proxmox still lists this guest, so the next poll would add it back. Remove the guest in Proxmox, or disconnect Proxmox, first.',
     host_has_collector: 'This host already has a collector — revoke it first.',
   };
   return map[code] ?? `Request failed (${code}).`;
@@ -60,6 +62,11 @@ export function proxmoxSaveError(fingerprint: string): string | null {
     : 'Press Test first, then trust the certificate it shows. Loghub only connects to a pinned certificate.';
 }
 
+/** Why a host cannot be removed yet (Proxmox still reports it), or null. */
+export function hostRemoveBlocked(h: Pick<Host, 'node' | 'vmid' | 'status'>, proxmoxSaved: boolean): string | null {
+  return proxmoxSaved && h.node !== null && h.vmid !== null && h.status !== 'removed' ? errorText('host_in_proxmox') : null;
+}
+
 /** Text for any failure of an API call: the code's text, or a network fallback. */
 export function apiErrorText(err: unknown): string {
   return err instanceof ApiError ? errorText(err.code) : 'Could not reach the hub.';
@@ -71,4 +78,9 @@ export function authErrorText(err: unknown): string {
     return `${errorText(err.code)} Try again in ${err.retryAfter} seconds.`;
   }
   return apiErrorText(err);
+}
+
+/** `1 guest`, `2 guests`. */
+export function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
 }

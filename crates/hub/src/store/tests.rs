@@ -6,6 +6,7 @@ use loghub_proto::{
 
 use super::*;
 use crate::auth::scope::Scope;
+use crate::crypto::tokens;
 
 fn src(key: &str, name: &str) -> SourceInfo {
     SourceInfo {
@@ -16,6 +17,16 @@ fn src(key: &str, name: &str) -> SourceInfo {
         logs_available: true,
         unavailable_reason: None,
         state: SourceState::Running,
+    }
+}
+
+fn host_metrics(ts_ms: i64, cpu: f32) -> HostMetrics {
+    HostMetrics {
+        ts_ms,
+        cpu_pct: cpu,
+        mem_pct: 50.0,
+        mem_used_bytes: 1,
+        mem_total_bytes: 2,
     }
 }
 
@@ -213,13 +224,6 @@ fn metrics_latest_per_origin() {
     let s = SqliteStore::memory().unwrap();
     let h = s.create_standalone_host("h").unwrap();
     let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
-    let hm = |ts, cpu| HostMetrics {
-        ts_ms: ts,
-        cpu_pct: cpu,
-        mem_pct: 50.0,
-        mem_used_bytes: 1,
-        mem_total_bytes: 2,
-    };
     let cm = ContainerMetrics {
         source: "docker:web".into(),
         ts_ms: 10,
@@ -229,11 +233,11 @@ fn metrics_latest_per_origin() {
         mem_used_bytes: 5,
         mem_limit_bytes: 6,
     };
-    s.record_metrics(&h, Origin::Collector, &hm(10, 1.0), &[(sid, cm)])
+    s.record_metrics(&h, Origin::Collector, &host_metrics(10, 1.0), &[(sid, cm)])
         .unwrap();
-    s.record_metrics(&h, Origin::Collector, &hm(20, 2.0), &[])
+    s.record_metrics(&h, Origin::Collector, &host_metrics(20, 2.0), &[])
         .unwrap();
-    s.record_metrics(&h, Origin::Proxmox, &hm(15, 9.0), &[])
+    s.record_metrics(&h, Origin::Proxmox, &host_metrics(15, 9.0), &[])
         .unwrap();
     let l = s.latest_metrics().unwrap();
     let ho = &l.hosts[&h];
@@ -482,4 +486,206 @@ fn query_logs_limit_takes_newest_returns_oldest_first() {
         .unwrap();
     assert_eq!(texts(&r2), ["mid unknown", "late error"]);
     assert_eq!(all.len(), 7);
+}
+
+/// A host with one source, `n` lines, a collector and metrics for both.
+fn populated_host(s: &SqliteStore, name: &str, n: i64) -> (HostId, SourceId, CollectorId) {
+    let h = s.create_standalone_host(name).unwrap();
+    let sid = s.upsert_sources(&h, &[src("docker:web", "web")]).unwrap()[0].1;
+    let lines: Vec<_> = (0..n).map(|i| (sid, line("x", i))).collect();
+    s.insert_lines(&lines).unwrap();
+    let cid = s.create_collector(&h, &tokens::hash(name)).unwrap();
+    record_host_metrics(s, &h, sid);
+    (h, sid, cid)
+}
+
+/// Runs both removal steps; returns every collector, late ones last.
+fn remove_host(s: &SqliteStore, id: &HostId, refuse_reported: bool) -> Vec<CollectorId> {
+    let HostDetach::Detached(mut c) = s.detach_host_collectors(id, refuse_reported).unwrap() else {
+        panic!("host is reported by Proxmox");
+    };
+    c.extend(s.purge_host(id).unwrap());
+    c
+}
+
+fn record_host_metrics(s: &SqliteStore, h: &HostId, sid: SourceId) {
+    let cm = ContainerMetrics {
+        source: "docker:web".into(),
+        ts_ms: 1,
+        cpu_pct: 1.0,
+        mem_pct: 2.0,
+        cpu_docker_pct: 1.0,
+        mem_used_bytes: 1,
+        mem_limit_bytes: 2,
+    };
+    s.record_metrics(h, Origin::Collector, &host_metrics(1, 1.0), &[(sid, cm)])
+        .unwrap();
+}
+
+#[test]
+fn remove_host_cascades_everything() {
+    let s = SqliteStore::memory().unwrap();
+    let (gone, _, cid) = populated_host(&s, "gone", 3);
+    let (keep, keep_sid, _) = populated_host(&s, "keep", 2);
+    assert_eq!(remove_host(&s, &gone, false), vec![cid]);
+    let hosts = s.list_hosts().unwrap();
+    assert_eq!(hosts.iter().map(|h| &h.id).collect::<Vec<_>>(), [&keep]);
+    assert_eq!(s.count_rows("collectors"), 1);
+    assert_eq!(s.count_rows("sources"), 1);
+    assert_eq!(s.count_rows("log_lines"), 2);
+    // Metrics: only the kept host and its source remain.
+    assert_eq!(s.count_rows("metric_latest"), 2);
+    let latest = s.latest_metrics().unwrap();
+    assert!(latest.hosts.contains_key(&keep));
+    assert!(latest.sources.contains_key(&keep_sid));
+    assert_eq!(latest.hosts.len() + latest.sources.len(), 2);
+}
+
+#[test]
+fn detach_host_collectors_unknown_is_not_found() {
+    let s = SqliteStore::memory().unwrap();
+    assert!(matches!(
+        s.detach_host_collectors(&HostId("nope".into()), false),
+        Err(StoreError::NotFound)
+    ));
+}
+
+#[test]
+fn remove_host_refuses_reported_guest() {
+    let s = SqliteStore::memory().unwrap();
+    let mut stopped = guest(102, "b");
+    stopped.status = "stopped".into();
+    s.upsert_proxmox_guests(&[guest(101, "a"), stopped])
+        .unwrap();
+    let hosts = s.list_hosts().unwrap();
+    for h in &hosts {
+        assert_eq!(
+            s.detach_host_collectors(&h.id, true).unwrap(),
+            HostDetach::ReportedByProxmox
+        );
+    }
+    assert_eq!(s.list_hosts().unwrap().len(), 2);
+    // Not refused when no Proxmox is configured, even if still listed.
+    remove_host(&s, &hosts[1].id, false);
+    // Gone from Proxmox: allowed.
+    s.mark_missing_guests_removed(&[]).unwrap();
+    remove_host(&s, &hosts[0].id, true);
+    assert!(s.list_hosts().unwrap().is_empty());
+}
+
+#[test]
+fn remove_host_prunes_more_than_one_batch() {
+    let s = SqliteStore::memory().unwrap();
+    let (big, _, _) = populated_host(&s, "big", 12_000);
+    populated_host(&s, "small", 10);
+    remove_host(&s, &big, false);
+    assert_eq!(s.count_rows("log_lines"), 10);
+}
+
+#[test]
+fn host_lines_delete_uses_source_index() {
+    let s = SqliteStore::memory().unwrap();
+    let plan = s
+        .query_plan(
+            super::sqlite::HOST_LINES_BATCH_SQL,
+            rusqlite::params!["h", 10],
+        )
+        .join("\n");
+    assert!(plan.contains("idx_log_lines_source_id"), "plan: {plan}");
+}
+
+#[test]
+fn upsert_proxmox_guests_counts_created() {
+    let s = SqliteStore::memory().unwrap();
+    let both = [guest(101, "a"), guest(102, "b")];
+    assert_eq!(s.upsert_proxmox_guests(&both).unwrap(), 2);
+    assert_eq!(s.upsert_proxmox_guests(&both).unwrap(), 0);
+    let gone = s
+        .list_hosts()
+        .unwrap()
+        .into_iter()
+        .find(|h| h.proxmox_vmid == Some(102))
+        .unwrap();
+    remove_host(&s, &gone.id, false);
+    assert_eq!(s.upsert_proxmox_guests(&both).unwrap(), 1);
+}
+
+#[test]
+fn disconnect_proxmox_removes_and_detaches() {
+    let s = SqliteStore::memory().unwrap();
+    s.upsert_proxmox_guests(&[guest(101, "linked"), guest(102, "bare")])
+        .unwrap();
+    let hosts = s.list_hosts().unwrap();
+    let linked = hosts.iter().find(|h| h.proxmox_vmid == Some(101)).unwrap();
+    let bare = hosts.iter().find(|h| h.proxmox_vmid == Some(102)).unwrap();
+    s.create_collector(&linked.id, &[1; 32]).unwrap();
+    let sid = s
+        .upsert_sources(&bare.id, &[src("docker:web", "web")])
+        .unwrap()[0]
+        .1;
+    s.insert_lines(&[(sid, line("x", 1))]).unwrap();
+    record_host_metrics(&s, &bare.id, sid);
+    let hm = host_metrics(2, 3.0);
+    s.record_metrics(&linked.id, Origin::Proxmox, &hm, &[])
+        .unwrap();
+    s.record_metrics(&linked.id, Origin::Collector, &hm, &[])
+        .unwrap();
+    let standalone = s.create_standalone_host("plain").unwrap();
+    s.set_setting("proxmox", &serde_json::json!({"a": 1}))
+        .unwrap();
+    s.set_setting("other", &serde_json::json!(1)).unwrap();
+
+    let out = s
+        .disconnect_proxmox(&["proxmox", "proxmox_status"])
+        .unwrap();
+    assert_eq!(
+        out,
+        ProxmoxDisconnect {
+            hosts_removed: 1,
+            hosts_detached: 1
+        }
+    );
+    let hosts = s.list_hosts().unwrap();
+    assert_eq!(hosts.len(), 2);
+    let kept = hosts.iter().find(|h| h.id == linked.id).unwrap();
+    assert_eq!(
+        (kept.kind.as_str(), kept.status.as_str()),
+        ("standalone", "unknown")
+    );
+    assert!(kept.proxmox_node.is_none() && kept.proxmox_vmid.is_none());
+    assert!(hosts.iter().any(|h| h.id == standalone));
+    assert_eq!(s.count_rows("sources"), 0);
+    assert_eq!(s.count_rows("log_lines"), 0);
+    assert!(s.get_setting("proxmox").unwrap().is_none());
+    assert!(s.get_setting("other").unwrap().is_some());
+    // The collector origin of the kept host survives, Proxmox's is gone.
+    let latest = s.latest_metrics().unwrap();
+    let sample = &latest.hosts[&linked.id];
+    assert!(sample.proxmox.is_none() && sample.collector.is_some());
+    // Repeating changes nothing.
+    assert_eq!(
+        s.disconnect_proxmox(&["proxmox"]).unwrap(),
+        ProxmoxDisconnect::default()
+    );
+}
+
+#[test]
+fn writes_for_deleted_host_are_not_found() {
+    let s = SqliteStore::memory().unwrap();
+    let (h, sid, _) = populated_host(&s, "h", 1);
+    remove_host(&s, &h, false);
+    assert!(matches!(
+        s.insert_lines(&[(sid, line("late", 2))]),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        s.upsert_sources(&h, &[src("docker:web", "web")]),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        s.record_metrics(&h, Origin::Collector, &host_metrics(5, 1.0), &[]),
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(s.count_rows("metric_latest"), 0);
+    assert_eq!(s.count_rows("log_lines"), 0);
 }

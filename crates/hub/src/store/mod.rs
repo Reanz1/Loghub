@@ -197,15 +197,51 @@ pub struct LogQuery {
     pub limit: u32,
 }
 
+/// Outcome of [`Store::detach_host_collectors`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostDetach {
+    /// The host's collectors are deleted; these were their ids.
+    Detached(Vec<CollectorId>),
+    /// Proxmox still lists the guest; nothing was changed.
+    ReportedByProxmox,
+}
+
+/// What [`Store::disconnect_proxmox`] did to the hosts.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ProxmoxDisconnect {
+    /// Guest hosts without a collector, deleted.
+    pub hosts_removed: u64,
+    /// Guest hosts with a collector, kept as standalone hosts.
+    pub hosts_detached: u64,
+}
+
 pub trait Store: Send + Sync {
     // Hosts
-    fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<()>;
+    /// Inserts or updates the guests by `(node, vmid)`; returns how many
+    /// hosts were created.
+    fn upsert_proxmox_guests(&self, guests: &[ProxmoxGuest]) -> Result<u64>;
     /// Sets status `removed` on Proxmox-linked hosts whose `(node, vmid)` is
     /// not in `present` (the result of a successful poll). Returns how many
     /// hosts changed.
     fn mark_missing_guests_removed(&self, present: &[(String, u32)]) -> Result<u64>;
     fn create_standalone_host(&self, name: &str) -> Result<HostId>;
     fn list_hosts(&self) -> Result<Vec<HostRow>>;
+    /// First half of a host removal: deletes its collectors in one
+    /// transaction, so their tokens die at once. The caller should then
+    /// disconnect them and call [`Store::purge_host`]. With
+    /// `refuse_reported`, a guest Proxmox still lists (node and vmid set,
+    /// status not `removed`) is left alone. `NotFound` if there is no such
+    /// host.
+    fn detach_host_collectors(&self, id: &HostId, refuse_reported: bool) -> Result<HostDetach>;
+    /// Second half of a host removal: prunes log lines in batches, then
+    /// deletes the host and its rows in one transaction. A failed call can
+    /// be repeated. Returns the collectors enrolled since the first half,
+    /// which the caller must disconnect too.
+    fn purge_host(&self, id: &HostId) -> Result<Vec<CollectorId>>;
+    /// Deletes the settings `setting_keys`, every Proxmox metric and every
+    /// Proxmox guest host without a collector. Guest hosts with a collector
+    /// become standalone hosts. Safe to repeat.
+    fn disconnect_proxmox(&self, setting_keys: &[&str]) -> Result<ProxmoxDisconnect>;
 
     // Collectors
     fn create_collector(&self, host: &HostId, token_hash: &[u8; 32]) -> Result<CollectorId>;

@@ -1,9 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { errorText, pollStatusText, proxmoxSaveError } from './format';
+import { errorText, hostRemoveBlocked, pollStatusText, proxmoxSaveError } from './format';
 
 describe('errorText', () => {
   it('explains a host that already has a collector', () => {
     expect(errorText('host_has_collector')).toBe('This host already has a collector — revoke it first.');
+  });
+  it('explains the host_in_proxmox 409 code', () => {
+    expect(errorText('host_in_proxmox')).toMatch(/Proxmox still lists/);
+  });
+});
+
+describe('hostRemoveBlocked', () => {
+  const guest = { node: 'pve', vmid: 100, status: 'running' };
+  it('blocks a guest Proxmox still reports', () => {
+    expect(hostRemoveBlocked(guest, true)).toBe(errorText('host_in_proxmox'));
+    expect(hostRemoveBlocked({ ...guest, status: 'stopped' }, true)).not.toBeNull();
+  });
+  it('allows other hosts', () => {
+    expect(hostRemoveBlocked(guest, false)).toBeNull();
+    expect(hostRemoveBlocked({ node: null, vmid: null, status: 'unknown' }, true)).toBeNull();
+    expect(hostRemoveBlocked({ ...guest, status: 'removed' }, true)).toBeNull();
   });
 });
 

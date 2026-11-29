@@ -151,6 +151,17 @@ impl History {
             .unwrap_or_default()
     }
 
+    /// Forgets every point of `origin`; the other origin's points stay.
+    pub fn clear_origin(&self, origin: Origin) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for pair in map.values_mut() {
+            match origin {
+                Origin::Collector => pair.collector = Ring::new(),
+                Origin::Proxmox => pair.proxmox = Ring::new(),
+            }
+        }
+    }
+
     /// Drops every key not in `hosts` or `sources`.
     pub fn retain_inventory(&self, hosts: &HashSet<HostId>, sources: &HashSet<SourceId>) {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,5 +325,17 @@ mod tests {
         h.retain_inventory(&HashSet::from([HostId("h".into())]), &HashSet::new());
         assert_eq!(h.series(&k(), 0, 2).len(), 1);
         assert!(h.series(&SeriesKey::Source(SourceId(7)), 0, 2).is_empty());
+    }
+
+    #[test]
+    fn clear_origin_drops_only_that_origin() {
+        let h = History::new();
+        h.record(k(), Origin::Proxmox, 100_000, 9.0, 9.0);
+        h.record(k(), Origin::Collector, 100_000, 1.0, 1.0);
+        h.clear_origin(Origin::Proxmox);
+        let (o, p) = h.series_with_origin(&k(), 0, 110_000).unwrap();
+        assert_eq!((o, p[0].cpu_pct), (Origin::Collector, 1.0));
+        h.clear_origin(Origin::Collector);
+        assert!(h.series_with_origin(&k(), 0, 110_000).is_none());
     }
 }

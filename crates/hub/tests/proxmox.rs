@@ -2,7 +2,7 @@
 //! API; the hub router is driven in-process with an admin session.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +46,8 @@ struct PveState {
     body: Arc<Mutex<String>>,
     status: Arc<Mutex<u16>>,
     hits: Arc<AtomicUsize>,
+    /// Milliseconds the resources endpoint waits before answering.
+    delay_ms: Arc<AtomicU64>,
 }
 
 async fn resources(
@@ -62,6 +64,10 @@ async fn resources(
     }
     if q.get("type").map(String::as_str) != Some("vm") {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let delay = s.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     let code = *s.status.lock().unwrap();
     if code != 200 {
@@ -96,6 +102,7 @@ async fn start_pve() -> Pve {
         body: Arc::new(Mutex::new(FIXTURE.to_string())),
         status: Arc::new(Mutex::new(200)),
         hits: Arc::new(AtomicUsize::new(0)),
+        delay_ms: Arc::new(AtomicU64::new(0)),
     };
     let app = Router::new()
         .route("/api2/json/cluster/resources", get(resources))
@@ -747,4 +754,184 @@ async fn test_endpoint() {
     // Still nothing written.
     assert_eq!(hub.setting("proxmox").unwrap(), stored);
     assert!(hub.setting("proxmox_status").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Remove host and disconnect
+
+impl Hub {
+    fn host(&self, name: &str) -> loghub_hub::store::HostRow {
+        self.state
+            .store
+            .list_hosts()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.name == name)
+            .unwrap_or_else(|| panic!("no host {name}"))
+    }
+
+    async fn remove_host(&self, id: &loghub_hub::store::HostId) -> Resp {
+        self.api(Method::DELETE, &format!("/api/v1/hosts/{}", id.0), None)
+            .await
+    }
+
+    async fn disconnect(&self) -> Resp {
+        self.api(Method::DELETE, "/api/v1/settings/proxmox", None)
+            .await
+    }
+}
+
+fn inventory_events(rx: &mut tokio::sync::broadcast::Receiver<LiveEvent>) -> usize {
+    let mut n = 0;
+    while let Ok(ev) = rx.try_recv() {
+        n += usize::from(matches!(ev, LiveEvent::InventoryChanged));
+    }
+    n
+}
+
+#[tokio::test]
+async fn remove_host_refused_while_proxmox_lists_it() {
+    let pve = start_pve().await;
+    let hub = start_hub();
+    hub.configure(&pve, SECRET).await;
+    let mut last = None;
+    poller::poll_once(&hub.state, &mut last).await;
+
+    // Running and stopped guests are both listed.
+    for name in ["docker-main", "win-test"] {
+        let r = hub.remove_host(&hub.host(name).id).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+        assert_eq!(r.json, json!({"error": "host_in_proxmox"}));
+    }
+    assert_eq!(hub.state.store.list_hosts().unwrap().len(), 3);
+
+    // Deleted in Proxmox: the host shows as removed and may go.
+    let mut body: Value = serde_json::from_str(FIXTURE).unwrap();
+    body["data"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|g| g["vmid"] != 203);
+    *pve.st.body.lock().unwrap() = body.to_string();
+    poller::poll_once(&hub.state, &mut last).await;
+    let r = hub.remove_host(&hub.host("nginx-proxy").id).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(hub.state.store.list_hosts().unwrap().len(), 2);
+
+    // A stored config that does not parse counts as no Proxmox.
+    hub.state
+        .store
+        .set_setting("proxmox", &json!({"garbage": true}))
+        .unwrap();
+    let r = hub.remove_host(&hub.host("docker-main").id).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+}
+
+#[tokio::test]
+async fn disconnect_clears_settings_and_proxmox_only_hosts() {
+    let pve = start_pve().await;
+    let hub = start_hub();
+    hub.configure(&pve, SECRET).await;
+    let mut last = None;
+    poller::poll_once(&hub.state, &mut last).await;
+    assert!(hub.setting("proxmox_status").is_some());
+    let kept = hub.host("docker-main");
+    hub.state
+        .store
+        .create_collector(&kept.id, &[3; 32])
+        .unwrap();
+    let standalone = hub.state.store.create_standalone_host("plain").unwrap();
+    let history_key = loghub_hub::history::SeriesKey::Host(kept.id.clone());
+    hub.state
+        .history
+        .record(history_key.clone(), Origin::Proxmox, 1, 5.0, 5.0);
+    let mut rx = hub.state.live.subscribe();
+
+    let r = hub.disconnect().await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json, json!({"hosts_removed": 2, "hosts_detached": 1}));
+    assert!(hub.setting("proxmox").is_none());
+    assert!(hub.setting("proxmox_status").is_none());
+    assert_eq!(inventory_events(&mut rx), 1);
+    assert!(hub.state.history.series(&history_key, 0, 2).is_empty());
+
+    let hosts = hub.state.store.list_hosts().unwrap();
+    assert_eq!(hosts.len(), 2);
+    let now = hub.host("docker-main");
+    assert_eq!(now.id, kept.id);
+    assert_eq!(
+        (now.kind.as_str(), now.status.as_str(), now.proxmox_vmid),
+        ("standalone", "unknown", None)
+    );
+    assert!(hosts.iter().any(|h| h.id == standalone));
+    let latest = hub.state.store.latest_metrics().unwrap();
+    assert!(latest.hosts.is_empty(), "{latest:?}");
+
+    // GET shows an unconfigured Proxmox.
+    let r = hub.api(Method::GET, "/api/v1/settings/proxmox", None).await;
+    assert_eq!(r.json["base_url"], Value::Null);
+    assert_eq!(r.json["status"], Value::Null);
+    // The poller has nothing to poll.
+    let hits = pve.st.hits.load(Ordering::SeqCst);
+    poller::poll_once(&hub.state, &mut last).await;
+    assert_eq!(pve.st.hits.load(Ordering::SeqCst), hits);
+}
+
+#[tokio::test]
+async fn disconnect_discards_poll_in_flight() {
+    let pve = start_pve().await;
+    let hub = start_hub();
+    hub.configure(&pve, SECRET).await;
+    pve.st.delay_ms.store(600, Ordering::SeqCst);
+    let state = hub.state.clone();
+    let poll = tokio::spawn(async move {
+        let mut last = None;
+        poller::poll_once(&state, &mut last).await;
+    });
+    wait_for(|| pve.st.hits.load(Ordering::SeqCst) == 1).await;
+
+    let r = hub.disconnect().await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    poll.await.unwrap();
+    assert!(hub.state.store.list_hosts().unwrap().is_empty());
+    assert!(hub.setting("proxmox_status").is_none());
+    assert!(hub.state.store.latest_metrics().unwrap().hosts.is_empty());
+}
+
+#[tokio::test]
+async fn reconnect_after_disconnect_publishes_inventory() {
+    let pve = start_pve().await;
+    let hub = start_hub();
+    hub.configure(&pve, SECRET).await;
+    let mut last = None;
+    poller::poll_once(&hub.state, &mut last).await;
+    assert_eq!(hub.disconnect().await.status, StatusCode::OK);
+    assert!(hub.state.store.list_hosts().unwrap().is_empty());
+
+    // The same inventory as before: `last` alone would call it unchanged.
+    hub.configure(&pve, SECRET).await;
+    let mut rx = hub.state.live.subscribe();
+    poller::poll_once(&hub.state, &mut last).await;
+    assert_eq!(hub.state.store.list_hosts().unwrap().len(), 3);
+    assert_eq!(inventory_events(&mut rx), 1);
+}
+
+#[tokio::test]
+async fn disconnect_requires_csrf_and_is_idempotent() {
+    let hub = start_hub();
+    let r = hub
+        .call(Method::DELETE, "/api/v1/settings/proxmox", None, false)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let res = Req::new(Method::DELETE, "/api/v1/settings/proxmox")
+        .no_ip()
+        .send(&hub.app)
+        .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+
+    // Nothing configured: still 200 with zeros, twice.
+    for _ in 0..2 {
+        let r = hub.disconnect().await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.json, json!({"hosts_removed": 0, "hosts_detached": 0}));
+    }
 }

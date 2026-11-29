@@ -95,6 +95,10 @@ export interface ProxmoxSettings {
   /** Outcome of the last poll; null before the first one. */
   status: ProxmoxStatus | null;
 }
+export interface ProxmoxDisconnectResult {
+  hosts_removed: number;
+  hosts_detached: number;
+}
 export interface ProxmoxTestResult {
   ok: boolean;
   fingerprint_seen: string | null;

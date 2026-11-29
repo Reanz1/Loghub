@@ -23,9 +23,12 @@ use utoipa::ToSchema;
 
 use super::openapi::ErrorBody;
 use crate::auth::{JsonBody, error, internal_in};
-use crate::proxmox::{CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING, client::ProxmoxClient};
+use crate::ingest::LiveEvent;
+use crate::proxmox::{
+    CONFIG_SETTING, ProxmoxConfig, STATUS_SETTING, client::ProxmoxClient, poller,
+};
 use crate::state::AppState;
-use crate::store;
+use crate::store::{self, Origin};
 
 const MAX_URL_BYTES: usize = 512;
 const MAX_TOKEN_ID_BYTES: usize = 128;
@@ -35,7 +38,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/api/v1/settings/proxmox",
-            get(get_proxmox).put(put_proxmox),
+            get(get_proxmox).put(put_proxmox).delete(delete_proxmox),
         )
         .route("/api/v1/settings/proxmox/test", post(test_proxmox))
         .route(
@@ -227,6 +230,30 @@ async fn put_proxmox(
         "proxmox settings saved"
     );
     Ok(Json(view_with_status(&st, Some(&cfg)).await?).into_response())
+}
+
+/// Forgets the Proxmox connection: deletes the settings, the guest hosts
+/// without a collector and every Proxmox metric. Guests with a collector
+/// stay as standalone hosts. Safe to repeat.
+async fn delete_proxmox(State(st): State<AppState>) -> Result<Response, Response> {
+    let out = {
+        // Waits for a poll that is applying its result, and keeps the next
+        // one from applying a result fetched with the old settings.
+        let _guard = poller::APPLY_LOCK.lock().await;
+        store::blocking(st.store.clone(), |s| {
+            s.disconnect_proxmox(&[CONFIG_SETTING, STATUS_SETTING])
+        })
+        .await
+        .map_err(internal)?
+    };
+    st.history.clear_origin(Origin::Proxmox);
+    st.publish(LiveEvent::InventoryChanged);
+    tracing::info!(
+        removed = out.hosts_removed,
+        detached = out.hosts_detached,
+        "proxmox disconnected"
+    );
+    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize)]
