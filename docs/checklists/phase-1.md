@@ -101,8 +101,8 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
       it, and `systemctl status loghub-collector` shows `status=3`; the unit
       does not restart it.
 - [ ] Docker mode: `docker logs loghub-collector` shows the rejection. With
-      `restart: on-failure:5` the container is retried five times, then
-      `docker ps -a` shows it `Exited (3)` and it stays stopped.
+      `restart: unless-stopped` Docker retries it about once a minute;
+      `docker ps -a` shows `Restarting (3)`.
 
 ## 9. Look and security settings
 

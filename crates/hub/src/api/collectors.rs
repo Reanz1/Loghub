@@ -144,8 +144,9 @@ fn compose_snippet(hub_url: &str, token: &str, fingerprint: &str) -> String {
   loghub-collector:
     image: docker.io/randomsi/loghub-collector:latest
     container_name: loghub-collector
-    # A rejected token exits 3; stop retrying after five attempts.
-    restart: on-failure:5
+    # Come back after a reboot or Docker restart. A rejected token (exit 3)
+    # is retried about once a minute: stop the container then.
+    restart: unless-stopped
     environment:
       LOGHUB_HUB_URL: \"{hub_url}\"
       LOGHUB_TOKEN: \"{token}\"

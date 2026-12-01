@@ -767,7 +767,7 @@ async fn enrol_returns_token_once() {
     for want in [
         "loghub-collector:",
         "image: docker.io/randomsi/loghub-collector:latest",
-        "restart: on-failure:5",
+        "restart: unless-stopped",
         "LOGHUB_HUB_URL: \"wss://192.0.2.10:8443\"",
         &format!("LOGHUB_TOKEN: \"{token}\""),
         &format!("LOGHUB_FINGERPRINT: \"{fp}\""),
@@ -783,7 +783,7 @@ async fn enrol_returns_token_once() {
     ] {
         assert!(compose.contains(want), "missing {want:?} in\n{compose}");
     }
-    assert!(!compose.contains("unless-stopped"), "{compose}");
+    assert!(!compose.contains("on-failure"), "{compose}");
     let host_id = r.json["host_id"].as_str().unwrap().to_string();
     let collector_id = r.json["collector_id"].as_str().unwrap().to_string();
     let hosts = hub.store().list_hosts().unwrap();
