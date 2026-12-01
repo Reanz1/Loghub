@@ -1189,7 +1189,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loghub-collector"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bollard",
  "clap",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "loghub-hub"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "axum",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "loghub-mask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "loghub-proto",
  "regex",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "loghub-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "loghub-tls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rcgen",
  "rustls",
