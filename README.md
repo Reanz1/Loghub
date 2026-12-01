@@ -85,8 +85,9 @@ in.
 
 Check a config without running: `loghub-collector check [--config PATH]`.
 Exit codes: 0 clean, 1 runtime failure, 2 bad usage or config, 3 hub rejected
-the token. The systemd unit does not restart on 2 or 3; the container uses
-`restart: on-failure:5`, so a rejected collector stops after five tries.
+the token. The systemd unit does not restart on 2 or 3. The container uses
+`restart: unless-stopped`, so it comes back after a reboot or Docker restart;
+a rejected collector is retried about once a minute until you stop it.
 
 ## API
 
