@@ -914,6 +914,289 @@ async fn collectors_api_requires_session_and_csrf() {
     assert!(hub.store().list_collectors().unwrap().is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// Listen-mode enrolment and editing
+
+const FP_B: &str = "sha256:abababababababababababababababababababababababababababababababab";
+
+impl Hub {
+    async fn enrol_listen(&self, name: &str, address: &str) -> Resp {
+        self.api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": name, "address": address})),
+        )
+        .await
+    }
+
+    async fn patch(&self, id: &str, body: Value) -> Resp {
+        self.api(
+            Method::PATCH,
+            &format!("/api/v1/collectors/{id}"),
+            Some(body),
+        )
+        .await
+    }
+
+    fn row(&self, id: &str) -> store::CollectorRow {
+        self.store()
+            .list_collectors()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id.0 == id)
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_listen_mode_returns_listen_commands() {
+    let hub = start_hub().await;
+    let r = hub.enrol_listen("n", "192.0.2.50").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(r.json["mode"], "listen");
+    assert_eq!(r.json["address"], "192.0.2.50:8444");
+    assert_eq!(r.json["allow_from"], "192.0.2.10");
+    let token = r.json["token"].as_str().unwrap();
+    let fp = hub.pin.to_string();
+    assert_eq!(
+        r.json["commands"]["systemd"],
+        format!(
+            "sudo ./install.sh --listen 0.0.0.0:8444 --allow-from 192.0.2.10 --token {token} --fingerprint {fp}"
+        )
+    );
+    assert_eq!(
+        r.json["commands"]["openrc"],
+        format!(
+            "./install.sh --init openrc --listen 0.0.0.0:8444 --allow-from 192.0.2.10 --token {token} --fingerprint {fp}"
+        )
+    );
+    let compose = r.json["commands"]["docker_compose"].as_str().unwrap();
+    assert!(compose.contains("LOGHUB_MODE: \"listen\""), "{compose}");
+    assert!(compose.contains("\"8444:8444\""), "{compose}");
+    assert!(!compose.contains("LOGHUB_HUB_URL"), "{compose}");
+    let id = r.json["collector_id"].as_str().unwrap();
+    assert_eq!(hub.row(id).dial_addr.as_deref(), Some("192.0.2.50:8444"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_rejects_bad_address() {
+    let hub = start_hub().await;
+    let r = hub.enrol_listen("n", "a b").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "bad_address"}));
+    assert!(hub.store().list_collectors().unwrap().is_empty());
+    assert!(hub.store().list_hosts().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_rejects_a_used_address() {
+    let hub = start_hub().await;
+    let r = hub.enrol_listen("one", "192.0.2.50").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let r = hub.enrol_listen("two", "192.0.2.50:8444").await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "address_in_use"}));
+    assert_eq!(hub.store().list_collectors().unwrap().len(), 1);
+    assert_eq!(hub.store().list_hosts().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_with_peer_fingerprint_stores_it() {
+    let hub = start_hub().await;
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "n", "address": "192.0.2.50", "peer_fingerprint": FP_B})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let id = r.json["collector_id"].as_str().unwrap();
+    assert_eq!(
+        hub.row(id).peer_fingerprint,
+        Some(FP_B.parse::<Fingerprint>().unwrap())
+    );
+    // An empty string counts as absent.
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "m", "address": "192.0.2.51", "peer_fingerprint": " "})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let id = r.json["collector_id"].as_str().unwrap();
+    assert!(hub.row(id).peer_fingerprint.is_none());
+    let before = hub.store().list_collectors().unwrap().len();
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(
+                json!({"new_host_name": "k", "address": "192.0.2.52", "peer_fingerprint": "nope"}),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "bad_fingerprint"}));
+    assert_eq!(hub.store().list_collectors().unwrap().len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrol_without_address_is_unchanged() {
+    let hub = start_hub().await;
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "n"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(r.json["mode"], "dial");
+    assert!(r.json["address"].is_null());
+    assert!(r.json["allow_from"].is_null());
+    let token = r.json["token"].as_str().unwrap();
+    let fp = hub.pin.to_string();
+    assert_eq!(
+        r.json["commands"]["systemd"],
+        format!(
+            "sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token {token} --fingerprint {fp}"
+        )
+    );
+    assert_eq!(
+        r.json["commands"]["openrc"],
+        format!(
+            "./install.sh --init openrc --hub-url wss://192.0.2.10:8443 --token {token} --fingerprint {fp}"
+        )
+    );
+    assert!(
+        r.json["commands"]["docker_compose"]
+            .as_str()
+            .unwrap()
+            .contains("LOGHUB_HUB_URL: \"wss://192.0.2.10:8443\"")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_shows_mode_address_and_link() {
+    let hub = start_hub().await;
+    let d = hub.enrol().await;
+    let r = hub.enrol_listen("l", "192.0.2.50").await;
+    let lid = r.json["collector_id"].as_str().unwrap().to_string();
+    hub.store()
+        .set_collector_link(
+            &CollectorId(lid.clone()),
+            Some("192.0.2.50:8444"),
+            Some(&FP_B.parse().unwrap()),
+        )
+        .unwrap();
+    let list = hub.api(Method::GET, "/api/v1/collectors", None).await;
+    let items = list.json["collectors"].as_array().unwrap();
+    let dial = items
+        .iter()
+        .find(|c| c["id"] == d.collector.0.as_str())
+        .unwrap();
+    assert_eq!(dial["mode"], "dial");
+    assert!(dial["address"].is_null());
+    assert!(dial["peer_fingerprint"].is_null());
+    assert!(dial["link"].is_null());
+    let l = items.iter().find(|c| c["id"] == lid.as_str()).unwrap();
+    assert_eq!(l["mode"], "listen");
+    assert_eq!(l["address"], "192.0.2.50:8444");
+    assert_eq!(l["peer_fingerprint"], FP_B);
+    assert_eq!(l["link"]["state"], "connecting");
+    assert!(l["link"]["since_ms"].is_i64());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_changes_the_address() {
+    let hub = start_hub().await;
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "n", "address": "192.0.2.50", "peer_fingerprint": FP_B})),
+        )
+        .await;
+    let id = r.json["collector_id"].as_str().unwrap();
+    let r = hub.patch(id, json!({"address": "192.0.2.60:9000"})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    let row = hub.row(id);
+    assert_eq!(row.dial_addr.as_deref(), Some("192.0.2.60:9000"));
+    assert!(row.peer_fingerprint.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_null_address_switches_to_dial() {
+    let hub = start_hub().await;
+    let r = hub.enrol_listen("n", "192.0.2.50").await;
+    let id = r.json["collector_id"].as_str().unwrap();
+    let r = hub.patch(id, json!({"address": null})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert!(hub.row(id).dial_addr.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_forget_fingerprint_clears_the_pin() {
+    let hub = start_hub().await;
+    let r = hub
+        .api(
+            Method::POST,
+            "/api/v1/collectors",
+            Some(json!({"new_host_name": "n", "address": "192.0.2.50", "peer_fingerprint": FP_B})),
+        )
+        .await;
+    let id = r.json["collector_id"].as_str().unwrap();
+    let r = hub.patch(id, json!({"forget_fingerprint": true})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    let row = hub.row(id);
+    assert!(row.peer_fingerprint.is_none());
+    assert_eq!(row.dial_addr.as_deref(), Some("192.0.2.50:8444"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_errors() {
+    let hub = start_hub().await;
+    let a = hub.enrol_listen("a", "192.0.2.50").await;
+    let b = hub.enrol_listen("b", "192.0.2.51").await;
+    let bid = b.json["collector_id"].as_str().unwrap();
+    let r = hub.patch("nope", json!({"address": "192.0.2.60"})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "not_found"}));
+    let r = hub.patch(bid, json!({"address": "a b"})).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "bad_address"}));
+    let r = hub.patch(bid, json!({"address": "192.0.2.50"})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "address_in_use"}));
+    assert_eq!(hub.row(bid).dial_addr.as_deref(), Some("192.0.2.51:8444"));
+    let r = hub.patch(bid, json!({})).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    assert_eq!(r.json, json!({"error": "bad_request"}));
+    drop(a);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_needs_session_and_csrf() {
+    let hub = start_hub().await;
+    let r = hub.enrol_listen("n", "192.0.2.50").await;
+    let id = r.json["collector_id"].as_str().unwrap();
+    let uri = format!("/api/v1/collectors/{id}");
+    let body = json!({"address": null});
+    let r = hub
+        .api_with(Method::PATCH, &uri, Some(body.clone()), false, None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = Req::new(Method::PATCH, &uri)
+        .body(Some(body))
+        .cookie(&hub.cookie)
+        .send(&hub.app)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(hub.row(id).dial_addr.as_deref(), Some("192.0.2.50:8444"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hub_url_precedence() {
     let hub = start_hub().await;

@@ -1,0 +1,42 @@
+# Loghub collector in Docker, listen mode: the hub connects to the collector.
+# Configuration is environment only; the hub's "Add a collector" dialog prints
+# this file with the LOGHUB_* values filled in. For dial mode (the collector
+# connects to the hub) see compose.yaml.
+services:
+  loghub-collector:
+    image: docker.io/randomsi/loghub-collector:latest
+    container_name: loghub-collector
+    # Come back after a reboot or Docker restart.
+    restart: unless-stopped
+    environment:
+      LOGHUB_MODE: "listen"
+      LOGHUB_LISTEN: "0.0.0.0:8444"
+      # Only this address may connect: the hub's. Rootless engines hide the
+      # caller's address, so leave LOGHUB_ALLOW_FROM empty there or use host
+      # networking.
+      LOGHUB_ALLOW_FROM: "192.0.2.10"
+      LOGHUB_TOKEN: "lhc_replace_me"
+      LOGHUB_FINGERPRINT: "sha256:replace-with-64-hex-characters"
+    ports:
+      - "8444:8444"
+    volumes:
+      # `:ro` does not make the Docker API read-only: anything that reaches
+      # the socket can control Docker. The read-only guarantee is the
+      # collector's code, which only lists containers and reads logs and
+      # stats. For defence in depth, put a socket proxy that allows only
+      # read endpoints in front and set DOCKER_HOST (tcp://...) to it.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Only /var/log/*-updates.log is read: one box per OS update log.
+      - /var/log:/var/log:ro
+      - collector-state:/var/lib/loghub-collector
+    # The collector runs as UID 10001 and needs the group of the Docker socket.
+    group_add:
+      # replace with: getent group docker | cut -d: -f3
+      - "<DOCKER_GID>"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  collector-state:
