@@ -9,7 +9,7 @@
   import Gauge from './Gauge.svelte';
   import LogList from './LogList.svelte';
   import { apiFetch } from '../lib/api';
-  import { errorCount, kindLabel, sourceStale, stockFor, unavailableText } from '../lib/board';
+  import { errorCount, isUpdatesLog, kindLabel, sourceStale, sourceTag, stockFor, unavailableText } from '../lib/board';
   import { done, fold, release, unfold, type PanelId } from '../lib/fold';
   import { boxCrinkle, crinkleUrl, packetVars } from '../lib/paper';
   import { time } from '../lib/format';
@@ -32,7 +32,10 @@
   let follow = $state(true);
   let older = $state<'idle' | 'loading' | 'done' | 'error'>('idle');
   const skipped = $derived(dashboard.skippedBySource.get(source.id) ?? 0);
-  const stock = $derived(stockFor(source.stack));
+  const stock = $derived(stockFor(sourceTag(source)));
+  const updates = $derived(isUpdatesLog(source));
+  const tag = $derived(sourceTag(source));
+  const stateText = $derived(updates ? 'update log' : source.state);
   const stale = $derived(sourceStale(host, source));
   const titleId = $derived(`sheet-title-${source.id}`);
   // The same creases as the box on the board (its outside), and the sheet's
@@ -198,14 +201,16 @@
         <span class="leaflet leaflet-title">
           <span class="leaflet-name">{source.name}</span>
           <span class="leaflet-meta">
-            {#if source.stack}<span class="tag">{source.stack}</span>{/if}
-            <span>{source.state}</span>
+            {#if tag}<span class="tag">{tag}</span>{/if}
+            <span>{stateText}</span>
           </span>
         </span>
       {:else if id === 'r1'}
         <span class="leaflet leaflet-meters">
-          <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" {stale} />
-          <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" {stale} />
+          {#if !updates}
+            <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" {stale} />
+            <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" {stale} />
+          {/if}
           <span class="flap-print">{host.name}, {kindLabel(host)}</span>
         </span>
       {:else if id === 'r2'}
@@ -285,15 +290,17 @@
         <div class="sheet-id">
           <h2 id={titleId} class="sheet-title">{source.name}</h2>
           <p class="sheet-meta">
-            {#if source.stack}<span class="tag">{source.stack}</span>{/if}
-            <span>{source.state}</span>
+            {#if tag}<span class="tag">{tag}</span>{/if}
+            <span>{stateText}</span>
             <span>in {host.name}, {kindLabel(host)}</span>
           </p>
         </div>
-        <div class="sheet-meters">
-          <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" {stale} />
-          <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" {stale} />
-        </div>
+        {#if !updates}
+          <div class="sheet-meters">
+            <Gauge label="CPU" value={source.metrics?.cpu_pct} size="large" {stale} />
+            <Gauge label="RAM" value={source.metrics?.mem_pct} size="large" {stale} />
+          </div>
+        {/if}
         <div class="sheet-actions">
           {#if source.logs_available}
             <button type="button" class="btn btn-toggle" aria-pressed={follow} onclick={() => (follow = !follow)}>

@@ -9,6 +9,11 @@ export function time(ts_ms: number): string {
   return new Date(ts_ms).toLocaleTimeString([], { hour12: false });
 }
 
+/** Date and time, short: for when an update log last wrote. */
+export function dateTime(ts_ms: number): string {
+  return new Date(ts_ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short', hour12: false });
+}
+
 export function ago(ts_ms: number | null, now = Date.now()): string {
   if (ts_ms == null) return 'never';
   const s = Math.max(0, Math.round((now - ts_ms) / 1000));

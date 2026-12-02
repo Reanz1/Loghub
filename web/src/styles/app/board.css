@@ -315,6 +315,13 @@
   grid-template-columns: 1fr 1fr;
   gap: 4px 16px;
 }
+/* An update log has no CPU or RAM: the meters row says when it last wrote. */
+.fbox-meters.fbox-when {
+  display: block;
+  font-size: var(--fs-small);
+  font-weight: 600;
+  color: var(--muted);
+}
 .fbox-log {
   display: flex;
   flex-direction: column;

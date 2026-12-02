@@ -69,8 +69,52 @@ fn item(name: impl Into<String>, status: Status, detail: impl Into<String>) -> I
 pub async fn run(cfg: &Config) -> Report {
     let mut checks = vec![item("config", Status::Ok, "valid")];
     docker_checks(cfg, &mut checks).await;
+    checks.push(updates_check(cfg));
     checks.push(hub_check(cfg).await);
     Report::new(checks)
+}
+
+/// Which update logs (`/var/log/*-updates.log`) would get a box. Never fails:
+/// a host without them is normal.
+fn updates_check(cfg: &Config) -> Item {
+    let dir = std::path::Path::new(crate::files::UPDATES_DIR);
+    if !crate::files::allowed(&cfg.allow, dir) {
+        return item(
+            "updates",
+            Status::Warn,
+            format!(
+                "{} is not in allow; update logs are not read",
+                dir.display()
+            ),
+        );
+    }
+    let found = crate::files::scan(dir);
+    if found.is_empty() {
+        return item(
+            "updates",
+            Status::Ok,
+            format!("no {}/*-updates.log yet", dir.display()),
+        );
+    }
+    let unreadable: Vec<String> = found
+        .iter()
+        .filter(|p| std::fs::File::open(p).is_err())
+        .map(|p| p.display().to_string())
+        .collect();
+    if unreadable.is_empty() {
+        let names: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+        item(
+            "updates",
+            Status::Ok,
+            format!("following {}", names.join(", ")),
+        )
+    } else {
+        item(
+            "updates",
+            Status::Warn,
+            format!("cannot read {}", unreadable.join(", ")),
+        )
+    }
 }
 
 /// Runs one Docker call under `STEP_TIMEOUT`. On error or timeout pushes a

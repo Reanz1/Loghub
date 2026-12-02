@@ -16,6 +16,10 @@ Working now:
 - Collector for Docker containers (logs, CPU, RAM), installable with systemd,
   OpenRC or as a container. On a host without Docker it sends host CPU and
   RAM only.
+- OS update logs: each `/var/log/<os>-updates.log` (for example from a cron
+  job running `apk upgrade >> /var/log/alpine-updates.log 2>&1`) gets its own
+  box, always first on its host. apt's `E:` and `W:` lines count as errors and
+  warnings.
 - Masking of secrets before storage; selectable encryption strength.
 - Papercraft and Minimal looks.
 
@@ -123,6 +127,12 @@ starts at boot and restarts 5 s after a crash. Without Docker on the host,
 after installing Docker, re-run `install.sh` to add the `docker` group.
 The log file is not rotated; it stays small (connects, reconnects, warnings),
 but add a `logrotate` rule with `copytruncate` if you keep hosts for years.
+
+Update logs: the collector follows every `/var/log/*-updates.log` (checked
+every 30 s, read every 2 s; rotated copies like `.log.1` are skipped). The
+file must be readable by the `loghub-collector` user; a file written by a root
+cron job with `>>` usually is (mode 0644). If not, the box says "permission
+denied". The container collector reads them through its `/var/log` mount.
 
 Docker:
 
