@@ -979,6 +979,27 @@ async fn enrol_listen_mode_returns_listen_commands() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn enrol_listen_mode_on_ipv6_listens_on_any_ipv6() {
+    let hub = start_hub().await;
+    // The hub URL host is IPv4: no --allow-from for an IPv6 address.
+    let r = hub.enrol_listen("n", "2001:db8::50").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(r.json["address"], "[2001:db8::50]:8444");
+    assert!(r.json["allow_from"].is_null());
+    let token = r.json["token"].as_str().unwrap();
+    let fp = hub.pin.to_string();
+    assert_eq!(
+        r.json["commands"]["systemd"],
+        format!("sudo ./install.sh --listen [::]:8444 --token {token} --fingerprint {fp}")
+    );
+    let compose = r.json["commands"]["docker_compose"].as_str().unwrap();
+    assert!(
+        compose.contains("LOGHUB_LISTEN: \"[::]:8444\""),
+        "{compose}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn enrol_rejects_bad_address() {
     let hub = start_hub().await;
     let r = hub.enrol_listen("n", "a b").await;

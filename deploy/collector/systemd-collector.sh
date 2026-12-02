@@ -142,11 +142,16 @@ do_install() {
   old_token="$(conf_get token)"
   old_mode="$(conf_get mode)"
   old_listen="$(conf_get listen)"
-  old_hub_ip="$(sed -n 's/^allow_from = \["\([^"]*\)".*/\1/p' "$CONF" 2>/dev/null | head -n 1)"
-  def_host="" def_port=8443 def_dir=1 def_lport=8444
+  # The whole allow_from list, space-separated; dropped if it holds anything but IPs.
+  old_allow="$(sed -n 's/^allow_from = \[\(.*\)\]$/\1/p' "$CONF" 2>/dev/null | head -n 1 | tr -d '",' | tr -s ' ')"
+  old_allow="${old_allow# }"; old_allow="${old_allow% }"
+  case "$(printf '%s' "$old_allow" | tr -d ' ')" in *[!0-9A-Fa-f.:]*) old_allow="" ;; esac
+  old_hub_ip="${old_allow%% *}"
+  def_host="" def_port=8443 def_dir=1 def_lport=8444 old_lhost=""
   if [ "$old_mode" = listen ]; then
     def_dir=2
     case "${old_listen##*:}" in ''|*[!0-9]*) ;; *) def_lport="${old_listen##*:}" ;; esac
+    old_lhost="${old_listen%:*}"
   fi
   if [ -n "$old_url" ]; then
     _hp="${old_url#wss://}"; _hp="${_hp%%/*}"
@@ -177,12 +182,28 @@ do_install() {
       valid_port "$port" && break
       say "  enter a number from 1 to 65535"
     done
+    case "$old_allow" in
+      *' '*) say "  allowed now: $old_allow (Enter keeps all of them; a new IP replaces them)" ;;
+    esac
     while :; do
       ask "Hub IP address (only this address may connect)" "$old_hub_ip"
-      hub_ip="$ans"
+      hub_ip="${ans#[}"; hub_ip="${hub_ip%]}"
       valid_ip "$hub_ip" && break
-      say "  enter an IP address, for example 192.0.2.10"
+      say "  enter an IP address, for example 192.0.2.10 or 2001:db8::10"
     done
+    # Update: Enter keeps the whole allow_from list and the listen address.
+    if [ -n "$old_hub_ip" ] && [ "$hub_ip" = "$old_hub_ip" ]; then
+      allow_list="$old_allow" allow_kept=1
+    else
+      allow_list="$hub_ip" allow_kept=0
+    fi
+    lhost="$old_lhost" listen_kept=1
+    case "$hub_ip" in *:*) hub_v6=1 ;; *) hub_v6=0 ;; esac
+    if [ -z "$lhost" ] || { [ "$hub_v6" -eq 1 ] && [ "$lhost" = 0.0.0.0 ]; }; then
+      listen_kept=0
+      if [ "$hub_v6" -eq 1 ]; then lhost='[::]'; else lhost=0.0.0.0; fi
+    fi
+    listen="$lhost:$port"
   else
     while :; do
       ask "Hub address: IP or hostname (a wss://host:port URL works too)" "$def_host"
@@ -243,8 +264,9 @@ do_install() {
   say "Summary"
   if [ "$listen_mode" -eq 1 ]; then
     say "  mode:         the hub connects to this host"
-    say "  listen:       0.0.0.0:$port"
-    say "  allowed from: $hub_ip"
+    kept=" (kept from the current config)"
+    say "  listen:       $listen$([ "$listen_kept" -eq 1 ] && printf '%s' "$kept")"
+    say "  allowed from: $allow_list$([ "$allow_kept" -eq 1 ] && printf '%s' "$kept")"
   else
     say "  hub:          $hub_url"
   fi
@@ -265,7 +287,8 @@ do_install() {
   (umask 077 && printf '%s\n' "$token" >"$tmp/token")
   set -- --init "$INIT" --binary "$tmp/loghub-collector" --token-file "$tmp/token" --fingerprint "$fp"
   if [ "$listen_mode" -eq 1 ]; then
-    set -- "$@" --listen "0.0.0.0:$port" --allow-from "$hub_ip"
+    set -- "$@" --listen "$listen"
+    for ip in $allow_list; do set -- "$@" --allow-from "$ip"; done
   else
     set -- "$@" --hub-url "$hub_url"
   fi
@@ -283,6 +306,7 @@ do_install() {
   say ""
   if [ "$start" -eq 1 ] && [ "$listen_mode" -eq 1 ]; then
     say "Done. The hub connects to this host within about half a minute."
+    say "Check that Settings -> Sources shows this collector as \"hub -> <address>\"."
     show_cert_fingerprint
     say "Logs: $LOGS_HINT"
   elif [ "$start" -eq 1 ]; then

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::net::{IpAddr, Ipv4Addr};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -185,6 +186,7 @@ volumes:
 /// The listen-mode snippet: the same service as
 /// `deploy/collector/compose.listen.yaml` with this enrolment's values.
 fn compose_listen_snippet(
+    listen: &str,
     port: &str,
     allow_from: Option<&str>,
     token: &str,
@@ -200,7 +202,7 @@ fn compose_listen_snippet(
     restart: unless-stopped
     environment:
       LOGHUB_MODE: \"listen\"
-      LOGHUB_LISTEN: \"0.0.0.0:{port}\"
+      LOGHUB_LISTEN: \"{listen}\"
       # Only this address may connect: the hub's. Rootless engines hide the
       # caller's address, so leave LOGHUB_ALLOW_FROM empty there or use host
       # networking.
@@ -234,14 +236,37 @@ volumes:
     )
 }
 
-/// The hub's host when it is an IP literal (IPv6 without brackets): the
-/// address a listen-mode collector should accept.
-fn allow_from(hub_url: &str) -> Option<String> {
-    match Url::parse(hub_url).ok()?.host()? {
-        Host::Ipv4(a) => Some(a.to_string()),
-        Host::Ipv6(a) => Some(a.to_string()),
-        Host::Domain(_) => None,
-    }
+/// The hub's host when it is an IP literal: the address a listen-mode
+/// collector should accept. None for names, loopback and unspecified
+/// addresses (a collector never sees the hub as those).
+fn allow_from(hub_url: &str) -> Option<IpAddr> {
+    let ip = match Url::parse(hub_url).ok()?.host()? {
+        Host::Ipv4(a) => IpAddr::V4(a),
+        Host::Ipv6(a) => IpAddr::V6(a),
+        Host::Domain(_) => return None,
+    };
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// `--listen` value and `--allow-from` IP for a collector dialed at the
+/// normalized `addr`. An IPv6 literal listens on `[::]`. The hub's IP is
+/// only suggested when its family matches the address (a name may resolve
+/// to either, so it matches both).
+fn listen_args(addr: &str, hub_url: &str) -> (String, Option<IpAddr>) {
+    let (host, port) = addr.rsplit_once(':').unwrap_or((addr, ""));
+    let v6 = host.starts_with('[');
+    let v4 = host.parse::<Ipv4Addr>().is_ok();
+    let listen = if v6 {
+        format!("[::]:{port}")
+    } else {
+        format!("0.0.0.0:{port}")
+    };
+    let allow = allow_from(hub_url).filter(|ip| match (v4, v6) {
+        (true, _) => ip.is_ipv4(),
+        (_, true) => ip.is_ipv6(),
+        _ => true,
+    });
+    (listen, allow)
 }
 
 /// The port of a normalized `host:port` address.
@@ -336,21 +361,22 @@ async fn enrol(
         st.dialer.poke();
     }
     let fingerprint = st.tls_fingerprint.to_string();
-    let allow = address.as_ref().and_then(|_| allow_from(&hub_url));
-    let (args, docker_compose) = match &address {
-        Some(addr) => {
+    let listen = address.as_deref().map(|a| listen_args(a, &hub_url));
+    let allow = listen
+        .as_ref()
+        .and_then(|(_, ip)| ip.map(|ip| ip.to_string()));
+    let (args, docker_compose) = match (&address, &listen) {
+        (Some(addr), Some((listen, _))) => {
             let port = port_of(addr);
             let allow_arg = allow
                 .as_deref()
                 .map_or(String::new(), |ip| format!(" --allow-from {ip}"));
             (
-                format!(
-                    "--listen 0.0.0.0:{port}{allow_arg} --token {token} --fingerprint {fingerprint}"
-                ),
-                compose_listen_snippet(port, allow.as_deref(), &token, &fingerprint),
+                format!("--listen {listen}{allow_arg} --token {token} --fingerprint {fingerprint}"),
+                compose_listen_snippet(listen, port, allow.as_deref(), &token, &fingerprint),
             )
         }
-        None => (
+        _ => (
             format!("--hub-url {hub_url} --token {token} --fingerprint {fingerprint}"),
             compose_snippet(&hub_url, &token, &fingerprint),
         ),
@@ -600,25 +626,72 @@ mod tests {
             .replace("lhc_replace_me", "lhc_tok")
             .replace("sha256:replace-with-64-hex-characters", "sha256:ab");
         assert_eq!(
-            compose_listen_snippet("9444", Some("192.0.2.20"), "lhc_tok", "sha256:ab"),
+            compose_listen_snippet(
+                "0.0.0.0:9444",
+                "9444",
+                Some("192.0.2.20"),
+                "lhc_tok",
+                "sha256:ab"
+            ),
             filled
         );
         assert!(
-            compose_listen_snippet("8444", None, "t", "f").contains("LOGHUB_ALLOW_FROM: \"\"\n")
+            compose_listen_snippet("0.0.0.0:8444", "8444", None, "t", "f")
+                .contains("LOGHUB_ALLOW_FROM: \"\"\n")
+        );
+        assert!(
+            compose_listen_snippet("[::]:8444", "8444", None, "t", "f")
+                .contains("LOGHUB_LISTEN: \"[::]:8444\"\n")
         );
     }
 
     #[test]
     fn allow_from_rules() {
-        assert_eq!(
-            allow_from("wss://192.0.2.10:8443").as_deref(),
-            Some("192.0.2.10")
-        );
-        assert_eq!(
-            allow_from("wss://[2001:db8::1]:8443").as_deref(),
-            Some("2001:db8::1")
-        );
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        assert_eq!(allow_from("wss://192.0.2.10:8443"), ip("192.0.2.10"));
+        assert_eq!(allow_from("wss://[2001:db8::1]:8443"), ip("2001:db8::1"));
         assert_eq!(allow_from("wss://hub.lan:8443"), None);
+        // Loopback and unspecified: never the address a collector sees.
+        assert_eq!(allow_from("wss://127.0.0.1:8443"), None);
+        assert_eq!(allow_from("wss://[::1]:8443"), None);
+        assert_eq!(allow_from("wss://0.0.0.0:8443"), None);
+        assert_eq!(allow_from("wss://[::]:8443"), None);
+    }
+
+    #[test]
+    fn listen_args_follow_the_dial_address_family() {
+        let v4_hub = "wss://192.0.2.10:8443";
+        let v6_hub = "wss://[2001:db8::10]:8443";
+        let args = |addr, hub| {
+            let (listen, allow) = listen_args(addr, hub);
+            (listen, allow.map(|a| a.to_string()))
+        };
+        assert_eq!(
+            args("192.0.2.50:8444", v4_hub),
+            ("0.0.0.0:8444".into(), Some("192.0.2.10".into()))
+        );
+        assert_eq!(
+            args("[2001:db8::50]:9444", v6_hub),
+            ("[::]:9444".into(), Some("2001:db8::10".into()))
+        );
+        // Mixed families: the collector would see another address of the hub.
+        assert_eq!(
+            args("[2001:db8::50]:8444", v4_hub),
+            ("[::]:8444".into(), None)
+        );
+        assert_eq!(
+            args("192.0.2.50:8444", v6_hub),
+            ("0.0.0.0:8444".into(), None)
+        );
+        // A name: either family; the hub's IP is the best guess.
+        assert_eq!(
+            args("collector.lan:8444", v4_hub),
+            ("0.0.0.0:8444".into(), Some("192.0.2.10".into()))
+        );
+        assert_eq!(
+            args("192.0.2.50:8444", "wss://hub.lan:8443"),
+            ("0.0.0.0:8444".into(), None)
+        );
     }
 
     #[test]
