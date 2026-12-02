@@ -179,6 +179,10 @@ impl Dialer {
             (true, LinkState::Connected) => {
                 tracing::info!(collector = %id.0, addr, "dialer: collector connected");
             }
+            // A session ended normally; the next attempt follows.
+            (true, LinkState::Connecting) => {
+                tracing::info!(collector = %id.0, addr, %detail, "dialer: link state changed");
+            }
             (true, _) => {
                 tracing::warn!(collector = %id.0, addr, ?state, %detail, "dialer: link state changed");
             }

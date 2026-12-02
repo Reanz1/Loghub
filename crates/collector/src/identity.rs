@@ -73,12 +73,11 @@ pub fn load_or_create(state_dir: &Path) -> io::Result<Identity> {
     if let Some(id) = load(state_dir)? {
         return Ok(id);
     }
-    let ck = rcgen::generate_simple_self_signed(vec!["loghub-collector".to_string()])
-        .map_err(io::Error::other)?;
+    let (cert, key) = generate().map_err(io::Error::other)?;
     let id = Identity {
-        cert_der: ck.cert.der().to_vec(),
-        key_der: ck.signing_key.serialize_der(),
-        fingerprint: Fingerprint::of_der(ck.cert.der()),
+        cert_der: cert.der().to_vec(),
+        key_der: key.serialize_der(),
+        fingerprint: Fingerprint::of_der(cert.der()),
     };
     // Key first: a crash in between leaves a key without a certificate,
     // which `load` reports instead of silently creating a second identity.
@@ -97,6 +96,17 @@ pub fn load_or_create(state_dir: &Path) -> io::Result<Identity> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// A self-signed certificate with subject CN and SAN `loghub-collector`.
+fn generate() -> Result<(rcgen::Certificate, rcgen::KeyPair), rcgen::Error> {
+    const NAME: &str = "loghub-collector";
+    let key = rcgen::KeyPair::generate()?;
+    let mut params = rcgen::CertificateParams::new(vec![NAME.to_string()])?;
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, NAME);
+    params.distinguished_name = dn;
+    Ok((params.self_signed(&key)?, key))
 }
 
 /// Temp file name for `name`; per process, so concurrent creators never
@@ -186,6 +196,21 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(d.join(KEY_FILE)).unwrap(), b"theirs");
         assert_eq!(entries(&d), vec![KEY_FILE.to_string()], "temp file removed");
+    }
+
+    #[test]
+    fn certificate_names_the_collector() {
+        let d = tmp_dir("subject");
+        let id = load_or_create(&d).unwrap();
+        let count = |needle: &[u8]| {
+            id.cert_der
+                .windows(needle.len())
+                .filter(|w| *w == needle)
+                .count()
+        };
+        assert_eq!(count(b"rcgen self signed cert"), 0);
+        // Issuer and subject CN (self-signed) plus the SAN.
+        assert_eq!(count(b"loghub-collector"), 3);
     }
 
     #[test]

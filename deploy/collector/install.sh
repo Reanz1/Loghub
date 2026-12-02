@@ -150,10 +150,12 @@ case "$init" in
   systemd) svc_src="$SCRIPT_DIR/loghub-collector.service"; tool="systemctl"
     restart_cmd="systemctl restart loghub-collector.service"
     stop_cmd="systemctl stop loghub-collector.service"
+    status_hint="systemctl status loghub-collector"
     logs_hint="journalctl -u loghub-collector" ;;
   openrc) svc_src="$SCRIPT_DIR/loghub-collector.initd"; tool="rc-service"
     restart_cmd="rc-service loghub-collector restart"
     stop_cmd="rc-service loghub-collector stop"
+    status_hint="rc-service loghub-collector status"
     logs_hint="$LOG_FILE" ;;
   *) die "--init must be systemd or openrc" ;;
 esac
@@ -386,4 +388,22 @@ if [ "$start" -eq 0 ]; then
   exit 0
 fi
 $restart_cmd
+# A service can start and fail at once (for example a sandbox the host cannot
+# set up): check for about 5 s that it stays active.
+svc_active() {
+  if [ "$init" = systemd ]; then
+    systemctl is-active --quiet loghub-collector.service
+  else
+    rc-service loghub-collector status >/dev/null 2>&1
+  fi
+}
+n=0
+while [ "$n" -lt 5 ]; do
+  sleep 1
+  n=$((n + 1))
+  if ! svc_active; then
+    log "loghub-collector did not stay running; see: $status_hint, $logs_hint"
+    exit 1
+  fi
+done
 log "loghub-collector is running; logs: $logs_hint"
