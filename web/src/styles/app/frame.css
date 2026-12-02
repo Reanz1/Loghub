@@ -315,6 +315,9 @@ th {
   max-width: 42rem;
   border: 0;
 }
+.modal fieldset {
+  margin: 18px 0 0;
+}
 /* A modal dialog is centred in the viewport; `.paper`'s position and margin
    must not undo that. */
 .modal:modal {
