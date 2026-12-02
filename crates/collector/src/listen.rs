@@ -180,6 +180,8 @@ pub async fn session_loop(
 ) {
     let mut next: Option<Ready> = None;
     let mut rx_open = true;
+    // Set when the same session continues after the ready channel closed.
+    let mut resumed = false;
     loop {
         let mut ready = match next.take() {
             Some(r) => r,
@@ -191,7 +193,10 @@ pub async fn session_loop(
                 _ = stop_requested(&mut stop) => return,
             },
         };
-        tracing::info!(host_id = %ready.host_id, "hub session started");
+        if !resumed {
+            tracing::info!(host_id = %ready.host_id, "hub session started");
+        }
+        resumed = false;
         let newer = async {
             if rx_open {
                 ready_rx.recv().await
@@ -218,6 +223,7 @@ pub async fn session_loop(
             Ok(PumpEnd::Interrupted(None)) => {
                 // The accept loop is gone: keep this session until it ends.
                 rx_open = false;
+                resumed = true;
                 next = Some(ready);
             }
             Ok(PumpEnd::Closed) => tracing::info!("hub closed the session"),

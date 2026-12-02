@@ -67,7 +67,8 @@ pub fn load(state_dir: &Path) -> io::Result<Option<Identity>> {
 }
 
 /// Reads the identity from `state_dir`, creating it if neither file exists.
-/// Existing files are never replaced.
+/// Existing files are never replaced; if another process creates the pair at
+/// the same time, its pair is returned.
 pub fn load_or_create(state_dir: &Path) -> io::Result<Identity> {
     if let Some(id) = load(state_dir)? {
         return Ok(id);
@@ -81,28 +82,58 @@ pub fn load_or_create(state_dir: &Path) -> io::Result<Identity> {
     };
     // Key first: a crash in between leaves a key without a certificate,
     // which `load` reports instead of silently creating a second identity.
-    write_private(state_dir, KEY_FILE, &id.key_der)?;
-    write_private(state_dir, CERT_FILE, &id.cert_der)?;
-    Ok(id)
+    let published = write_private(state_dir, KEY_FILE, &id.key_der)
+        .and_then(|()| write_private(state_dir, CERT_FILE, &id.cert_der))
+        .and_then(|()| std::fs::File::open(state_dir)?.sync_all());
+    match published {
+        Ok(()) => Ok(id),
+        // Another process created the pair first: use theirs.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            load(state_dir)?.ok_or_else(|| io::Error::other("listen certificate vanished"))
+        }
+        Err(e) => Err(e),
+    }
 }
 
-/// Writes `state_dir/name` atomically with mode 0600: temp file, then rename.
+/// Temp file name for `name`; per process, so concurrent creators never
+/// touch each other's temp files.
+fn temp_name(name: &str) -> String {
+    format!(".{name}.{}.tmp", std::process::id())
+}
+
+/// Publishes `data` as `state_dir/name` with mode 0600 without ever replacing
+/// an existing file: writes a new temp file, hard-links it to `name` (fails
+/// with `AlreadyExists` if `name` exists), then unlinks the temp file.
 fn write_private(state_dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let tmp = state_dir.join(format!(".{name}.tmp"));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    // `mode` applies only on creation; a stale temp file keeps its old mode.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, state_dir.join(name))
+    let tmp = state_dir.join(temp_name(name));
+    let open = || {
+        // `create_new` (O_EXCL) never follows a symlink placed at `tmp`.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+    };
+    let mut f = match open() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // A stale temp file (or link) from an earlier crash of this pid.
+            std::fs::remove_file(&tmp)?;
+            open()?
+        }
+        r => r?,
+    };
+    let written = (|| {
+        // The umask may have narrowed the creation mode; make it exactly 0600.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::hard_link(&tmp, state_dir.join(name))
+    })();
+    let removed = std::fs::remove_file(&tmp);
+    written.and(removed)
 }
 
 #[cfg(test)]
@@ -111,11 +142,69 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    fn tmp_dir(tag: &str) -> PathBuf {
+    /// Test directory, removed when dropped (also when the test panics).
+    struct TmpDir(PathBuf);
+
+    impl std::ops::Deref for TmpDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp_dir(tag: &str) -> TmpDir {
         let d = std::env::temp_dir().join(format!("loghub-id-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpDir(d)
+    }
+
+    fn entries(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn existing_target_is_never_replaced() {
+        let d = tmp_dir("exists");
+        std::fs::write(d.join(KEY_FILE), b"theirs").unwrap();
+        let e = write_private(&d, KEY_FILE, b"mine").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(d.join(KEY_FILE)).unwrap(), b"theirs");
+        assert_eq!(entries(&d), vec![KEY_FILE.to_string()], "temp file removed");
+    }
+
+    #[test]
+    fn symlink_at_the_temp_path_is_not_followed() {
+        let d = tmp_dir("symlink");
+        let victim = d.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, d.join(temp_name(KEY_FILE))).unwrap();
+        std::os::unix::fs::symlink(&victim, d.join(temp_name(CERT_FILE))).unwrap();
+        let id = load_or_create(&d).unwrap();
+        assert!(
+            std::fs::read(&victim).unwrap() == b"keep",
+            "victim overwritten"
+        );
+        assert!(std::fs::read(d.join(KEY_FILE)).unwrap() == id.key_der);
+        assert_eq!(
+            entries(&d),
+            vec![
+                CERT_FILE.to_string(),
+                KEY_FILE.to_string(),
+                "victim".to_string()
+            ]
+        );
     }
 
     #[test]
