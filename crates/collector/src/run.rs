@@ -149,6 +149,9 @@ async fn listen_setup(
         allow_from_set = !allow_from.is_empty(),
         "listening for the hub"
     );
+    if allow_from.is_empty() {
+        tracing::warn!("allow_from is empty: any address may connect; set it to the hub's IP");
+    }
     Ok(ListenSetup {
         listener,
         cfg: ListenConfig {

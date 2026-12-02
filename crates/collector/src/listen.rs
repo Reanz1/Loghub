@@ -6,9 +6,10 @@
 //! the shared [`link::pump`]. A newer connection that reaches `Welcome`
 //! replaces the current session.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loghub_proto::CollectorConfig;
 use tokio::net::{TcpListener, TcpStream};
@@ -17,12 +18,22 @@ use tokio_rustls::{TlsAcceptor, rustls};
 use tokio_tungstenite::WebSocketStream;
 
 use crate::link::{self, PumpEnd};
+use crate::lock;
 use crate::outbox::Outbox;
 
-/// At most this many sockets at a time, from `accept` until their session ends.
+/// At most this many hub connections at a time, from the end of a successful
+/// TLS handshake (the peer proved the hub's key) until their session ends.
 pub const MAX_CONNS: usize = 2;
+/// At most this many connections still before or in the TLS handshake.
+pub const MAX_PENDING: usize = 8;
+/// At most this many of [`MAX_PENDING`] from one source address.
+pub const MAX_PENDING_PER_IP: usize = 2;
 /// Time limit for the TLS handshake of an accepted socket.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A refused or failed source address is logged at `warn` at most this often.
+const WARN_EVERY: Duration = Duration::from_secs(300);
+/// Addresses the warn limiter remembers; the oldest is dropped first.
+const WARN_ADDRESSES: usize = 256;
 
 /// The accepted TLS stream the hub connected on.
 pub type HubStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
@@ -53,25 +64,143 @@ pub fn allowed(allow_from: &[IpAddr], peer: IpAddr) -> bool {
     allow_from.is_empty() || allow_from.iter().any(|a| a.to_canonical() == peer)
 }
 
+/// Decides whether a refusal or handshake failure from an address is logged
+/// at `warn` (at most once per address per period) or only at `debug`.
+pub(crate) struct WarnLimiter {
+    last: HashMap<IpAddr, Instant>,
+    every: Duration,
+    cap: usize,
+}
+
+impl WarnLimiter {
+    pub(crate) fn new(every: Duration, cap: usize) -> Self {
+        Self {
+            last: HashMap::new(),
+            every,
+            cap: cap.max(1),
+        }
+    }
+
+    /// Whether `ip` may log at `warn` now; records it if so.
+    pub(crate) fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = ip.to_canonical();
+        match self.last.get(&ip) {
+            Some(t) if now.saturating_duration_since(*t) < self.every => return false,
+            Some(_) => {}
+            None if self.last.len() >= self.cap => {
+                if let Some(oldest) = self.last.iter().min_by_key(|(_, t)| **t).map(|(a, _)| *a) {
+                    self.last.remove(&oldest);
+                }
+            }
+            None => {}
+        }
+        self.last.insert(ip, now);
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.last.len()
+    }
+}
+
+/// Logs `msg` at `warn` if `limiter` allows it for `ip`, else at `debug`.
+fn note(limiter: &Mutex<WarnLimiter>, ip: IpAddr, msg: &str) {
+    if lock(limiter).allow(ip, Instant::now()) {
+        tracing::warn!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
+}
+
+/// Connections before or in the TLS handshake, in total and per address.
+#[derive(Default)]
+struct Pending {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// One place in [`Pending`]; given back on drop.
+struct PendingSlot {
+    pool: Arc<Mutex<Pending>>,
+    ip: IpAddr,
+}
+
+impl PendingSlot {
+    /// Takes a place for `ip`, or says why there is none.
+    fn take(pool: &Arc<Mutex<Pending>>, ip: IpAddr) -> Result<Self, String> {
+        let ip = ip.to_canonical();
+        let mut p = lock(pool);
+        let mine = p.per_ip.get(&ip).copied().unwrap_or(0);
+        if mine >= MAX_PENDING_PER_IP {
+            return Err(format!(
+                "{MAX_PENDING_PER_IP} connections from this address are already waiting for TLS"
+            ));
+        }
+        if p.total >= MAX_PENDING {
+            return Err(format!(
+                "{MAX_PENDING} connections are already waiting for TLS"
+            ));
+        }
+        p.total += 1;
+        p.per_ip.insert(ip, mine + 1);
+        Ok(Self {
+            pool: pool.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut p = lock(&self.pool);
+        p.total -= 1;
+        if let Some(n) = p.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                p.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// What the per-socket tasks share.
+struct Shared {
+    cfg: ListenConfig,
+    acceptor: TlsAcceptor,
+    /// [`MAX_CONNS`] places for connections past the TLS handshake.
+    hub_slots: Arc<Semaphore>,
+    warn: Mutex<WarnLimiter>,
+    config_tx: watch::Sender<CollectorConfig>,
+    ready_tx: mpsc::Sender<Ready>,
+}
+
 /// Accepts hub connections and hands each one that reaches `Welcome` to
-/// `ready_tx`. Per socket: allow-list check, then a free slot (of
-/// [`MAX_CONNS`]), else it is closed at once; then TLS (bounded by
-/// `handshake_timeout`), the WebSocket upgrade with the token, and `Welcome`.
-/// Remote failures are logged and never end the loop. Returns once `ready_tx`
-/// is closed (the session loop is gone).
+/// `ready_tx`. Per socket: allow-list check, then a pre-auth place (of
+/// [`MAX_PENDING`], [`MAX_PENDING_PER_IP`] per address), else it is closed at
+/// once; then TLS (bounded by `handshake_timeout`). Once the peer proved the
+/// hub's key it needs a hub place (of [`MAX_CONNS`]) for the WebSocket
+/// upgrade with the token and `Welcome`. Remote failures are logged and never
+/// end the loop. Returns once `ready_tx` is closed (the session loop is gone).
 pub async fn accept_loop(
     listener: TcpListener,
     cfg: ListenConfig,
     config_tx: watch::Sender<CollectorConfig>,
     ready_tx: mpsc::Sender<Ready>,
 ) {
-    let cfg = Arc::new(cfg);
-    let acceptor = TlsAcceptor::from(cfg.tls.clone());
-    let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    let shared = Arc::new(Shared {
+        acceptor: TlsAcceptor::from(cfg.tls.clone()),
+        cfg,
+        hub_slots: Arc::new(Semaphore::new(MAX_CONNS)),
+        warn: Mutex::new(WarnLimiter::new(WARN_EVERY, WARN_ADDRESSES)),
+        config_tx,
+        ready_tx,
+    });
+    let pending = Arc::new(Mutex::new(Pending::default()));
     loop {
         let accepted = tokio::select! {
             r = listener.accept() => r,
-            _ = ready_tx.closed() => return,
+            _ = shared.ready_tx.closed() => return,
         };
         let (tcp, peer) = match accepted {
             Ok(a) => a,
@@ -81,47 +210,59 @@ pub async fn accept_loop(
                 continue;
             }
         };
-        if !allowed(&cfg.allow_from, peer.ip()) {
-            tracing::debug!(%peer, "connection from an address not in allow_from closed");
+        let ip = peer.ip().to_canonical();
+        if !allowed(&shared.cfg.allow_from, ip) {
+            note(
+                &shared.warn,
+                ip,
+                &format!("connection from {ip} refused: not in allow_from"),
+            );
             continue;
         }
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            tracing::debug!(%peer, "connection closed: {MAX_CONNS} connections already open");
-            continue;
+        let slot = match PendingSlot::take(&pending, ip) {
+            Ok(s) => s,
+            Err(why) => {
+                note(
+                    &shared.warn,
+                    ip,
+                    &format!("connection from {ip} refused: {why}"),
+                );
+                continue;
+            }
         };
-        tokio::spawn(handshake(
-            tcp,
-            peer,
-            acceptor.clone(),
-            cfg.clone(),
-            config_tx.clone(),
-            ready_tx.clone(),
-            permit,
-        ));
+        tokio::spawn(handshake(tcp, peer, shared.clone(), slot));
     }
 }
 
 /// TLS, upgrade and `Welcome` on one accepted socket; sends the result to
 /// `ready_tx`. Failures are logged with the peer address (never the token).
-async fn handshake(
-    tcp: TcpStream,
-    peer: SocketAddr,
-    acceptor: TlsAcceptor,
-    cfg: Arc<ListenConfig>,
-    config_tx: watch::Sender<CollectorConfig>,
-    ready_tx: mpsc::Sender<Ready>,
-    permit: OwnedSemaphorePermit,
-) {
-    let tls = match tokio::time::timeout(cfg.handshake_timeout, acceptor.accept(tcp)).await {
+async fn handshake(tcp: TcpStream, peer: SocketAddr, shared: Arc<Shared>, slot: PendingSlot) {
+    let ip = peer.ip().to_canonical();
+    let cfg = &shared.cfg;
+    let tls = match tokio::time::timeout(cfg.handshake_timeout, shared.acceptor.accept(tcp)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
-            tracing::warn!(%peer, error = %e, "hub connection: TLS handshake failed");
+            note(
+                &shared.warn,
+                ip,
+                &format!("TLS handshake from {ip} failed: {e}"),
+            );
             return;
         }
         Err(_) => {
-            tracing::warn!(%peer, "hub connection: TLS handshake timed out");
+            note(
+                &shared.warn,
+                ip,
+                &format!("TLS handshake from {ip} failed: timed out"),
+            );
             return;
         }
+    };
+    // The peer proved the hub's key: move it from the pre-auth pool to a hub place.
+    drop(slot);
+    let Ok(permit) = shared.hub_slots.clone().try_acquire_owned() else {
+        tracing::debug!(%peer, "hub connection closed: {MAX_CONNS} hub connections already open");
+        return;
     };
     let cipher = tls
         .get_ref()
@@ -137,7 +278,7 @@ async fn handshake(
         }
     };
     let host_id = match link::await_welcome(&mut ws, |c| {
-        let _ = config_tx.send(c);
+        let _ = shared.config_tx.send(c);
     })
     .await
     {
@@ -148,7 +289,8 @@ async fn handshake(
         }
     };
     tracing::info!(%peer, %host_id, %cipher, "hub connected");
-    let _ = ready_tx
+    let _ = shared
+        .ready_tx
         .send(Ready {
             ws,
             host_id,
@@ -274,6 +416,10 @@ mod tests {
 
     /// Collector listening on 127.0.0.1, trusting a fresh hub certificate.
     async fn start(allow_from: Vec<IpAddr>) -> Setup {
+        start_with(allow_from, Duration::from_millis(300)).await
+    }
+
+    async fn start_with(allow_from: Vec<IpAddr>, handshake_timeout: Duration) -> Setup {
         let hub = keys("loghub-hub");
         let me = keys("loghub-collector");
         let tls = listener_server_config(me.cert, me.key, Fingerprint::of_der(&hub.cert)).unwrap();
@@ -286,7 +432,7 @@ mod tests {
             tls,
             token: "tok123".into(),
             hostname: "guest1".into(),
-            handshake_timeout: Duration::from_millis(300),
+            handshake_timeout,
         };
         tokio::spawn(accept_loop(listener, cfg, config_tx.clone(), ready_tx));
         Setup {
@@ -352,7 +498,22 @@ mod tests {
         hello: CollectorMsg,
     }
 
+    /// TCP connection to `addr` from the loopback address `from`.
+    async fn tcp_from(from: &str, addr: SocketAddr) -> std::io::Result<TcpStream> {
+        let sock = tokio::net::TcpSocket::new_v4()?;
+        sock.bind(SocketAddr::new(from.parse().unwrap(), 0))?;
+        sock.connect(addr).await
+    }
+
     async fn hub_tls(
+        addr: SocketAddr,
+        k: &Keys,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        hub_tls_from("127.0.0.1", addr, k).await
+    }
+
+    async fn hub_tls_from(
+        from: &str,
         addr: SocketAddr,
         k: &Keys,
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
@@ -363,7 +524,7 @@ mod tests {
             PeerPin::FirstUse,
         )
         .unwrap();
-        let tcp = TcpStream::connect(addr).await?;
+        let tcp = tcp_from(from, addr).await?;
         TlsConnector::from(cfg)
             .connect(ServerName::try_from("loghub-collector").unwrap(), tcp)
             .await
@@ -372,7 +533,13 @@ mod tests {
     /// Dials the collector like the hub: TLS, accept the upgrade, read
     /// `Hello`, send `Welcome { host_id: "h1" }`.
     async fn hub_connect(addr: SocketAddr, k: &Keys) -> Result<FakeHub, String> {
-        let tls = hub_tls(addr, k).await.map_err(|e| e.to_string())?;
+        hub_connect_from("127.0.0.1", addr, k).await
+    }
+
+    async fn hub_connect_from(from: &str, addr: SocketAddr, k: &Keys) -> Result<FakeHub, String> {
+        let tls = hub_tls_from(from, addr, k)
+            .await
+            .map_err(|e| e.to_string())?;
         let auth = Arc::new(Mutex::new(None::<String>));
         let auth2 = auth.clone();
         let mut ws = accept_hdr_async(tls, move |req: &Request, resp: Response| {
@@ -500,6 +667,77 @@ mod tests {
         assert_eq!(recv_ready(&mut s.ready_rx).await.host_id, "h1");
     }
 
+    /// Whether `s` is still open with nothing to read.
+    fn still_open(s: &TcpStream) -> bool {
+        let mut buf = [0u8; 8];
+        matches!(s.try_read(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    #[test]
+    fn warn_limiter_once_per_address_per_period() {
+        let every = Duration::from_secs(300);
+        let mut l = WarnLimiter::new(every, 2);
+        let t0 = std::time::Instant::now();
+        let a: IpAddr = "192.0.2.7".parse().unwrap();
+        let a_mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        let b: IpAddr = "192.0.2.8".parse().unwrap();
+        let c: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(l.allow(a, t0));
+        assert!(!l.allow(a, t0 + Duration::from_secs(1)));
+        assert!(
+            !l.allow(a_mapped, t0 + Duration::from_secs(2)),
+            "same address"
+        );
+        assert!(!l.allow(a, t0 + every - Duration::from_millis(1)));
+        assert!(l.allow(a, t0 + every));
+        assert!(l.allow(b, t0 + every + Duration::from_secs(1)));
+        // Full (cap 2): a new address evicts the oldest entry (a).
+        assert!(l.allow(c, t0 + every + Duration::from_secs(2)));
+        assert_eq!(l.len(), 2);
+        assert!(!l.allow(b, t0 + every + Duration::from_secs(3)), "b kept");
+        assert!(
+            l.allow(a, t0 + every + Duration::from_secs(4)),
+            "a was evicted"
+        );
+        assert_eq!(l.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn idle_pre_auth_connections_do_not_block_the_hub() {
+        let mut s = start_with(vec![], Duration::from_secs(5)).await;
+        let mut idle = Vec::new();
+        for from in [
+            "127.0.0.1",
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.0.0.2",
+            "127.0.0.3",
+        ] {
+            idle.push(tcp_from(from, s.addr).await.unwrap());
+        }
+        let _hub = tokio::time::timeout(T, hub_connect_from("127.0.0.4", s.addr, &s.hub))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recv_ready(&mut s.ready_rx).await.host_id, "h1");
+        assert!(idle.iter().all(still_open), "idle connections stay open");
+    }
+
+    #[tokio::test]
+    async fn full_pre_auth_pool_closes_new_connections_at_once() {
+        let s = start_with(vec![], Duration::from_secs(5)).await;
+        let mut idle = Vec::new();
+        for from in ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"] {
+            for _ in 0..MAX_PENDING_PER_IP {
+                idle.push(tcp_from(from, s.addr).await.unwrap());
+            }
+        }
+        assert_eq!(idle.len(), MAX_PENDING);
+        let mut ninth = tcp_from("127.0.0.6", s.addr).await.unwrap();
+        assert!(closed_within(&mut ninth, Duration::from_secs(1)).await);
+        assert!(idle.iter().all(still_open));
+    }
+
     #[tokio::test]
     async fn third_connection_is_closed_at_once() {
         let mut s = start(vec![]).await;
@@ -507,10 +745,9 @@ mod tests {
         let mut idle2 = TcpStream::connect(s.addr).await.unwrap();
         let mut third = TcpStream::connect(s.addr).await.unwrap();
         assert!(closed_within(&mut third, Duration::from_secs(1)).await);
-        // Closed for lack of a slot, not by the 300 ms handshake limit.
-        let mut buf = [0u8; 8];
+        // Closed by the per-address limit, not by the 300 ms handshake limit.
         assert!(
-            matches!(idle1.try_read(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            still_open(&idle1),
             "idle connections still hold their slots"
         );
         assert!(closed_within(&mut idle1, T).await);
