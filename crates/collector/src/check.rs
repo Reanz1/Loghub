@@ -96,6 +96,9 @@ fn updates_check(cfg: &Config) -> Item {
             ),
         );
     }
+    if let Some(p) = crate::files::dir_problem(dir) {
+        return item("updates", Status::Warn, p);
+    }
     let found = crate::files::scan(dir);
     if found.is_empty() {
         return item(
