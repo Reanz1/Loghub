@@ -305,7 +305,7 @@
   {:else}
     <table>
       <thead>
-        <tr><th>Host</th><th>Connection</th><th>Status</th><th>Version</th><th>Cipher</th><th>Last seen</th><th><span class="sr-only">Actions</span></th></tr>
+        <tr><th>Host</th><th class="col-conn">Connection</th><th>Status</th><th>Version</th><th>Last seen</th><th><span class="sr-only">Actions</span></th></tr>
       </thead>
       <tbody>
         {#each collectors as c (c.id)}
@@ -327,10 +327,12 @@
               {/if}
             </td>
             <td>{linkText(c)}</td>
-            <td>{c.version ?? '–'}</td>
-            <td>{c.cipher ?? '–'}</td>
-            <td>{ago(c.last_seen_ms)}</td>
             <td>
+              {c.version ?? '–'}
+              {#if c.cipher}<div class="muted cert-line">{c.cipher}</div>{/if}
+            </td>
+            <td class="nowrap">{ago(c.last_seen_ms)}</td>
+            <td class="nowrap">
               <button type="button" class="btn btn-quiet" onclick={() => startEdit(c)}>Address…</button>
               {#if c.link?.state === 'cert_changed'}
                 <button type="button" class="btn btn-quiet" onclick={() => forgetCert(c)}>Forget certificate</button>

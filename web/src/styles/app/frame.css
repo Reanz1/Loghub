@@ -236,10 +236,17 @@ legend {
 .muted {
   color: var(--muted);
 }
+.col-conn {
+  min-width: 15rem;
+}
+.nowrap {
+  white-space: nowrap;
+}
 .cert-line {
   font-family: var(--font-log);
   font-size: 12px;
   overflow-wrap: anywhere;
+  word-break: break-all;
 }
 pre {
   padding: 12px;

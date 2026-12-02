@@ -337,6 +337,15 @@ describe('Sources settings: collector connection', () => {
     expect(target.textContent?.match(/cert /g)).toHaveLength(2);
   });
 
+  it('shows the cipher under the version, with no Cipher column', async () => {
+    collectors = [row({ version: '0.2.0', cipher: 'TLS13_AES_256_GCM_SHA384' })];
+    await open();
+    const heads = [...target.querySelectorAll('th')].map((h) => h.textContent);
+    expect(heads).not.toContain('Cipher');
+    expect(target.textContent).toContain('0.2.0');
+    expect(target.textContent).toContain('TLS13_AES_256_GCM_SHA384');
+  });
+
   it('Forget certificate only when the certificate changed', async () => {
     await open();
     expect(button('Forget certificate')).toBeNull();
