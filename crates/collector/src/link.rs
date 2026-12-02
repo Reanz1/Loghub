@@ -6,19 +6,22 @@
 //! connect (phase 1 has no ack protocol).
 
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use loghub_proto::{CollectorConfig, CollectorMsg, HubMsg, PROTOCOL_VERSION};
 use loghub_tls::{Fingerprint, pinned_client_config};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_with_config,
+    connect_async_tls_with_config,
 };
 use url::Url;
 
@@ -73,11 +76,32 @@ fn hub_error(code: String, message: String) -> LinkError {
     }
 }
 
+/// Why the hub refused a collector it is set to dial (listen mode).
+pub const LISTEN_MODE_TEXT: &str = "the hub is set to connect to this collector (listen mode); \
+     reinstall it in listen mode or change it in Settings -> Sources";
+
+/// The `error` code of a hub's JSON error body, if it is a plain code.
+fn error_code(body: Option<&[u8]>) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: String,
+    }
+    let code = serde_json::from_slice::<Body>(body?).ok()?.error;
+    let plain = !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    plain.then_some(code)
+}
+
 fn classify_connect(e: WsError) -> LinkError {
     if let WsError::Http(resp) = &e {
         let code = resp.status().as_u16();
         if code == 401 || code == 403 {
-            return LinkError::Rejected(format!("HTTP {code} on upgrade"));
+            return LinkError::Rejected(match error_code(resp.body().as_deref()) {
+                Some(c) if c == "listen_mode" => LISTEN_MODE_TEXT.into(),
+                Some(c) => format!("HTTP {code} on upgrade: {c}"),
+                None => format!("HTTP {code} on upgrade"),
+            });
         }
     }
     let text = e.to_string();
@@ -114,10 +138,7 @@ async fn open(cfg: &LinkConfig) -> Result<Ws, LinkError> {
         )));
     }
     let url = format!("{}/ingest/v1", cfg.hub_url.as_str().trim_end_matches('/'));
-    let mut req = url.into_client_request().map_err(transport)?;
-    let auth = HeaderValue::from_str(&format!("Bearer {}", cfg.token))
-        .map_err(|_| LinkError::Rejected("token contains invalid header characters".into()))?;
-    req.headers_mut().insert(AUTHORIZATION, auth);
+    let req = ingest_request(url, &cfg.token)?;
 
     let connector = Connector::Rustls(pinned_client_config(cfg.pin));
     let (mut ws, _resp) = tokio::time::timeout(
@@ -129,32 +150,82 @@ async fn open(cfg: &LinkConfig) -> Result<Ws, LinkError> {
     .map_err(classify_connect)?;
 
     let cipher = match ws.get_ref() {
-        MaybeTlsStream::Rustls(s) => s
-            .get_ref()
-            .1
-            .negotiated_cipher_suite()
-            .map(|c| format!("{:?}", c.suite()))
-            .unwrap_or_default(),
+        MaybeTlsStream::Rustls(s) => cipher_name(s.get_ref().1),
         _ => String::new(),
     };
     tracing::info!(cipher = %cipher, "connected to hub");
 
+    send_hello(&mut ws, &cfg.hostname, cipher).await?;
+    Ok(ws)
+}
+
+/// The negotiated cipher suite, e.g. `TLS13_AES_256_GCM_SHA384`; empty
+/// before the handshake.
+pub fn cipher_name(tls: &tokio_rustls::rustls::CommonState) -> String {
+    tls.negotiated_cipher_suite()
+        .map(|c| format!("{:?}", c.suite()))
+        .unwrap_or_default()
+}
+
+/// Upgrade request with the bearer token.
+fn ingest_request(
+    url: String,
+    token: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, LinkError> {
+    let mut req = url.into_client_request().map_err(transport)?;
+    let auth = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| LinkError::Rejected("token contains invalid header characters".into()))?;
+    req.headers_mut().insert(AUTHORIZATION, auth);
+    Ok(req)
+}
+
+async fn send_hello<S>(
+    ws: &mut WebSocketStream<S>,
+    hostname: &str,
+    cipher: String,
+) -> Result<(), LinkError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let hello = CollectorMsg::Hello {
         protocol: PROTOCOL_VERSION,
         collector_version: env!("CARGO_PKG_VERSION").to_string(),
-        hostname: cfg.hostname.clone(),
+        hostname: hostname.to_string(),
         cipher,
     };
-    ws.send(send_text(&hello)?).await.map_err(transport)?;
+    ws.send(send_text(&hello)?).await.map_err(transport)
+}
+
+/// WebSocket client handshake on an established stream, then `Hello`.
+/// Request: `GET ws://loghub-hub/ingest/v1` with `Authorization: Bearer <token>`.
+pub async fn upgrade<S>(
+    stream: S,
+    token: &str,
+    hostname: &str,
+    cipher: String,
+) -> Result<WebSocketStream<S>, LinkError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req = ingest_request("ws://loghub-hub/ingest/v1".into(), token)?;
+    let (mut ws, _resp) =
+        tokio::time::timeout(CONNECT_TIMEOUT, client_async_with_config(req, stream, None))
+            .await
+            .map_err(|_| LinkError::Transport("connect timed out".into()))?
+            .map_err(classify_connect)?;
+    send_hello(&mut ws, hostname, cipher).await?;
     Ok(ws)
 }
 
 /// Waits (up to `WELCOME_TIMEOUT`) for `Welcome`, passing any earlier `Config`
 /// push to `on_config`. Returns the host id.
-async fn await_welcome(
-    ws: &mut Ws,
+pub async fn await_welcome<S>(
+    ws: &mut WebSocketStream<S>,
     mut on_config: impl FnMut(CollectorConfig),
-) -> Result<String, LinkError> {
+) -> Result<String, LinkError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let welcome = async {
         loop {
             match ws.next().await {
@@ -228,7 +299,7 @@ pub async fn run_until_stopped(
 
 /// Resolves once `stop` holds `true`; never when there is no stop channel
 /// or its sender is gone.
-async fn stop_requested(stop: &mut Option<watch::Receiver<bool>>) {
+pub(crate) async fn stop_requested(stop: Option<&mut watch::Receiver<bool>>) {
     if let Some(rx) = stop
         && rx.wait_for(|v| *v).await.is_ok()
     {
@@ -242,7 +313,7 @@ async fn run_inner(
     outbox: Arc<Mutex<Outbox>>,
     notify: Arc<Notify>,
     config_tx: watch::Sender<CollectorConfig>,
-    mut stop: Option<watch::Receiver<bool>>,
+    stop: Option<watch::Receiver<bool>>,
     idle: Duration,
 ) -> Result<(), LinkError> {
     let mut ws = open(cfg).await?;
@@ -253,6 +324,47 @@ async fn run_inner(
     .await?;
     tracing::info!(host_id = %host_id, "hub accepted collector");
 
+    pump(
+        &mut ws,
+        &outbox,
+        &notify,
+        &config_tx,
+        stop,
+        idle,
+        std::future::pending::<std::convert::Infallible>(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// How [`pump`] ended without an error.
+#[derive(Debug)]
+pub enum PumpEnd<T> {
+    /// The hub closed the socket.
+    Closed,
+    /// `stop` turned `true`; the outbox was flushed and the socket closed.
+    Stopped,
+    /// `interrupt` resolved with this value.
+    Interrupted(T),
+}
+
+/// The flush/read loop: flushes the outbox every 250 ms or when notified and
+/// applies `Config` pushes. `interrupt` is only polled between loop steps, so
+/// a flush in progress always completes and no line is lost to it.
+pub async fn pump<S, I>(
+    ws: &mut WebSocketStream<S>,
+    outbox: &Arc<Mutex<Outbox>>,
+    notify: &Arc<Notify>,
+    config_tx: &watch::Sender<CollectorConfig>,
+    mut stop: Option<watch::Receiver<bool>>,
+    idle: Duration,
+    interrupt: I,
+) -> Result<PumpEnd<I::Output>, LinkError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    I: Future,
+{
+    let mut interrupt = std::pin::pin!(interrupt);
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = tokio::time::Instant::now();
@@ -271,7 +383,7 @@ async fn run_inner(
                         Ok(HubMsg::Welcome { .. }) => {}
                         Err(e) => tracing::warn!("ignoring bad hub message: {e}"),
                     },
-                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(Message::Close(_))) | None => return Ok(PumpEnd::Closed),
                     Some(Ok(_)) => {} // ping/pong handled by tungstenite
                     Some(Err(e)) => return Err(transport(e)),
                 }
@@ -282,15 +394,16 @@ async fn run_inner(
                     idle.as_secs_f32()
                 )));
             }
-            _ = stop_requested(&mut stop) => {
-                while !lock(&outbox).is_empty() {
-                    flush(&mut ws, &outbox, &notify).await?;
+            _ = stop_requested(stop.as_mut()) => {
+                while !lock(outbox).is_empty() {
+                    flush(ws, outbox, notify).await?;
                 }
                 let _ = ws.close(None).await;
-                return Ok(());
+                return Ok(PumpEnd::Stopped);
             }
-            _ = tick.tick() => flush(&mut ws, &outbox, &notify).await?,
-            _ = notify.notified() => flush(&mut ws, &outbox, &notify).await?,
+            v = &mut interrupt => return Ok(PumpEnd::Interrupted(v)),
+            _ = tick.tick() => flush(ws, outbox, notify).await?,
+            _ = notify.notified() => flush(ws, outbox, notify).await?,
         }
     }
 }
@@ -686,5 +799,187 @@ mod tests {
             .unwrap();
         assert_eq!(texts.len(), 1200);
         assert!(outbox.lock().unwrap().is_empty());
+    }
+
+    async fn duplex_ws() -> (
+        WebSocketStream<tokio::io::DuplexStream>,
+        WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let peer = tokio::spawn(async move {
+            accept_hdr_async(b, |_: &Request, r: Response| Ok(r))
+                .await
+                .unwrap()
+        });
+        let ws = upgrade(a, "tok", "h1", "c".into()).await.unwrap();
+        (ws, peer.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn upgrade_sends_bearer_and_hello() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let auth = Arc::new(StdMutex::new(None::<String>));
+        let auth2 = auth.clone();
+        let peer = tokio::spawn(async move {
+            let mut ws = accept_hdr_async(b, |req: &Request, resp: Response| {
+                *auth2.lock().unwrap() = req
+                    .headers()
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let m = ws.next().await.unwrap().unwrap();
+            serde_json::from_str::<CollectorMsg>(m.to_text().unwrap()).unwrap()
+        });
+        let _ws = upgrade(a, "tok123", "h1", "TLS13_X".into()).await.unwrap();
+        assert_eq!(auth.lock().unwrap().as_deref(), Some("Bearer tok123"));
+        match peer.await.unwrap() {
+            CollectorMsg::Hello {
+                protocol,
+                hostname,
+                cipher,
+                ..
+            } => {
+                assert_eq!(protocol, PROTOCOL_VERSION);
+                assert_eq!(hostname, "h1");
+                assert_eq!(cipher, "TLS13_X");
+            }
+            m => panic!("expected Hello, got {m:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_maps_401_to_rejected() {
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = b.read(&mut buf).await;
+            let _ = b
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .await;
+            let _ = b.flush().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        assert!(matches!(
+            upgrade(a, "tok", "h1", String::new()).await,
+            Err(LinkError::Rejected(_))
+        ));
+    }
+
+    /// `upgrade` against a peer that answers `head` + `body` in one write.
+    async fn upgrade_refused(head: &'static str, body: &'static str) -> LinkError {
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = b.read(&mut buf).await;
+            let resp = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let _ = b.write_all(resp.as_bytes()).await;
+            let _ = b.flush().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        upgrade(a, "tok", "h1", String::new())
+            .await
+            .expect_err("refused")
+    }
+
+    #[tokio::test]
+    async fn upgrade_403_names_the_hub_error_code() {
+        match upgrade_refused("HTTP/1.1 403 Forbidden", r#"{"error":"listen_mode"}"#).await {
+            LinkError::Rejected(m) => assert_eq!(m, LISTEN_MODE_TEXT),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+        match upgrade_refused("HTTP/1.1 403 Forbidden", r#"{"error":"wrong_collector"}"#).await {
+            LinkError::Rejected(m) => assert_eq!(m, "HTTP 403 on upgrade: wrong_collector"),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+        // Not a code: never copied into the log.
+        match upgrade_refused("HTTP/1.1 401 Unauthorized", r#"{"error":"a\nb"}"#).await {
+            LinkError::Rejected(m) => assert_eq!(m, "HTTP 401 on upgrade"),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+        match upgrade_refused("HTTP/1.1 401 Unauthorized", "not json").await {
+            LinkError::Rejected(m) => assert_eq!(m, "HTTP 401 on upgrade"),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+    }
+
+    async fn peer_lines(ws: &mut WebSocketStream<tokio::io::DuplexStream>) -> Vec<String> {
+        // Skip the Hello, then collect log texts until `want` arrive.
+        let mut out = Vec::new();
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Text(t) = m
+                && let Ok(CollectorMsg::Logs { lines }) = serde_json::from_str(&t)
+            {
+                out.extend(lines.into_iter().map(|l| l.text));
+                break;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn pump_interrupt_does_not_lose_a_queued_line() {
+        let (mut ws, mut peer) = duplex_ws().await;
+        let outbox = Arc::new(Mutex::new(Outbox::new(1024)));
+        let notify = Arc::new(Notify::new());
+        let (config_tx, _rx) = watch::channel(CollectorConfig::default());
+        outbox.lock().unwrap().push_line(line("queued"));
+        notify.notify_one();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        tokio::spawn(async move {
+            let _ = seen_tx.send(peer_lines(&mut peer).await);
+            std::future::pending::<()>().await;
+        });
+        let interrupt = async {
+            let got = seen_rx.await.unwrap();
+            assert_eq!(got, vec!["queued".to_string()]);
+            7
+        };
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump(
+                &mut ws,
+                &outbox,
+                &notify,
+                &config_tx,
+                None,
+                READ_IDLE_TIMEOUT,
+                interrupt,
+            ),
+        )
+        .await
+        .expect("pump returned")
+        .unwrap();
+        assert!(matches!(end, PumpEnd::Interrupted(7)));
+        let o = outbox.lock().unwrap();
+        assert!(o.is_empty());
+        assert_eq!(o.dropped(), 0);
+    }
+
+    #[tokio::test]
+    async fn pump_stop_flushes_then_returns_stopped() {
+        let (mut ws, mut peer) = duplex_ws().await;
+        let outbox = Arc::new(Mutex::new(Outbox::new(1024)));
+        let notify = Arc::new(Notify::new());
+        let (config_tx, _rx) = watch::channel(CollectorConfig::default());
+        outbox.lock().unwrap().push_line(line("last"));
+        let (_stop_tx, stop_rx) = watch::channel(true);
+        let end = pump(
+            &mut ws,
+            &outbox,
+            &notify,
+            &config_tx,
+            Some(stop_rx),
+            READ_IDLE_TIMEOUT,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(end, PumpEnd::Stopped));
+        assert_eq!(peer_lines(&mut peer).await, vec!["last".to_string()]);
     }
 }

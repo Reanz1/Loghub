@@ -247,3 +247,234 @@ describe('Sources settings: hosts and Disconnect', () => {
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
 });
+
+describe('Sources settings: collector connection', () => {
+  let target: HTMLElement;
+  let app: ReturnType<typeof mount> | null = null;
+  let collectors: unknown[];
+  let calls: { path: string; method: string; body: unknown }[];
+  let patchReply: () => Response;
+  let confirmFn: ReturnType<typeof vi.fn>;
+  const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: 'c1',
+    host_id: 'h1',
+    host_name: 'nas',
+    online: false,
+    version: null,
+    cipher: null,
+    last_seen_ms: null,
+    mode: 'listen',
+    address: '192.0.2.50:8444',
+    peer_fingerprint: null,
+    link: { state: 'unreachable', detail: 'connection refused', since_ms: 1 },
+    ...over,
+  });
+
+  beforeEach(() => {
+    collectors = [row()];
+    calls = [];
+    patchReply = () => json({});
+    confirmFn = vi.fn(() => true);
+    vi.stubGlobal('confirm', confirmFn);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        calls.push({ path, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
+        if (path === '/api/v1/dashboard') return json({ hosts: [] });
+        if (path === '/api/v1/collectors' && method === 'GET') return json({ collectors });
+        if (path === '/api/v1/settings/proxmox') return json(unconfigured);
+        if (method === 'PATCH') return patchReply();
+        return json({});
+      }),
+    );
+    target = document.createElement('div');
+    document.body.append(target);
+  });
+  afterEach(() => {
+    if (app) unmount(app);
+    app = null;
+    target.remove();
+    vi.unstubAllGlobals();
+  });
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+  };
+  async function open() {
+    app = mount(SourcesSettings, { target });
+    await settle();
+  }
+  const button = (label: string) => [...target.querySelectorAll('button')].find((b) => b.textContent === label) ?? null;
+  const editor = () => target.querySelector<HTMLInputElement>('input[aria-label="Collector address"]');
+  const save = () => [...editor()!.form!.querySelectorAll('button')].find((b) => b.textContent === 'Save')!.click();
+  const patches = () => calls.filter((c) => c.method === 'PATCH');
+  const edit = (v: string) => {
+    const el = editor()!;
+    el.value = v;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+  };
+
+  it('listen row shows direction and status', async () => {
+    await open();
+    expect(target.textContent).toContain('hub → 192.0.2.50:8444');
+    expect(target.textContent).toContain('unreachable: connection refused');
+  });
+
+  it('shows the pinned certificate, or that none is pinned yet', async () => {
+    const fp = 'sha256:' + 'ab'.repeat(32);
+    collectors = [
+      row({ peer_fingerprint: fp }),
+      row({ id: 'c2', host_name: 'pi', address: '192.0.2.52:8444', peer_fingerprint: null }),
+      row({ id: 'c3', host_name: 'web', mode: 'dial', address: null, peer_fingerprint: null, link: null }),
+    ];
+    await open();
+    expect(target.textContent).toContain(`cert ${fp}`);
+    expect(target.textContent).toContain('cert not pinned yet');
+    expect(target.textContent?.match(/cert /g)).toHaveLength(2);
+  });
+
+  it('shows the cipher under the version, with no Cipher column', async () => {
+    collectors = [row({ version: '0.2.0', cipher: 'TLS13_AES_256_GCM_SHA384' })];
+    await open();
+    const heads = [...target.querySelectorAll('th')].map((h) => h.textContent);
+    expect(heads).not.toContain('Cipher');
+    expect(target.textContent).toContain('0.2.0');
+    expect(target.textContent).toContain('TLS13_AES_256_GCM_SHA384');
+  });
+
+  it('Forget certificate only when the certificate changed', async () => {
+    await open();
+    expect(button('Forget certificate')).toBeNull();
+    unmount(app!);
+    collectors = [row({ link: { state: 'cert_changed', detail: '', since_ms: 1 } })];
+    await open();
+    const gets = calls.filter((c) => c.path === '/api/v1/collectors' && c.method === 'GET').length;
+    button('Forget certificate')!.click();
+    await settle();
+    expect(patches()[0]).toMatchObject({ path: '/api/v1/collectors/c1', body: { forget_fingerprint: true } });
+    expect(calls.filter((c) => c.path === '/api/v1/collectors' && c.method === 'GET').length).toBeGreaterThan(gets);
+  });
+
+  it('Address… patches the new address', async () => {
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    expect(editor()!.value).toBe('192.0.2.50:8444');
+    edit('192.0.2.51:8444');
+    save();
+    await settle();
+    expect(patches()[0].body).toEqual({ address: '192.0.2.51:8444' });
+    expect(editor()).toBeNull();
+  });
+
+  it('Address… shows the error and stays open', async () => {
+    patchReply = () => json({ error: 'address_in_use' }, 409);
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('192.0.2.51:8444');
+    save();
+    await settle();
+    expect(target.textContent).toContain('Another collector already uses this address.');
+    expect(editor()).not.toBeNull();
+  });
+
+  it('an empty address switches to dial after confirm', async () => {
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('');
+    confirmFn.mockReturnValue(false);
+    save();
+    await settle();
+    expect(confirmFn).toHaveBeenCalledWith('Switch nas to "collector connects to the hub"? The hub stops connecting to it.');
+    expect(patches()).toHaveLength(0);
+    confirmFn.mockReturnValue(true);
+    save();
+    await settle();
+    expect(patches()[0].body).toEqual({ address: null });
+  });
+
+  it('an empty save on a dial row only closes the editor', async () => {
+    collectors = [row({ mode: 'dial', address: null, link: null })];
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('');
+    save();
+    await settle();
+    expect(confirmFn).not.toHaveBeenCalled();
+    expect(patches()).toHaveLength(0);
+    expect(editor()).toBeNull();
+  });
+
+  it('an address on a dial row confirms the switch to listen mode first', async () => {
+    collectors = [row({ mode: 'dial', address: null, link: null })];
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('192.0.2.51:8444');
+    confirmFn.mockReturnValue(false);
+    save();
+    await settle();
+    expect(confirmFn).toHaveBeenCalledWith(
+      'Switch nas to "hub connects to the collector"? Reinstall the collector in listen mode, or it stops sending.',
+    );
+    expect(patches()).toHaveLength(0);
+    confirmFn.mockReturnValue(true);
+    save();
+    await settle();
+    expect(patches()[0].body).toEqual({ address: '192.0.2.51:8444' });
+  });
+
+  it('a new address on a listen row needs no confirm', async () => {
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('192.0.2.51:8444');
+    save();
+    await settle();
+    expect(confirmFn).not.toHaveBeenCalled();
+    expect(patches()).toHaveLength(1);
+  });
+
+  it('Forget certificate asks first', async () => {
+    collectors = [row({ link: { state: 'cert_changed', detail: '', since_ms: 1 } })];
+    await open();
+    confirmFn.mockReturnValue(false);
+    button('Forget certificate')!.click();
+    await settle();
+    expect(confirmFn).toHaveBeenCalledWith(
+      "Forget the pinned certificate of nas? The next connection that presents this collector's token is trusted.",
+    );
+    expect(patches()).toHaveLength(0);
+  });
+
+  it("a failed Forget leaves another row's editor alone", async () => {
+    collectors = [
+      row({ link: { state: 'cert_changed', detail: '', since_ms: 1 } }),
+      row({ id: 'c2', host_name: 'pi', address: '192.0.2.52:8444' }),
+    ];
+    patchReply = () => json({ error: 'address_in_use' }, 409);
+    await open();
+    // Open pi's editor and get an error there.
+    [...target.querySelectorAll('button')].filter((b) => b.textContent === 'Address…')[1].click();
+    flushSync();
+    edit('192.0.2.50:8444');
+    save();
+    await settle();
+    const inUse = 'Another collector already uses this address.';
+    expect(editor()!.form!.textContent).toContain(inUse);
+    // Forget on nas fails: its error shows above the table only.
+    patchReply = () => json({ error: 'internal' }, 500);
+    button('Forget certificate')!.click();
+    await settle();
+    expect(editor()).not.toBeNull();
+    expect(editor()!.form!.textContent).toContain(inUse);
+    expect(target.querySelectorAll('[role="alert"]').length).toBe(2);
+  });
+});

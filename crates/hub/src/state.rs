@@ -11,6 +11,7 @@ use crate::auth::ratelimit::LoginLimiter;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
 use crate::crypto::tls::ServerTls;
+use crate::dialer::Dialer;
 use crate::history::History;
 use crate::ingest::{LiveEvent, Registry};
 use crate::store::{self, Store};
@@ -45,6 +46,10 @@ pub struct AppState {
     /// The serving TLS config, reloaded when the strength setting changes.
     /// `None` when not serving TLS (router-only tests).
     pub server_tls: Option<Arc<ServerTls>>,
+    /// Link status of listen-mode collectors; [`Dialer::poke`] after
+    /// enrolling a collector in listen mode, changing a collector's address
+    /// or deleting one.
+    pub dialer: Arc<Dialer>,
 }
 
 /// Capacity of [`AppState::live`].
@@ -79,6 +84,7 @@ impl AppState {
             history: Arc::new(History::new()),
             registry: Arc::new(Registry::new()),
             server_tls: None,
+            dialer: Arc::new(Dialer::new()),
         })
     }
 

@@ -10,6 +10,7 @@ use crate::now_ms;
 use loghub_proto::{
     ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
 };
+use loghub_tls::Fingerprint;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
@@ -23,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_log_retention.sql"),
     include_str!("migrations/003_api_tokens.sql"),
+    include_str!("migrations/004_collector_link.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -292,7 +294,8 @@ fn host_row(r: &Row<'_>) -> rusqlite::Result<HostRow> {
     })
 }
 
-const COLLECTOR_COLS: &str = "id, host_id, created_ms, last_seen_ms, version, cipher";
+const COLLECTOR_COLS: &str =
+    "id, host_id, created_ms, last_seen_ms, version, cipher, dial_addr, peer_fingerprint";
 
 fn collector_row(r: &Row<'_>) -> rusqlite::Result<CollectorRow> {
     Ok(CollectorRow {
@@ -302,6 +305,19 @@ fn collector_row(r: &Row<'_>) -> rusqlite::Result<CollectorRow> {
         last_seen_ms: r.get(3)?,
         version: r.get(4)?,
         cipher: r.get(5)?,
+        dial_addr: r.get(6)?,
+        peer_fingerprint: r
+            .get::<_, Option<String>>(7)?
+            .map(|s| {
+                s.parse().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -552,6 +568,45 @@ impl Store for SqliteStore {
             .query_map([], collector_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    fn set_collector_link(
+        &self,
+        id: &CollectorId,
+        dial_addr: Option<&str>,
+        peer_fingerprint: Option<&Fingerprint>,
+    ) -> Result<()> {
+        let n = self
+            .conn()
+            .execute(
+                "UPDATE collectors SET dial_addr = ?2, peer_fingerprint = ?3 WHERE id = ?1",
+                params![id.0, dial_addr, peer_fingerprint.map(|f| f.to_string())],
+            )
+            .map_err(map_unique)?;
+        require_row(n)
+    }
+
+    fn pin_collector_peer(&self, id: &CollectorId, fp: &Fingerprint) -> Result<bool> {
+        let fp = fp.to_string();
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE collectors SET peer_fingerprint = ?2 WHERE id = ?1 AND peer_fingerprint IS NULL",
+            params![id.0, fp],
+        )?;
+        if n == 1 {
+            return Ok(true);
+        }
+        let stored: Option<Option<String>> = conn
+            .query_row(
+                "SELECT peer_fingerprint FROM collectors WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match stored {
+            None => Err(StoreError::NotFound),
+            Some(s) => Ok(s.as_deref() == Some(fp.as_str())),
+        }
     }
 
     fn delete_collector(&self, id: &CollectorId) -> Result<()> {

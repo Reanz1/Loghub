@@ -1,6 +1,7 @@
 //! Collector settings: TOML file plus environment overrides.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -12,6 +13,8 @@ use crate::host::hostname;
 use crate::link::LinkConfig;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/loghub/collector.toml";
+/// Default `listen` address.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:8444";
 const DEFAULT_STATE_DIR: &str = "/var/lib/loghub-collector";
 const DEFAULT_ALLOW: &str = "/var/log";
 
@@ -34,6 +37,9 @@ fn err(msg: impl Into<String>) -> ConfigError {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    mode: Option<String>,
+    listen: Option<String>,
+    allow_from: Option<Vec<String>>,
     hub_url: Option<String>,
     token: Option<String>,
     fingerprint: Option<String>,
@@ -42,9 +48,22 @@ struct FileConfig {
     allow: Option<Vec<String>>,
 }
 
+/// How the collector and hub connect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkMode {
+    /// The collector dials the hub.
+    Dial { hub_url: Url },
+    /// The hub dials the collector.
+    Listen {
+        addr: SocketAddr,
+        /// Accepted hub addresses; empty accepts any.
+        allow_from: Vec<IpAddr>,
+    },
+}
+
 #[derive(Clone)]
 pub struct Config {
-    pub hub_url: Url,
+    pub link: LinkMode,
     pub token: String,
     pub fingerprint: Fingerprint,
     pub docker_host: Option<String>,
@@ -57,7 +76,7 @@ pub struct Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
-            .field("hub_url", &self.hub_url.as_str())
+            .field("link", &self.link)
             .field("token", &"<redacted>")
             .field("fingerprint", &self.fingerprint)
             .field("docker_host", &self.docker_host)
@@ -68,10 +87,10 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    /// Hub link settings derived from this config.
-    pub fn link_config(&self) -> LinkConfig {
+    /// Dial-mode link settings for `hub_url` (from [`LinkMode::Dial`]).
+    pub fn link_config(&self, hub_url: &Url) -> LinkConfig {
         LinkConfig {
-            hub_url: self.hub_url.clone(),
+            hub_url: hub_url.clone(),
             token: self.token.clone(),
             pin: self.fingerprint,
             hostname: hostname(),
@@ -99,13 +118,43 @@ impl Config {
         let pick =
             |name: &str, file: Option<String>| env(name).filter(|v| !v.trim().is_empty()).or(file);
 
-        let hub_url = pick("LOGHUB_HUB_URL", file.hub_url)
-            .ok_or_else(|| err("hub_url missing (set it in the file or LOGHUB_HUB_URL)"))?;
-        let hub_url = Url::parse(hub_url.trim())
-            .map_err(|e| err(format!("hub_url is not a valid URL: {e}")))?;
-        if hub_url.scheme() != "wss" {
-            return Err(err("hub_url must use wss://"));
-        }
+        let mode = pick("LOGHUB_MODE", file.mode);
+        let listen = match mode.as_deref().map(str::trim) {
+            None | Some("dial") => false,
+            Some("listen") => true,
+            Some(_) => return Err(err("mode must be \"dial\" or \"listen\"")),
+        };
+        let link = if listen {
+            let addr =
+                pick("LOGHUB_LISTEN", file.listen).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+            let addr = addr
+                .trim()
+                .parse::<SocketAddr>()
+                .map_err(|_| err("listen is not a valid address (for example 0.0.0.0:8444)"))?;
+            let raw: Vec<String> = match env("LOGHUB_ALLOW_FROM").filter(|v| !v.trim().is_empty()) {
+                Some(v) => v.split(',').map(str::to_string).collect(),
+                None => file.allow_from.unwrap_or_default(),
+            };
+            let allow_from = raw
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.parse::<IpAddr>()
+                        .map_err(|_| err(format!("allow_from: \"{s}\" is not an IP address")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            LinkMode::Listen { addr, allow_from }
+        } else {
+            let hub_url = pick("LOGHUB_HUB_URL", file.hub_url)
+                .ok_or_else(|| err("hub_url missing (set it in the file or LOGHUB_HUB_URL)"))?;
+            let hub_url = Url::parse(hub_url.trim())
+                .map_err(|e| err(format!("hub_url is not a valid URL: {e}")))?;
+            if hub_url.scheme() != "wss" {
+                return Err(err("hub_url must use wss://"));
+            }
+            LinkMode::Dial { hub_url }
+        };
         let token = pick("LOGHUB_TOKEN", file.token)
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
@@ -124,7 +173,7 @@ impl Config {
             .map(PathBuf::from)
             .collect();
         Ok(Config {
-            hub_url,
+            link,
             token,
             fingerprint,
             docker_host,
@@ -181,7 +230,10 @@ mod tests {
             env(&[("LOGHUB_HUB_URL", "wss://b:2"), ("LOGHUB_TOKEN", "envtok")]),
         )
         .unwrap();
-        assert_eq!(c.hub_url.host_str(), Some("b"));
+        let LinkMode::Dial { hub_url } = &c.link else {
+            panic!("dial expected")
+        };
+        assert_eq!(hub_url.host_str(), Some("b"));
         assert_eq!(c.token, "envtok");
     }
 
@@ -232,5 +284,97 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{c:?}").contains("sekrit"));
+    }
+
+    fn load_env(pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        Config::load(Path::new("/nonexistent"), false, env(pairs))
+    }
+
+    #[test]
+    fn listen_mode_defaults() {
+        let c = load_env(&[
+            ("LOGHUB_MODE", "listen"),
+            ("LOGHUB_TOKEN", "t"),
+            ("LOGHUB_FINGERPRINT", FP),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.link,
+            LinkMode::Listen {
+                addr: "0.0.0.0:8444".parse().unwrap(),
+                allow_from: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn listen_mode_from_file() {
+        let p = write(&format!(
+            "mode = \"listen\"\nlisten = \"127.0.0.1:9000\"\nallow_from = [\"192.0.2.10\"]\n\
+             token = \"t\"\nfingerprint = \"{FP}\"\n"
+        ));
+        let c = Config::load(&p, true, env(&[])).unwrap();
+        assert_eq!(
+            c.link,
+            LinkMode::Listen {
+                addr: "127.0.0.1:9000".parse().unwrap(),
+                allow_from: vec!["192.0.2.10".parse().unwrap()]
+            }
+        );
+    }
+
+    #[test]
+    fn allow_from_env_is_comma_separated() {
+        let c = load_env(&[
+            ("LOGHUB_MODE", "listen"),
+            ("LOGHUB_TOKEN", "t"),
+            ("LOGHUB_FINGERPRINT", FP),
+            ("LOGHUB_ALLOW_FROM", "192.0.2.10, 2001:db8::1,"),
+        ])
+        .unwrap();
+        let LinkMode::Listen { allow_from, .. } = c.link else {
+            panic!("listen expected")
+        };
+        assert_eq!(
+            allow_from,
+            vec![
+                "192.0.2.10".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_mode_listen_allow_from_are_config_errors() {
+        let base = [("LOGHUB_TOKEN", "t"), ("LOGHUB_FINGERPRINT", FP)];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            load_env(&v).unwrap_err().to_string()
+        };
+        assert_eq!(
+            with(&[("LOGHUB_MODE", "push")]),
+            "config: mode must be \"dial\" or \"listen\""
+        );
+        assert_eq!(
+            with(&[("LOGHUB_MODE", "listen"), ("LOGHUB_LISTEN", "nope")]),
+            "config: listen is not a valid address (for example 0.0.0.0:8444)"
+        );
+        assert_eq!(
+            with(&[
+                ("LOGHUB_MODE", "listen"),
+                ("LOGHUB_ALLOW_FROM", "192.0.2.1,host")
+            ]),
+            "config: allow_from: \"host\" is not an IP address"
+        );
+    }
+
+    #[test]
+    fn dial_is_default_and_needs_hub_url() {
+        let e = load_env(&[("LOGHUB_TOKEN", "t"), ("LOGHUB_FINGERPRINT", FP)]).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "config: hub_url missing (set it in the file or LOGHUB_HUB_URL)"
+        );
     }
 }

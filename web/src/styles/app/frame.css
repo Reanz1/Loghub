@@ -236,6 +236,18 @@ legend {
 .muted {
   color: var(--muted);
 }
+.col-conn {
+  min-width: 15rem;
+}
+.nowrap {
+  white-space: nowrap;
+}
+.cert-line {
+  font-family: var(--font-log);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
 pre {
   padding: 12px;
   overflow: auto;
@@ -314,6 +326,9 @@ th {
 .modal {
   max-width: 42rem;
   border: 0;
+}
+.modal fieldset {
+  margin: 18px 0 0;
 }
 /* A modal dialog is centred in the viewport; `.paper`'s position and margin
    must not undo that. */

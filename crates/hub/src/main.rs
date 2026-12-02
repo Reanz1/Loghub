@@ -124,6 +124,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let poller = proxmox::poller::spawn(state.clone());
     let retention = loghub_hub::retention::spawn(state.store.clone());
     let history = loghub_hub::history::spawn(&state);
+    let dialer = loghub_hub::dialer::spawn(state.clone());
     let handle = axum_server::Handle::new();
     tokio::spawn(shutdown_on_signal(int, term, handle.clone(), state.clone()));
     let app = api::router(state);
@@ -134,6 +135,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     poller.abort();
     retention.abort();
     history.abort();
+    dialer.abort();
     res.map_err(|e| format!("server: {e}"))?;
     tracing::info!("loghub hub stopped");
     Ok(())

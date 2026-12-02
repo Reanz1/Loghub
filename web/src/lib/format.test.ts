@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { errorText, hostRemoveBlocked, pollStatusText, proxmoxSaveError } from './format';
+import { connectionText, errorText, hostRemoveBlocked, linkText, pollStatusText, proxmoxSaveError } from './format';
 
 describe('errorText', () => {
   it('explains a host that already has a collector', () => {
@@ -39,5 +39,31 @@ describe('Proxmox poll status', () => {
     expect(proxmoxSaveError('')).toMatch(/Test/);
     expect(proxmoxSaveError('   ')).toMatch(/Test/);
     expect(proxmoxSaveError('sha256:ab')).toBeNull();
+  });
+});
+
+describe('connectionText and linkText', () => {
+  const link = (state: string, detail = '') => ({ state: state as never, detail, since_ms: 0 });
+  it('names the direction', () => {
+    expect(connectionText({ mode: 'dial', address: null })).toBe('collector → hub');
+    expect(connectionText({ mode: 'listen', address: '192.0.2.50:8444' })).toBe('hub → 192.0.2.50:8444');
+  });
+  it('falls back to online/offline without a link', () => {
+    expect(linkText({ online: true, link: null })).toBe('online');
+    expect(linkText({ online: false, link: null })).toBe('offline');
+  });
+  it('words each link state', () => {
+    expect(linkText({ online: true, link: link('connected') })).toBe('online');
+    expect(linkText({ online: false, link: link('connecting') })).toBe('connecting…');
+    expect(linkText({ online: false, link: link('unreachable', 'connection refused') })).toBe('unreachable: connection refused');
+    expect(linkText({ online: false, link: link('handshake_failed', 'bad hello') })).toBe('handshake failed: bad hello');
+    expect(linkText({ online: false, link: link('cert_changed') })).toBe('certificate changed');
+    expect(linkText({ online: false, link: link('rejected', 'wrong token') })).toBe('refused: wrong token');
+  });
+  it('explains the address errors', () => {
+    expect(errorText('bad_address')).toBe(
+      'Enter an IP address or host name, with an optional port (for example 192.0.2.50:8444).',
+    );
+    expect(errorText('address_in_use')).toBe('Another collector already uses this address.');
   });
 });

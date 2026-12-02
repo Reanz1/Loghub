@@ -5,6 +5,8 @@
 #   sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token lhc_... \
 #        --fingerprint sha256:<64 hex> [--init systemd|openrc] [--binary PATH] [--allow DIR]...
 #        [--token-file FILE] [--no-enable] [--no-start]
+#   sudo ./install.sh --listen 0.0.0.0:8444 --allow-from 192.0.2.10 --token lhc_... \
+#        --fingerprint sha256:<64 hex>      listen mode: the hub connects to this host
 #   ./install.sh --dry-run ...        print the plan, change nothing
 #   sudo ./install.sh --uninstall [--purge]
 #
@@ -28,17 +30,21 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 readonly SCRIPT_DIR
 
 binary="$SCRIPT_DIR/loghub-collector"
-hub_url="" token="" token_file="" fingerprint="" init=""
+hub_url="" listen="" allow_from_toml="" token="" token_file="" fingerprint="" init=""
 allow_toml=""
 dry_run=0 uninstall=0 purge=0 enable=1 start=1
 
 usage() {
   cat <<'USAGE'
 Usage: install.sh --hub-url URL --token TOKEN --fingerprint FP [options]
+       install.sh --listen HOST:PORT [--allow-from IP]... --token TOKEN --fingerprint FP [options]
        install.sh --uninstall [--purge] [--init systemd|openrc]
 
-Required for install:
-  --hub-url URL        wss://HOST:PORT of the hub
+Required for install (exactly one of --hub-url and --listen):
+  --hub-url URL        wss://HOST:PORT of the hub (this host connects to the hub)
+  --listen HOST:PORT   listen mode: the hub connects to this host, e.g. 0.0.0.0:8444
+  --allow-from IP      with --listen: only this hub address may connect (repeatable;
+                       without it any address may connect, not recommended)
   --token TOKEN        collector token from the hub
   --token-file FILE    read the token from FILE instead (keeps it out of `ps`)
   --fingerprint FP     hub certificate fingerprint, sha256:<64 hex>
@@ -75,6 +81,12 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --binary) need_val "$@"; binary="$2"; shift 2 ;;
     --hub-url) need_val "$@"; hub_url="$2"; shift 2 ;;
+    --listen) need_val "$@"; listen="$2"; shift 2 ;;
+    --allow-from)
+      need_val "$@"
+      case "$2" in ''|*[!0-9A-Fa-f.:]*) die "--allow-from must be an IP address (digits, a-f, . and :): $2" ;; esac
+      allow_from_toml="$allow_from_toml\"$2\", "
+      shift 2 ;;
     --token) need_val "$@"; token="$2"; shift 2 ;;
     --token-file) need_val "$@"; token_file="$2"; shift 2 ;;
     --fingerprint) need_val "$@"; fingerprint="$2"; shift 2 ;;
@@ -138,10 +150,12 @@ case "$init" in
   systemd) svc_src="$SCRIPT_DIR/loghub-collector.service"; tool="systemctl"
     restart_cmd="systemctl restart loghub-collector.service"
     stop_cmd="systemctl stop loghub-collector.service"
+    status_hint="systemctl status loghub-collector"
     logs_hint="journalctl -u loghub-collector" ;;
   openrc) svc_src="$SCRIPT_DIR/loghub-collector.initd"; tool="rc-service"
     restart_cmd="rc-service loghub-collector restart"
     stop_cmd="rc-service loghub-collector stop"
+    status_hint="rc-service loghub-collector status"
     logs_hint="$LOG_FILE" ;;
   *) die "--init must be systemd or openrc" ;;
 esac
@@ -192,20 +206,35 @@ if [ -n "$token_file" ]; then
   IFS= read -r token <"$token_file" || [ -n "$token" ] || die "--token-file is empty: $token_file"
   token="${token%"$cr"}"
 fi
-[ -n "$hub_url" ] || die "--hub-url is required"
+if [ -n "$hub_url" ] && [ -n "$listen" ]; then die "use --hub-url or --listen, not both"; fi
+[ -n "$hub_url" ] || [ -n "$listen" ] || die "--hub-url or --listen is required"
+if [ -n "$allow_from_toml" ] && [ -z "$listen" ]; then die "--allow-from only works with --listen"; fi
 [ -n "$token" ] || die "--token is required"
 [ -n "$fingerprint" ] || die "--fingerprint is required"
-case "$hub_url" in
-  wss://?*) ;;
-  *) die "--hub-url must start with wss://" ;;
-esac
+if [ -n "$hub_url" ]; then
+  case "$hub_url" in
+    wss://?*) ;;
+    *) die "--hub-url must start with wss://" ;;
+  esac
+else
+  case "$listen" in
+    *[!]0-9A-Fa-f.:[]*|*:) die "--listen must be HOST:PORT, for example 0.0.0.0:8444" ;;
+    ?*:?*) ;;
+    *) die "--listen must be HOST:PORT, for example 0.0.0.0:8444" ;;
+  esac
+  listen_port="${listen##*:}"
+  case "$listen_port" in *[!0-9]*) die "--listen port must be a number from 1 to 65535" ;; esac
+  { [ "${#listen_port}" -le 5 ] && [ "$listen_port" -ge 1 ] && [ "$listen_port" -le 65535 ]; } \
+    || die "--listen port must be a number from 1 to 65535"
+  allow_from_toml="[${allow_from_toml%, }]"
+fi
 case "$fingerprint" in
   sha256:*) fp_hex="${fingerprint#sha256:}" ;;
   *) fp_hex="" ;;
 esac
 case "$fp_hex" in *[!0123456789abcdefABCDEF]*) fp_hex="" ;; esac
 [ "${#fp_hex}" -eq 64 ] || die "--fingerprint must be sha256: followed by 64 hex characters"
-for v in "$hub_url" "$token" "$fingerprint"; do check_chars "$v"; done
+for v in "$hub_url" "$listen" "$token" "$fingerprint"; do check_chars "$v"; done
 [ -n "$allow_toml" ] || allow_toml='"/var/log", '
 allow_toml="[${allow_toml%, }]"
 
@@ -240,7 +269,12 @@ else
   echo "  service:     $svc_src -> $INITD_DST (runlevel default)"
 fi
 echo "  config:      $CONF (0640 root:$SVC_USER)"
-echo "    hub_url:     $hub_url"
+if [ -n "$listen" ]; then
+  echo "    listen:      $listen"
+  echo "    allow_from:  $([ "$allow_from_toml" = "[]" ] && echo 'any address (not recommended)' || echo "$allow_from_toml")"
+else
+  echo "    hub_url:     $hub_url"
+fi
 echo "    token:       ********"
 echo "    fingerprint: $fingerprint"
 echo "    allow:       $allow_toml"
@@ -284,13 +318,25 @@ else
   trap 'rm -f "$tmp"' EXIT
   chmod 0640 "$tmp"
   chown "root:$SVC_USER" "$tmp"
-  cat >"$tmp" <<TOML
+  if [ -n "$listen" ]; then
+    cat >"$tmp" <<TOML
+# Written by install.sh. Contains the collector token: keep mode 0640.
+mode = "listen"
+listen = "$listen"
+allow_from = $allow_from_toml
+token = "$token"
+fingerprint = "$fingerprint"
+allow = $allow_toml
+TOML
+  else
+    cat >"$tmp" <<TOML
 # Written by install.sh. Contains the collector token: keep mode 0640.
 hub_url = "$hub_url"
 token = "$token"
 fingerprint = "$fingerprint"
 allow = $allow_toml
 TOML
+  fi
   mv -f "$tmp" "$CONF"
   trap - EXIT
 fi
@@ -342,4 +388,22 @@ if [ "$start" -eq 0 ]; then
   exit 0
 fi
 $restart_cmd
+# A service can start and fail at once (for example a sandbox the host cannot
+# set up): check for about 5 s that it stays active.
+svc_active() {
+  if [ "$init" = systemd ]; then
+    systemctl is-active --quiet loghub-collector.service
+  else
+    rc-service loghub-collector status >/dev/null 2>&1
+  fi
+}
+n=0
+while [ "$n" -lt 5 ]; do
+  sleep 1
+  n=$((n + 1))
+  if ! svc_active; then
+    log "loghub-collector did not stay running; see: $status_hint, $logs_hint"
+    exit 1
+  fi
+done
 log "loghub-collector is running; logs: $logs_hint"

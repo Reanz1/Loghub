@@ -116,7 +116,7 @@ One program per guest. The owner decided it runs on every guest.
 
 **Pipeline:** read → attach timestamp and detected level (error, warning, info, debug, unknown) → mask → batch → send.
 
-**Transport:** the collector opens an outbound WebSocket to the hub and authenticates with its collector token. Guests open no inbound ports. The hub pushes that collector's configuration down the same connection (file paths, masking rules, ignore rules, sample interval), so the Settings page controls every collector without touching the guests.
+**Transport:** the collector opens an outbound WebSocket to the hub and authenticates with its collector token. Guests open no inbound ports. (Opt-in exception for networks that must not reach the hub: listen mode, where the hub dials the collector; see [2026-12-02-listen-mode-design.md](2026-12-02-listen-mode-design.md).) The hub pushes that collector's configuration down the same connection (file paths, masking rules, ignore rules, sample interval), so the Settings page controls every collector without touching the guests.
 
 **Local configuration** is only the hub address and the token. Everything else comes from the hub.
 

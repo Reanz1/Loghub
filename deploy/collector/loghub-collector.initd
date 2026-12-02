@@ -15,7 +15,7 @@ umask=0077
 # typo (--no_new_privs), which stops the service from starting.
 
 # supervise-daemon restarts the collector whatever its exit code. A bad
-# config (exit 2) or a rejected token (exit 3) fails within seconds, so it
+# config (exit 2) or a rejected token (exit 3, dial mode only) fails within seconds, so it
 # hits the limit of 5 restarts in 60 s; the service then shows as failed.
 supervisor="supervise-daemon"
 respawn_delay=5

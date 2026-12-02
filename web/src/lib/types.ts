@@ -65,6 +65,7 @@ export interface MetricsMsg {
   hosts: Record<string, HostMetrics>;
   sources: Record<string, SourceMetrics>;
 }
+export type LinkState = 'connecting' | 'connected' | 'unreachable' | 'handshake_failed' | 'cert_changed' | 'rejected';
 export interface CollectorRow {
   id: string;
   host_id: string;
@@ -73,6 +74,10 @@ export interface CollectorRow {
   version: string | null;
   cipher: string | null;
   last_seen_ms: number | null;
+  mode: 'dial' | 'listen';
+  address: string | null;
+  peer_fingerprint: string | null;
+  link: { state: LinkState; detail: string; since_ms: number } | null;
 }
 export interface EnrolResponse {
   collector_id: string;
@@ -80,6 +85,9 @@ export interface EnrolResponse {
   token: string;
   fingerprint: string;
   hub_url: string;
+  mode: 'dial' | 'listen';
+  address: string | null;
+  allow_from: string | null;
   commands: { systemd: string; openrc: string; docker_compose: string };
 }
 export interface ProxmoxStatus {

@@ -26,6 +26,9 @@ base64.workspace = true
 chacha20poly1305.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+# Serves `/ingest/v1` on connections the hub dials (listen mode).
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
 # umask(2) at startup; already in the tree via tokio.
 libc.workspace = true
 rand.workspace = true
@@ -41,7 +44,8 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std", "ansi"] }
 url.workspace = true

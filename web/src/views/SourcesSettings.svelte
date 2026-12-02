@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { ApiError, apiFetch, postJson } from '../lib/api';
-  import { ago, apiErrorText, hostRemoveBlocked, plural, pollStatusText, proxmoxSaveError } from '../lib/format';
+  import { ago, apiErrorText, connectionText, hostRemoveBlocked, linkText, plural, pollStatusText, proxmoxSaveError } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { CollectorRow, Host, ProxmoxDisconnectResult, ProxmoxSettings, ProxmoxStatus, ProxmoxTestResult } from '../lib/types';
   import AddCollectorDialog from './AddCollectorDialog.svelte';
@@ -198,6 +198,55 @@
     }
   }
 
+  let editing = $state<string | null>(null);
+  let editValue = $state('');
+  let editError = $state<string | null>(null);
+
+  function startEdit(c: CollectorRow) {
+    editing = c.id;
+    editValue = c.address ?? '';
+    editError = null;
+  }
+
+  /** PATCHes `c`; returns the error text, or null on success. */
+  async function patchCollector(c: CollectorRow, body: Record<string, unknown>): Promise<string | null> {
+    try {
+      await postJson<unknown>(`/api/v1/collectors/${encodeURIComponent(c.id)}`, body, 'PATCH');
+      await loadCollectors();
+      return null;
+    } catch (err) {
+      return apiErrorText(err);
+    }
+  }
+
+  async function saveEdit(c: CollectorRow) {
+    const v = editValue.trim();
+    const name = c.host_name ?? c.host_id;
+    if (!v && c.mode === 'dial') {
+      editing = null;
+      return;
+    }
+    if (!v && !confirm(`Switch ${name} to "collector connects to the hub"? The hub stops connecting to it.`)) return;
+    if (
+      v &&
+      c.mode === 'dial' &&
+      !confirm(`Switch ${name} to "hub connects to the collector"? Reinstall the collector in listen mode, or it stops sending.`)
+    )
+      return;
+    editError = null;
+    const err = await patchCollector(c, { address: v || null });
+    if (err === null) editing = null;
+    else editError = err;
+  }
+
+  async function forgetCert(c: CollectorRow) {
+    const name = c.host_name ?? c.host_id;
+    if (!confirm(`Forget the pinned certificate of ${name}? The next connection that presents this collector's token is trusted.`)) return;
+    collectorsError = null;
+    const err = await patchCollector(c, { forget_fingerprint: true });
+    if (err !== null) collectorsError = err;
+  }
+
   async function remove(c: CollectorRow) {
     if (!confirm(`Remove collector for ${c.host_name ?? c.host_id}?`)) return;
     try {
@@ -269,17 +318,40 @@
   {:else}
     <table>
       <thead>
-        <tr><th>Host</th><th>Status</th><th>Version</th><th>Cipher</th><th>Last seen</th><th><span class="sr-only">Actions</span></th></tr>
+        <tr><th>Host</th><th class="col-conn">Connection</th><th>Status</th><th>Version</th><th>Last seen</th><th><span class="sr-only">Actions</span></th></tr>
       </thead>
       <tbody>
         {#each collectors as c (c.id)}
           <tr>
             <td>{c.host_name ?? c.host_id}</td>
-            <td>{c.online ? 'online' : 'offline'}</td>
-            <td>{c.version ?? '–'}</td>
-            <td>{c.cipher ?? '–'}</td>
-            <td>{ago(c.last_seen_ms)}</td>
-            <td><button type="button" class="btn btn-quiet" onclick={() => remove(c)}>Remove</button></td>
+            <td>
+              {#if editing === c.id}
+                <form onsubmit={(e) => { e.preventDefault(); void saveEdit(c); }}>
+                  <input type="text" aria-label="Collector address" bind:value={editValue} autocomplete="off" />
+                  <button type="submit" class="btn btn-primary">Save</button>
+                  <button type="button" class="btn" onclick={() => (editing = null)}>Cancel</button>
+                  {#if editError}<p role="alert" class="error">{editError}</p>{/if}
+                </form>
+              {:else}
+                {connectionText(c)}
+                {#if c.mode === 'listen'}
+                  <div class="muted cert-line">{c.peer_fingerprint ? `cert ${c.peer_fingerprint}` : 'cert not pinned yet'}</div>
+                {/if}
+              {/if}
+            </td>
+            <td>{linkText(c)}</td>
+            <td>
+              {c.version ?? '–'}
+              {#if c.cipher}<div class="muted cert-line">{c.cipher}</div>{/if}
+            </td>
+            <td class="nowrap">{ago(c.last_seen_ms)}</td>
+            <td class="nowrap">
+              <button type="button" class="btn btn-quiet" onclick={() => startEdit(c)}>Address…</button>
+              {#if c.link?.state === 'cert_changed'}
+                <button type="button" class="btn btn-quiet" onclick={() => forgetCert(c)}>Forget certificate</button>
+              {/if}
+              <button type="button" class="btn btn-quiet" onclick={() => remove(c)}>Remove</button>
+            </td>
           </tr>
         {/each}
       </tbody>

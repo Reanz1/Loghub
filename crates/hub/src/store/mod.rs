@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use loghub_proto::{ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, Stream};
+use loghub_tls::Fingerprint;
 
 use crate::auth::scope::Scope;
 
@@ -83,6 +84,8 @@ pub struct CollectorRow {
     pub last_seen_ms: Option<i64>,
     pub version: Option<String>,
     pub cipher: Option<String>,
+    pub dial_addr: Option<String>,
+    pub peer_fingerprint: Option<Fingerprint>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +257,17 @@ pub trait Store: Send + Sync {
         ts_ms: i64,
     ) -> Result<()>;
     fn list_collectors(&self) -> Result<Vec<CollectorRow>>;
+    /// Sets both link columns. `NotFound` when the collector does not exist;
+    /// `AlreadyExists` when another collector has that address.
+    fn set_collector_link(
+        &self,
+        id: &CollectorId,
+        dial_addr: Option<&str>,
+        peer_fingerprint: Option<&Fingerprint>,
+    ) -> Result<()>;
+    /// Stores `fp` only if no fingerprint is stored. True when the stored value
+    /// equals `fp` afterwards. `NotFound` when the collector does not exist.
+    fn pin_collector_peer(&self, id: &CollectorId, fp: &Fingerprint) -> Result<bool>;
     /// Deletes the collector only; its host, sources and logs stay.
     fn delete_collector(&self, id: &CollectorId) -> Result<()>;
 
