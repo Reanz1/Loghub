@@ -320,6 +320,18 @@ const STYLES: [&str; 2] = ["papercraft", "minimal"];
 pub struct Appearance {
     pub style: String,
     pub reduce_motion: bool,
+    /// Keep stopped guests and containers off the board.
+    #[serde(default = "yes")]
+    pub hide_stopped: bool,
+    /// Guest trays start folded shut.
+    #[serde(default = "yes")]
+    pub trays_closed: bool,
+}
+
+/// Serde default for the board options: on, also for values stored by a
+/// hub that did not know them yet.
+fn yes() -> bool {
+    true
 }
 
 impl Default for Appearance {
@@ -327,6 +339,8 @@ impl Default for Appearance {
         Appearance {
             style: "papercraft".into(),
             reduce_motion: false,
+            hide_stopped: true,
+            trays_closed: true,
         }
     }
 }

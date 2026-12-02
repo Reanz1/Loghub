@@ -6,8 +6,10 @@
    * offline guests stay on the board and say so on a note pinned in the tray
    * until that changes (lib/pinned.ts). The stamp folds the tray shut:
    * its flaps close over the contents and are taped down (lib/tray.ts).
+   * A tray can start shut (Settings, Appearance); shut with nothing to read,
+   * it says so in a few words of paint marker on the tape.
    */
-  import { flushSync, type Snippet } from 'svelte';
+  import { flushSync, untrack, type Snippet } from 'svelte';
   import FoldedBox from './FoldedBox.svelte';
   import Gauge from './Gauge.svelte';
   import StampArt from './StampArt.svelte';
@@ -23,23 +25,49 @@
     linesOf,
     skippedOf,
     onopen,
+    startClosed = false,
+    logsKnown = () => true,
+    stoppedHidden = 0,
   }: {
     host: Host;
     sources: Source[];
     linesOf: (id: number) => LogRow[];
     skippedOf: (id: number) => number;
     onopen: (source: Source, el: HTMLElement) => void;
+    /** Folded shut or open, until the reader toggles this tray. */
+    startClosed?: boolean;
+    /** The source's history has arrived, so "no lines" really means none. */
+    logsKnown?: (s: Source) => boolean;
+    /** Containers kept off this tray for being stopped. */
+    stoppedHidden?: number;
   } = $props();
 
   /** Where the tray is going (the label's state). */
-  let collapsed = $state(false);
+  let collapsed = $state(untrack(() => startClosed));
   /** Closed and at rest: the floor is out of the layout and the lid shows. */
-  let shut = $state(false);
+  let shut = $state(untrack(() => startClosed));
   /** A fold or unfold is running. */
   let moving = $state(false);
   let root: HTMLElement;
   let anims: Animation[] = [];
   let run_id = 0;
+  /** The reader has toggled this tray; from then on startClosed no longer moves it. */
+  let touched = false;
+
+  // Follow startClosed (the hub's setting arriving, a search opening the
+  // trays) until the reader takes over; no animation for these.
+  $effect(() => {
+    const want = startClosed;
+    untrack(() => {
+      if (touched || collapsed === want) return;
+      release(anims);
+      anims = [];
+      run_id++;
+      collapsed = want;
+      shut = want;
+      moving = false;
+    });
+  });
 
   const running = $derived(isRunning(host));
   const removed = $derived(isRemoved(host));
@@ -47,6 +75,8 @@
   const collector = $derived(collectorLabel(host));
   const look = $derived(lookOf(host.id));
   const stamp = $derived(stampLook(host));
+  /** No log lines on any of the guest's sources, hidden ones included (true with none), once known. */
+  const noLogs = $derived(host.sources.every((s) => logsKnown(s) && linesOf(s.id).length === 0));
   const collectorState = $derived(!host.collector ? 'none' : host.collector.online ? 'online' : 'offline');
 
   // The back flap is hinged at the back rim, above the header row, so the lid
@@ -63,6 +93,7 @@
   });
 
   function toggle() {
+    touched = true;
     const els = trayEls(root);
     const closing = !collapsed;
     // Mid-move: read where every part is before letting go of it.
@@ -97,6 +128,7 @@
 {/snippet}
 {#snippet removedNote()}Removed from Proxmox. Its stored logs stay until they age out.{/snippet}
 {#snippet stoppedNote()}Stopped. Its figures and logs come back when it starts.{/snippet}
+{#snippet stoppedContainersNote()}Its containers are all stopped.{/snippet}
 {#snippet filterNote()}No boxes match the filter.{/snippet}
 {#snippet collectorNote()}
   Proxmox reports its CPU and RAM. For logs, <a href="/settings/sources" data-nav>add a collector</a>.
@@ -156,7 +188,7 @@
             </svg>
           {/if}
         </span>
-        <span class="sr-only">{collapsed ? ', folded shut' : ''}</span>
+        <span class="sr-only">{collapsed ? ', folded shut' : ''}{collapsed && noLogs ? ', no logs' : ''}</span>
       </button>
     </h2>
     <span class="tray-kind">{kindLabel(host)}{host.node ? ` on ${host.node}` : ''}</span>
@@ -168,6 +200,7 @@
     {:else}
       <span class="stamp tray-stamp">{host.status}</span>
     {/if}
+    {#if shut && noLogs}<span class="tray-nologs" aria-hidden="true">no logs</span>{/if}
     <span class="sticker sticker-{collectorState}">{collector}</span>
   </header>
   <div class="tray-body" data-tray-body>
@@ -189,6 +222,8 @@
           {@render note(removedNote)}
         {:else if !running}
           {@render note(stoppedNote)}
+        {:else if stoppedHidden > 0 && stoppedHidden === host.sources.length}
+          {@render note(stoppedContainersNote)}
         {:else if host.sources.length > 0}
           {@render note(filterNote)}
         {:else if !host.collector}

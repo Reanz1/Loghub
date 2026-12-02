@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { hostStale, isRemoved, isRunning, isUpdatesLog, kindLabel, sourceStale, sourceTag, stockFor, STOCKS, summary, visibleHosts } from './board';
+import {
+  hiddenCounts,
+  hiddenText,
+  hostStale,
+  isRemoved,
+  isRunning,
+  isStoppedContainer,
+  isUpdatesLog,
+  kindLabel,
+  sourceStale,
+  sourceTag,
+  stockFor,
+  STOCKS,
+  summary,
+  visibleHosts,
+  visibleSources,
+} from './board';
 import type { Host, LogRow, Source } from './types';
 
 const src = (id: number, name: string, extra: Partial<Source> = {}): Source => ({
@@ -50,21 +66,21 @@ describe('visibleHosts', () => {
     host('win-test', { status: 'stopped', metrics: null }),
   ];
   it('keeps every tray with no filter, guests with boxes first', () => {
-    const v = visibleHosts([hosts[1], hosts[0]], { query: '', errorsOnly: false, sort: 'name' }, of);
+    const v = visibleHosts([hosts[1], hosts[0]], { query: '', errorsOnly: false, sort: 'name', hideStopped: false }, of);
     expect(v.map((x) => x.host.name)).toEqual(['docker-main', 'win-test']);
   });
   it('errors only keeps boxes with errors', () => {
-    const v = visibleHosts(hosts, { query: '', errorsOnly: true, sort: 'name' }, of);
+    const v = visibleHosts(hosts, { query: '', errorsOnly: true, sort: 'name', hideStopped: false }, of);
     expect(v.map((x) => x.sources.map((s) => s.name))).toEqual([['media']]);
   });
   it('searches source, stack and guest names', () => {
-    expect(visibleHosts(hosts, { query: 'WEB', errorsOnly: false, sort: 'name' }, of)[0].sources.map((s) => s.name)).toEqual(['web']);
-    expect(visibleHosts(hosts, { query: 'win', errorsOnly: false, sort: 'name' }, of).map((x) => x.host.name)).toEqual(['win-test']);
+    expect(visibleHosts(hosts, { query: 'WEB', errorsOnly: false, sort: 'name', hideStopped: false }, of)[0].sources.map((s) => s.name)).toEqual(['web']);
+    expect(visibleHosts(hosts, { query: 'win', errorsOnly: false, sort: 'name', hideStopped: false }, of).map((x) => x.host.name)).toEqual(['win-test']);
   });
   it('puts running guests first and stopped ones last, even with boxes', () => {
     const v = visibleHosts(
       [host('a-stopped', { status: 'stopped', sources: [src(5, 'old')] }), host('z-idle'), host('m-boxes', { sources: [src(6, 'app')] })],
-      { query: '', errorsOnly: false, sort: 'name' },
+      { query: '', errorsOnly: false, sort: 'name', hideStopped: false },
       of,
     );
     expect(v.map((x) => x.host.name)).toEqual(['m-boxes', 'z-idle', 'a-stopped']);
@@ -75,10 +91,10 @@ describe('visibleHosts', () => {
       sources: [src(7, 'a-exited', { state: 'exited', metrics: null }), src(8, 'b-up'), src(9, 'c-up', { metrics: busy })],
     });
     for (const sort of ['name', 'cpu', 'ram', 'errors'] as const) {
-      const names = visibleHosts([h], { query: '', errorsOnly: false, sort }, of)[0].sources.map((s) => s.name);
+      const names = visibleHosts([h], { query: '', errorsOnly: false, sort, hideStopped: false }, of)[0].sources.map((s) => s.name);
       expect(names.at(-1)).toBe('a-exited');
     }
-    const byRam = visibleHosts([h], { query: '', errorsOnly: false, sort: 'ram' }, of)[0].sources.map((s) => s.name);
+    const byRam = visibleHosts([h], { query: '', errorsOnly: false, sort: 'ram', hideStopped: false }, of)[0].sources.map((s) => s.name);
     expect(byRam).toEqual(['c-up', 'b-up', 'a-exited']);
   });
   it('puts update logs first, before running containers, in every sort', () => {
@@ -86,7 +102,7 @@ describe('visibleHosts', () => {
     const upd = src(10, 'alpine updates', { kind: 'file', key: 'file:/var/log/alpine-updates.log', metrics: null });
     const h = host('d', { sources: [src(11, 'a-app', { metrics: busy }), upd, src(12, 'b-gone', { state: 'exited' })] });
     for (const sort of ['name', 'cpu', 'ram', 'errors'] as const) {
-      const names = visibleHosts([h], { query: '', errorsOnly: false, sort }, of)[0].sources.map((s) => s.name);
+      const names = visibleHosts([h], { query: '', errorsOnly: false, sort, hideStopped: false }, of)[0].sources.map((s) => s.name);
       expect(names).toEqual(['alpine updates', 'a-app', 'b-gone']);
     }
   });
@@ -98,8 +114,100 @@ describe('visibleHosts', () => {
     expect(sourceTag({ kind: 'container', key: 'docker:web', stack: 'media' })).toBe('media');
   });
   it('sorts boxes by errors, most first', () => {
-    const v = visibleHosts(hosts, { query: '', errorsOnly: false, sort: 'errors' }, of);
+    const v = visibleHosts(hosts, { query: '', errorsOnly: false, sort: 'errors', hideStopped: false }, of);
     expect(v[0].sources.map((s) => s.name)).toEqual(['media', 'web']);
+  });
+});
+
+describe('hiding stopped guests and containers', () => {
+  const on = { query: '', errorsOnly: false, sort: 'name' as const, hideStopped: true };
+  const off = { ...on, hideStopped: false };
+  const none = () => undefined;
+  const upd = src(20, 'debian updates', { kind: 'file', key: 'file:/var/log/debian-updates.log', state: 'unknown', metrics: null });
+  const docker = host('docker-main', {
+    sources: [
+      src(21, 'web'),
+      src(22, 'old-job', { state: 'exited' }),
+      src(23, 'never-run', { state: 'created' }),
+      src(24, 'loop', { state: 'restarting' }),
+      src(25, 'frozen', { state: 'paused' }),
+      src(26, 'lost', { state: 'unknown' }),
+      upd,
+    ],
+  });
+  const names = (h: Host, f = on) => visibleSources(h, f, none).map((s) => s.name);
+
+  it('counts only exited and created containers as stopped', () => {
+    expect(isStoppedContainer({ kind: 'container', state: 'exited' })).toBe(true);
+    expect(isStoppedContainer({ kind: 'container', state: 'created' })).toBe(true);
+    for (const state of ['running', 'restarting', 'paused', 'unknown'] as const) {
+      expect(isStoppedContainer({ kind: 'container', state })).toBe(false);
+    }
+    expect(isStoppedContainer({ kind: 'file', state: 'exited' })).toBe(false);
+    expect(isStoppedContainer({ kind: 'journal', state: 'created' })).toBe(false);
+  });
+  it('drops exited and created containers, never update logs, restarting or paused ones', () => {
+    expect(names(docker)).toEqual(['debian updates', 'web', 'frozen', 'loop', 'lost']);
+    expect(names(docker, off)).toEqual(['debian updates', 'web', 'frozen', 'loop', 'lost', 'never-run', 'old-job']);
+  });
+  it('drops guests that are not running, removed ones too', () => {
+    const hosts = [
+      docker,
+      host('stopped-vm', { status: 'stopped', metrics: null, sources: [src(30, 'x')] }),
+      host('gone-lxc', { kind: 'lxc', status: 'removed', metrics: null }),
+    ];
+    expect(visibleHosts(hosts, on, none).map((r) => r.host.name)).toEqual(['docker-main']);
+    expect(visibleHosts(hosts, off, none).map((r) => r.host.name)).toEqual(['docker-main', 'stopped-vm', 'gone-lxc']);
+  });
+  it('keeps a standalone host while its collector is online', () => {
+    const lone = host('lone', { kind: 'standalone', status: null, vmid: null, metrics: null });
+    expect(visibleHosts([lone], on, none).map((r) => r.host.name)).toEqual(['lone']);
+  });
+  it('keeps the tray of a running guest whose containers are all stopped, and counts them', () => {
+    const idle = host('idle', { sources: [src(40, 'a', { state: 'exited' }), src(41, 'b', { state: 'created' })] });
+    const [row] = visibleHosts([idle], on, none);
+    expect(row.sources).toEqual([]);
+    expect(row.stoppedHidden).toBe(2);
+    expect(row.stoppedHidden).toBe(row.host.sources.length);
+  });
+  it('carries how many containers were hidden for being stopped, 0 when the option is off', () => {
+    expect(visibleHosts([docker], on, none)[0].stoppedHidden).toBe(2);
+    expect(visibleHosts([docker], off, none)[0].stoppedHidden).toBe(0);
+  });
+  it('counts only stopped containers that passed the search and "Errors only"', () => {
+    // A guest-name hit keeps every box, so both stopped ones count.
+    expect(visibleHosts([docker], { ...on, query: 'docker' }, none).map((r) => r.stoppedHidden)).toEqual([2]);
+    // A box-name hit that is itself stopped leaves nothing to show: no tray.
+    expect(visibleHosts([docker], { ...on, query: 'old' }, none)).toEqual([]);
+    // One stopped container has errors, the other has none: only the first counts.
+    const lines = new Map<number, LogRow[]>([[21, [line(1, 'error')]], [22, [line(2, 'error')]]]);
+    const errs = visibleHosts([docker], { ...on, errorsOnly: true }, (id) => lines.get(id));
+    expect(errs.map((r) => r.sources.map((s) => s.name))).toEqual([['web']]);
+    expect(errs.map((r) => r.stoppedHidden)).toEqual([1]);
+  });
+  it('with the option off changes nothing', () => {
+    const hosts = [docker, host('stopped-vm', { status: 'stopped', metrics: null, sources: [src(30, 'x', { state: 'exited' })] })];
+    const rows = visibleHosts(hosts, off, none);
+    expect(rows.map((r) => r.sources.length)).toEqual([7, 1]);
+    expect(rows.every((r) => r.stoppedHidden === 0)).toBe(true);
+  });
+
+  it('counts hidden guests, and stopped containers on running guests only', () => {
+    const hosts = [
+      docker,
+      host('stopped-vm', { status: 'stopped', metrics: null, sources: [src(30, 'x', { state: 'exited' })] }),
+      host('gone-lxc', { kind: 'lxc', status: 'removed', metrics: null }),
+    ];
+    expect(hiddenCounts(hosts)).toEqual({ guests: 2, containers: 2 });
+    expect(hiddenCounts([])).toEqual({ guests: 0, containers: 0 });
+  });
+  it('says what is hidden', () => {
+    expect(hiddenText({ guests: 0, containers: 0 })).toBe('');
+    expect(hiddenText({ guests: 2, containers: 5 })).toBe('2 stopped guests and 5 stopped containers are hidden.');
+    expect(hiddenText({ guests: 1, containers: 1 })).toBe('1 stopped guest and 1 stopped container are hidden.');
+    expect(hiddenText({ guests: 1, containers: 0 })).toBe('1 stopped guest is hidden.');
+    expect(hiddenText({ guests: 0, containers: 3 })).toBe('3 stopped containers are hidden.');
+    expect(hiddenText({ guests: 0, containers: 1 })).toBe('1 stopped container is hidden.');
   });
 });
 

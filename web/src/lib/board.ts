@@ -8,6 +8,8 @@ export interface Filters {
   query: string;
   errorsOnly: boolean;
   sort: SortKey;
+  /** Keep stopped and removed guests, and exited containers, off the board. */
+  hideStopped: boolean;
 }
 export type LinesOf = (sourceId: number) => LogRow[] | undefined;
 
@@ -65,6 +67,13 @@ export function collectorLabel(h: Pick<Host, 'collector'>): string {
 export const isUpdatesLog = (s: Pick<Source, 'kind' | 'key'>): boolean =>
   s.kind === 'file' && s.key.endsWith('-updates.log');
 
+/**
+ * An exited or never-started container. Restarting, paused and unknown ones
+ * are not stopped: a restart loop is a problem to see.
+ */
+export const isStoppedContainer = (s: Pick<Source, 'kind' | 'state'>): boolean =>
+  s.kind === 'container' && (s.state === 'exited' || s.state === 'created');
+
 /** The tag a box shows: "updates" for an update log, else its stack. */
 export const sourceTag = (s: Pick<Source, 'kind' | 'key' | 'stack'>): string | null =>
   isUpdatesLog(s) ? 'updates' : s.stack;
@@ -86,16 +95,19 @@ function sourceKey(s: Source, sort: SortKey, linesOf: LinesOf): number {
   return 0;
 }
 
-/** The sources of `host` that pass the filters, in the chosen order. */
-export function visibleSources(host: Host, f: Filters, linesOf: LinesOf): Source[] {
+/** True when the source matches the search and "Errors only", before the stopped rule. */
+function matchesFilters(host: Host, s: Source, f: Filters, linesOf: LinesOf): boolean {
   const q = f.query.trim().toLowerCase();
   const hostHit = q !== '' && host.name.toLowerCase().includes(q);
-  let list = host.sources.filter((s) => {
-    if (q && !hostHit && !s.name.toLowerCase().includes(q) && !(s.stack ?? '').toLowerCase().includes(q)) {
-      return false;
-    }
-    return !f.errorsOnly || errorCount(linesOf(s.id)) > 0;
-  });
+  if (q && !hostHit && !s.name.toLowerCase().includes(q) && !(s.stack ?? '').toLowerCase().includes(q)) {
+    return false;
+  }
+  return !f.errorsOnly || errorCount(linesOf(s.id)) > 0;
+}
+
+/** The sources of `host` that pass the filters, in the chosen order. */
+export function visibleSources(host: Host, f: Filters, linesOf: LinesOf): Source[] {
+  let list = host.sources.filter((s) => matchesFilters(host, s, f, linesOf) && !(f.hideStopped && isStoppedContainer(s)));
   // Update logs always first, then running containers, exited and other
   // stopped ones last; within each, the chosen order.
   list = [...list].sort(
@@ -108,12 +120,31 @@ export function visibleSources(host: Host, f: Filters, linesOf: LinesOf): Source
   return list;
 }
 
-/** Hosts to show as trays, with their visible sources. Filters hide trays with nothing left. */
-export function visibleHosts(hosts: Host[], f: Filters, linesOf: LinesOf): { host: Host; sources: Source[] }[] {
+/** A tray to show, its visible sources, and how many sources the stopped rule alone hid. */
+export interface TrayRow {
+  host: Host;
+  sources: Source[];
+  stoppedHidden: number;
+}
+
+/**
+ * Hosts to show as trays, with their visible sources. Filters hide trays with
+ * nothing left. Hiding stopped drops guests that are not running, but a
+ * running guest whose containers are all stopped keeps its tray.
+ */
+export function visibleHosts(hosts: Host[], f: Filters, linesOf: LinesOf): TrayRow[] {
   const q = f.query.trim().toLowerCase();
   const filtering = q !== '' || f.errorsOnly;
   const rows = hosts
-    .map((host) => ({ host, sources: visibleSources(host, f, linesOf) }))
+    .filter((host) => !f.hideStopped || isRunning(host))
+    .map((host) => ({
+      host,
+      sources: visibleSources(host, f, linesOf),
+      // Dropped only for being stopped: they passed the search and "Errors only".
+      stoppedHidden: f.hideStopped
+        ? host.sources.filter((s) => isStoppedContainer(s) && matchesFilters(host, s, f, linesOf)).length
+        : 0,
+    }))
     .filter(({ host, sources }) => !filtering || sources.length > 0 || (q !== '' && !f.errorsOnly && host.name.toLowerCase().includes(q)));
   const key = (h: Host, sources: Source[]) => {
     if (f.sort === 'cpu') return h.metrics?.cpu_pct ?? -1;
@@ -130,6 +161,27 @@ export function visibleHosts(hosts: Host[], f: Filters, linesOf: LinesOf): { hos
       (f.sort === 'name' ? 0 : key(b.host, b.sources) - key(a.host, a.sources)) ||
       byName(a.host, b.host),
   );
+}
+
+/** What the stopped rule hides, whatever the search says: guests not running, and stopped containers on running guests. */
+export function hiddenCounts(hosts: Host[]): { guests: number; containers: number } {
+  let guests = 0;
+  let containers = 0;
+  for (const h of hosts) {
+    if (!isRunning(h)) guests++;
+    else containers += h.sources.filter(isStoppedContainer).length;
+  }
+  return { guests, containers };
+}
+
+/** "2 stopped guests and 5 stopped containers are hidden."; '' when nothing is hidden. */
+export function hiddenText(c: { guests: number; containers: number }): string {
+  const parts: string[] = [];
+  if (c.guests > 0) parts.push(plural(c.guests, 'stopped guest'));
+  if (c.containers > 0) parts.push(plural(c.containers, 'stopped container'));
+  if (parts.length === 0) return '';
+  const verb = c.guests + c.containers === 1 ? 'is' : 'are';
+  return `${parts.join(' and ')} ${verb} hidden.`;
 }
 
 const RECENT_MS = 15 * 60_000;

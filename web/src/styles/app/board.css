@@ -64,6 +64,17 @@
   gap: 34px 30px;
   align-items: flex-start;
 }
+/* Under the trays: how many stopped guests and containers are hidden. */
+.board-hidden {
+  margin: 22px 0 0;
+  font-size: var(--fs-small);
+}
+.board-hidden a {
+  color: inherit;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .tray {
   position: relative;
   flex: 1 1 100%;

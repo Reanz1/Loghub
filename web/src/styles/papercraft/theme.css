@@ -244,6 +244,7 @@
   position: relative;
 }
 [data-style='papercraft'] .board-finding,
+[data-style='papercraft'] .board-hidden,
 [data-style='papercraft'] .page-lede,
 [data-style='papercraft'] .tool-label {
   color: var(--felt-muted);

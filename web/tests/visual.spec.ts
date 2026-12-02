@@ -37,7 +37,8 @@ async function login(page: Page) {
   await page.getByLabel('Username').fill(creds.username);
   await page.getByLabel('Password').fill(creds.password);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page.locator('[data-box]').first()).toBeVisible();
+  // Trays may start shut (Appearance setting), so wait for a tray, not a box.
+  await expect(page.locator('.tray').first()).toBeVisible();
 }
 
 async function setStyle(page: Page, style: 'papercraft' | 'minimal') {
@@ -46,7 +47,7 @@ async function setStyle(page: Page, style: 'papercraft' | 'minimal') {
     const r = await fetch('/api/v1/settings/appearance', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': s.csrf },
-      body: JSON.stringify({ style, reduce_motion: false }),
+      body: JSON.stringify({ style, reduce_motion: false, hide_stopped: false, trays_closed: false }),
     });
     if (!r.ok) throw new Error(`appearance ${r.status}`);
   }, style);
