@@ -209,6 +209,9 @@ fn compose_listen_snippet(
       LOGHUB_ALLOW_FROM: \"{allow}\"
       LOGHUB_TOKEN: \"{token}\"
       LOGHUB_FINGERPRINT: \"{fingerprint}\"
+    # A published port bypasses the host's INPUT firewall rules: filter it in
+    # the DOCKER-USER chain, or publish it on this host's own IP only
+    # (\"<collector IP>:{port}:{port}\").
     ports:
       - \"{port}:{port}\"
     volumes:

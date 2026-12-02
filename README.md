@@ -163,22 +163,29 @@ for the collector host.
 Settings -> Sources -> Collectors shows the connection ("hub -> address"),
 the link status and "Address..." to change the address later.
 
-Manual install: `sudo ./install.sh --listen 0.0.0.0:8444 --allow-from 192.0.2.10 --token <token> --fingerprint sha256:<64 hex>`.
-In `config.toml`: `mode = "listen"`, `listen = "0.0.0.0:8444"` (default),
-`allow_from = ["192.0.2.10"]`; environment `LOGHUB_MODE`, `LOGHUB_LISTEN`,
-`LOGHUB_ALLOW_FROM`. `loghub-collector fingerprint [--config PATH]` prints
-the collector's certificate fingerprint. In a container use
-`deploy/collector/compose.listen.yaml`; it publishes 8444. Rootless engines
-hide the hub's source IP, so leave `LOGHUB_ALLOW_FROM` empty there or use
-host networking.
+Manual install:
+
+```sh
+sudo ./install.sh --listen 0.0.0.0:8444 --allow-from 192.0.2.10 --token <token> --fingerprint sha256:<64 hex>
+```
+
+In `/etc/loghub/collector.toml`: `mode = "listen"`, `listen = "0.0.0.0:8444"`
+(default), `allow_from = ["192.0.2.10"]`; environment `LOGHUB_MODE`,
+`LOGHUB_LISTEN`, `LOGHUB_ALLOW_FROM`. `loghub-collector fingerprint [--config
+PATH]` prints the collector's certificate fingerprint; in the container run
+`docker exec loghub-collector loghub-collector fingerprint`. In a container
+use `deploy/collector/compose.listen.yaml`; it publishes 8444. Rootless
+engines hide the hub's source IP, so leave `LOGHUB_ALLOW_FROM` empty there or
+use host networking.
 
 Check a config without running: `loghub-collector check [--config PATH]`.
 Exit codes: 0 clean, 1 runtime failure, 2 bad usage or config, 3 hub rejected
 the token (dial mode only; in listen mode a refused token shows on the hub's
 dashboard and the collector keeps running). In listen mode `check` reports the
-listen address, `allow_from` and the certificate. The systemd unit does not restart on 2 or 3. OpenRC restarts any
-exit, but stops after 5 restarts within 60 s, so a rejected token ends as a
-stopped service with the reason in the log. The container uses
+listen address, `allow_from` and the certificate. The systemd unit does not
+restart on 2 or 3. OpenRC restarts any exit, but stops after 5 restarts within
+60 s, so a rejected token ends as a stopped service with the reason in the
+log. The container uses
 `restart: unless-stopped`, so it comes back after a reboot or Docker restart;
 a rejected collector is retried about once a minute until you stop it.
 
@@ -215,9 +222,13 @@ The real-lab acceptance steps are in [docs/checklists/phase-1.md](docs/checklist
   the hub; collectors pin its SHA-256 fingerprint instead of trusting a CA.
 - Listen mode opens a port on the collector. Five layers guard it: it is off
   unless `mode = "listen"`; `allow_from` is checked before any TLS byte; at
-  most 2 connections at a time; TLS 1.3 with the hub's own certificate
-  required (its fingerprint must match); only then is the token sent. Still
-  add a firewall rule so only the hub may reach the collector port. The hub
+  most 8 connections may wait for TLS (2 per address) and at most 2 hub
+  connections run at a time; TLS 1.3 with the hub's own certificate required
+  (its fingerprint must match); only then is the token sent. Still add a
+  firewall rule so only the hub may reach the collector port. With Docker, a
+  published port bypasses the host's INPUT firewall rules: filter it in the
+  `DOCKER-USER` chain, or publish it on the collector's own IP only. A port
+  below 1024 needs root and is not supported by the systemd unit. The hub
   pins the collector's certificate at first use; after a reinstall use
   "Forget certificate" in Settings -> Sources.
 - Secrets are masked twice: in the collector, before a line leaves the guest,
@@ -230,9 +241,10 @@ The real-lab acceptance steps are in [docs/checklists/phase-1.md](docs/checklist
   anything that can reach the socket can control Docker. What keeps the
   collector read-only is its code, which only lists containers and reads
   their logs and stats. It runs as an unprivileged user and the systemd unit
-  is sandboxed (OpenRC has no such sandbox); give the socket's group only to this service. For defence in
-  depth, put a socket proxy that allows only read endpoints in front of
-  Docker and point the collector at it with `DOCKER_HOST=tcp://...`.
+  is sandboxed (OpenRC has no such sandbox); give the socket's group only to
+  this service. For defence in depth, put a socket proxy that allows only
+  read endpoints in front of Docker and point the collector at it with
+  `DOCKER_HOST=tcp://...`.
 - The hub is meant for a trusted LAN for now. Do not expose it to the internet;
   hardening (TOTP, lockout, trusted proxy) is planned.
 

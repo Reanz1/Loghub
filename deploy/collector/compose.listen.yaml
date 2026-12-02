@@ -17,6 +17,9 @@ services:
       LOGHUB_ALLOW_FROM: "192.0.2.10"
       LOGHUB_TOKEN: "lhc_replace_me"
       LOGHUB_FINGERPRINT: "sha256:replace-with-64-hex-characters"
+    # A published port bypasses the host's INPUT firewall rules: filter it in
+    # the DOCKER-USER chain, or publish it on this host's own IP only
+    # ("<collector IP>:8444:8444").
     ports:
       - "8444:8444"
     volumes:
