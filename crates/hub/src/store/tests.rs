@@ -58,11 +58,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 3);
+        assert_eq!(s.user_version().unwrap(), 4);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 3);
+        assert_eq!(s.user_version().unwrap(), 4);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -688,4 +688,80 @@ fn writes_for_deleted_host_are_not_found() {
     ));
     assert_eq!(s.count_rows("metric_latest"), 0);
     assert_eq!(s.count_rows("log_lines"), 0);
+}
+
+fn fp(b: u8) -> loghub_tls::Fingerprint {
+    format!("sha256:{}", format!("{b:02x}").repeat(32))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn migration_4_adds_link_columns() {
+    let s = SqliteStore::memory().unwrap();
+    assert_eq!(s.user_version().unwrap(), 4);
+    let h = s.create_standalone_host("h").unwrap();
+    s.create_collector(&h, &[1u8; 32]).unwrap();
+    let row = &s.list_collectors().unwrap()[0];
+    assert_eq!(row.dial_addr, None);
+    assert_eq!(row.peer_fingerprint, None);
+}
+
+#[test]
+fn set_collector_link_round_trips() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let cid = s.create_collector(&h, &[1u8; 32]).unwrap();
+    s.set_collector_link(&cid, Some("192.0.2.50:8444"), Some(&fp(1)))
+        .unwrap();
+    let row = &s.list_collectors().unwrap()[0];
+    assert_eq!(row.dial_addr.as_deref(), Some("192.0.2.50:8444"));
+    assert_eq!(row.peer_fingerprint, Some(fp(1)));
+    let row = s.collector_by_token(&[1u8; 32]).unwrap().unwrap();
+    assert_eq!(row.dial_addr.as_deref(), Some("192.0.2.50:8444"));
+    assert_eq!(row.peer_fingerprint, Some(fp(1)));
+    s.set_collector_link(&cid, None, None).unwrap();
+    let row = &s.list_collectors().unwrap()[0];
+    assert_eq!(row.dial_addr, None);
+    assert_eq!(row.peer_fingerprint, None);
+    assert!(matches!(
+        s.set_collector_link(&CollectorId("nope".into()), None, None),
+        Err(StoreError::NotFound)
+    ));
+}
+
+#[test]
+fn set_collector_link_refuses_a_used_address() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let a = s.create_collector(&h, &[1u8; 32]).unwrap();
+    let b = s.create_collector(&h, &[2u8; 32]).unwrap();
+    s.set_collector_link(&a, Some("192.0.2.50:8444"), None)
+        .unwrap();
+    assert!(matches!(
+        s.set_collector_link(&b, Some("192.0.2.50:8444"), None),
+        Err(StoreError::AlreadyExists)
+    ));
+    s.set_collector_link(&a, Some("192.0.2.50:8444"), None)
+        .unwrap();
+    s.set_collector_link(&a, None, None).unwrap();
+    s.set_collector_link(&b, None, None).unwrap();
+}
+
+#[test]
+fn pin_collector_peer_sets_only_once() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let cid = s.create_collector(&h, &[1u8; 32]).unwrap();
+    assert!(s.pin_collector_peer(&cid, &fp(1)).unwrap());
+    assert!(s.pin_collector_peer(&cid, &fp(1)).unwrap());
+    assert!(!s.pin_collector_peer(&cid, &fp(2)).unwrap());
+    assert_eq!(
+        s.list_collectors().unwrap()[0].peer_fingerprint,
+        Some(fp(1))
+    );
+    assert!(matches!(
+        s.pin_collector_peer(&CollectorId("nope".into()), &fp(1)),
+        Err(StoreError::NotFound)
+    ));
 }
