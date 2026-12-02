@@ -4,11 +4,13 @@
 #
 #   sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token lhc_... \
 #        --fingerprint sha256:<64 hex> [--init systemd|openrc] [--binary PATH] [--allow DIR]...
+#        [--token-file FILE] [--no-enable] [--no-start]
 #   ./install.sh --dry-run ...        print the plan, change nothing
 #   sudo ./install.sh --uninstall [--purge]
 #
 # Copy the `loghub-collector` binary next to this script (or pass --binary),
 # with loghub-collector.service (systemd) or loghub-collector.initd (OpenRC).
+# systemd-collector.sh and openrc-collector.sh ask for these values and run it.
 # Plain POSIX sh: runs under BusyBox ash, dash and bash.
 # Exit codes: 0 ok, 1 runtime failure or a failed `loghub-collector check`
 # (including a rejected token or fingerprint), 2 usage error.
@@ -26,9 +28,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 readonly SCRIPT_DIR
 
 binary="$SCRIPT_DIR/loghub-collector"
-hub_url="" token="" fingerprint="" init=""
+hub_url="" token="" token_file="" fingerprint="" init=""
 allow_toml=""
-dry_run=0 uninstall=0 purge=0
+dry_run=0 uninstall=0 purge=0 enable=1 start=1
 
 usage() {
   cat <<'USAGE'
@@ -38,12 +40,15 @@ Usage: install.sh --hub-url URL --token TOKEN --fingerprint FP [options]
 Required for install:
   --hub-url URL        wss://HOST:PORT of the hub
   --token TOKEN        collector token from the hub
+  --token-file FILE    read the token from FILE instead (keeps it out of `ps`)
   --fingerprint FP     hub certificate fingerprint, sha256:<64 hex>
 
 Options:
   --init NAME          systemd or openrc [default: detected]
   --binary PATH        collector binary [default: ./loghub-collector next to this script]
   --allow DIR          directory the collector may read (repeatable) [default: /var/log]
+  --no-enable          do not start the service at boot (disables it if enabled)
+  --no-start           do not start the service now (stops it if running)
   --dry-run            print the plan, change nothing (no root needed)
   --uninstall          stop and remove service, binary and config (keeps state)
   --purge              with --uninstall: also delete the state directory and log
@@ -71,6 +76,7 @@ while [ "$#" -gt 0 ]; do
     --binary) need_val "$@"; binary="$2"; shift 2 ;;
     --hub-url) need_val "$@"; hub_url="$2"; shift 2 ;;
     --token) need_val "$@"; token="$2"; shift 2 ;;
+    --token-file) need_val "$@"; token_file="$2"; shift 2 ;;
     --fingerprint) need_val "$@"; fingerprint="$2"; shift 2 ;;
     --init) need_val "$@"; init="$2"; shift 2 ;;
     --allow)
@@ -79,6 +85,8 @@ while [ "$#" -gt 0 ]; do
       case "$2" in /*) ;; *) die "--allow needs an absolute path: $2" ;; esac
       allow_toml="$allow_toml\"$2\", "
       shift 2 ;;
+    --no-enable) enable=0; shift ;;
+    --no-start) start=0; shift ;;
     --dry-run) dry_run=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     --purge) purge=1; shift ;;
@@ -129,9 +137,11 @@ fi
 case "$init" in
   systemd) svc_src="$SCRIPT_DIR/loghub-collector.service"; tool="systemctl"
     restart_cmd="systemctl restart loghub-collector.service"
+    stop_cmd="systemctl stop loghub-collector.service"
     logs_hint="journalctl -u loghub-collector" ;;
   openrc) svc_src="$SCRIPT_DIR/loghub-collector.initd"; tool="rc-service"
     restart_cmd="rc-service loghub-collector restart"
+    stop_cmd="rc-service loghub-collector stop"
     logs_hint="$LOG_FILE" ;;
   *) die "--init must be systemd or openrc" ;;
 esac
@@ -150,7 +160,7 @@ do_uninstall() {
   else
     if [ "$dry_run" -eq 1 ] || [ -e "$INITD_DST" ]; then
       run rc-service loghub-collector stop || true
-      run rc-update del loghub-collector default || true
+      run rc-update del loghub-collector default 2>/dev/null || true
     fi
     run rm -f "$INITD_DST" "$BIN_DST" "$CONF"
   fi
@@ -176,6 +186,12 @@ if [ "$uninstall" -eq 1 ]; then
 fi
 
 # ---- validate -------------------------------------------------------------
+if [ -n "$token_file" ]; then
+  [ -z "$token" ] || die "use --token or --token-file, not both"
+  [ -r "$token_file" ] || die "cannot read --token-file: $token_file"
+  IFS= read -r token <"$token_file" || [ -n "$token" ] || die "--token-file is empty: $token_file"
+  token="${token%"$cr"}"
+fi
 [ -n "$hub_url" ] || die "--hub-url is required"
 [ -n "$token" ] || die "--token is required"
 [ -n "$fingerprint" ] || die "--fingerprint is required"
@@ -229,6 +245,8 @@ echo "    token:       ********"
 echo "    fingerprint: $fingerprint"
 echo "    allow:       $allow_toml"
 echo "  user:        $SVC_USER (extra groups: ${groups:-none})"
+echo "  at boot:     $([ "$enable" -eq 1 ] && echo yes || echo no)"
+echo "  start now:   $([ "$start" -eq 1 ] && echo yes || echo no)"
 if [ "$init" = systemd ]; then
   echo "  state dir:   $STATE_DIR (managed by systemd)"
 else
@@ -280,15 +298,23 @@ fi
 if [ "$init" = systemd ]; then
   run install -m 0644 -o root -g root "$svc_src" "$UNIT_DST"
   run systemctl daemon-reload
-  run systemctl enable loghub-collector.service
+  if [ "$enable" -eq 1 ]; then
+    run systemctl enable loghub-collector.service
+  else
+    run systemctl disable loghub-collector.service 2>/dev/null || true
+  fi
 else
   run install -m 0755 -o root -g root "$svc_src" "$INITD_DST"
-  run rc-update add loghub-collector default
+  if [ "$enable" -eq 1 ]; then
+    run rc-update add loghub-collector default
+  else
+    run rc-update del loghub-collector default 2>/dev/null || true
+  fi
 fi
 
 if [ "$dry_run" -eq 1 ]; then
   echo "would run: loghub-collector check as $SVC_USER"
-  echo "would run: $restart_cmd"
+  if [ "$start" -eq 1 ]; then echo "would run: $restart_cmd"; else echo "would run: $stop_cmd"; fi
   exit 0
 fi
 
@@ -309,6 +335,11 @@ set -e
 if [ "$rc" -ne 0 ]; then
   log "check failed (exit $rc); the service is installed but not started"
   exit "$rc"
+fi
+if [ "$start" -eq 0 ]; then
+  $stop_cmd >/dev/null 2>&1 || true
+  log "loghub-collector is installed but not running; start it with: $restart_cmd"
+  exit 0
 fi
 $restart_cmd
 log "loghub-collector is running; logs: $logs_hint"
