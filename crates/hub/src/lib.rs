@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod cli;
 pub mod crypto;
+pub mod dialer;
 pub mod freshness;
 pub mod history;
 pub mod ingest;

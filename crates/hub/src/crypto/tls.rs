@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum_server::tls_rustls::RustlsConfig;
-use loghub_tls::{Fingerprint, Strength};
+use loghub_tls::{Fingerprint, PeerPin, Strength};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use time::{Duration, OffsetDateTime};
@@ -71,6 +71,22 @@ impl ServerTls {
     /// negotiated suite.
     pub fn reload(&self, config: Arc<rustls::ServerConfig>) {
         self.config.reload_from_config(config);
+    }
+
+    /// A client config for dialing a listen-mode collector with this
+    /// certificate as the client certificate, offering the suites of
+    /// `strength` and accepting the collector certificate `peer` allows.
+    pub fn dial_config(
+        &self,
+        strength: Strength,
+        peer: PeerPin,
+    ) -> std::result::Result<Arc<rustls::ClientConfig>, rustls::Error> {
+        loghub_tls::dialer_client_config(
+            self.cert_der.clone(),
+            self.key_der.clone(),
+            strength,
+            peer,
+        )
     }
 
     /// Serves with `cert` but keeps a corrupt key, so [`build`](Self::build)

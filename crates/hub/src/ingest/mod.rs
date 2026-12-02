@@ -7,6 +7,11 @@
 //! is stored, whatever the collector did. Stored data is then published on
 //! [`AppState::live`] without ever blocking on slow subscribers.
 //!
+//! The same handler serves connections the hub dialed itself (listen mode,
+//! [`dialed_router`]): there the token must belong to the dialed collector,
+//! and its certificate is pinned on first use. Collectors in listen mode are
+//! refused on the normal inbound route (`403 listen_mode`).
+//!
 //! Never log tokens or line text here.
 
 use std::collections::{HashMap, HashSet};
@@ -14,18 +19,20 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Extension, Router, middleware};
 use loghub_mask::{BlockState, Masker, clamp_len};
 use loghub_proto::{
     CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, LogLine, MaskRuleSpec,
     PROTOCOL_VERSION, SourceInfo,
 };
+use loghub_tls::Fingerprint;
+use tokio::sync::watch;
 
 use crate::auth::error;
 use crate::crypto::tokens;
@@ -85,6 +92,49 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/ingest/v1", get(ingest))
 }
 
+/// How far a dialed connection got, as seen by the dialer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialPhase {
+    /// No request answered yet.
+    Waiting,
+    /// The request was refused for this reason.
+    Rejected(&'static str),
+    /// Upgraded; the session runs.
+    Session,
+    /// The session ended.
+    Done,
+}
+
+/// The collector a dialed connection belongs to, the certificate it
+/// presented, and where the handler reports the [`DialPhase`].
+#[derive(Clone)]
+pub struct Dialed {
+    pub collector: CollectorId,
+    pub peer: Fingerprint,
+    pub phase: Arc<watch::Sender<DialPhase>>,
+}
+
+/// Only `GET /ingest/v1`, for one connection the hub dialed. Every answer
+/// but the upgrade closes the connection.
+pub fn dialed_router(st: AppState, dialed: Dialed) -> Router {
+    Router::new()
+        .route("/ingest/v1", get(ingest))
+        .layer(middleware::map_response(close_unless_upgraded))
+        .layer(Extension(dialed))
+        .with_state(st)
+}
+
+/// `Connection: close` on any answer but `101`, so a dialed connection
+/// serves one request. (hyper's `keep_alive(false)` would also add `close`
+/// to the `101`, which WebSocket clients refuse.)
+async fn close_unless_upgraded(mut res: Response) -> Response {
+    if res.status() != StatusCode::SWITCHING_PROTOCOLS {
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    res
+}
+
 /// The config sent to collectors on connect: defaults plus the custom mask
 /// rules stored in setting [`MASK_RULES_SETTING`].
 pub fn current_config(store: &dyn Store) -> store::Result<CollectorConfig> {
@@ -114,34 +164,113 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .then_some(token)
 }
 
+/// Reports `reason` to the dialer (on a dialed connection) and answers
+/// `status` with `code`.
+fn refuse(
+    dialed: Option<&Dialed>,
+    reason: &'static str,
+    status: StatusCode,
+    code: &'static str,
+) -> Response {
+    if let Some(d) = dialed {
+        d.phase.send_replace(DialPhase::Rejected(reason));
+    }
+    error(status, code)
+}
+
 async fn ingest(
     State(st): State<AppState>,
+    dialed: Option<Extension<Dialed>>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    let dialed = dialed.map(|Extension(d)| d);
     let Some(token) = bearer(&headers) else {
-        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+        return refuse(
+            dialed.as_ref(),
+            "no token sent",
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        );
     };
     let hash = tokens::hash(token);
     let row = match store::blocking(st.store.clone(), move |s| s.collector_by_token(&hash)).await {
         Ok(Some(row)) => row,
-        Ok(None) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
+        Ok(None) => {
+            return refuse(
+                dialed.as_ref(),
+                "unknown token",
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            );
+        }
         Err(e) => {
             tracing::error!(error = %e, "ingest: token lookup failed");
             return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         }
     };
+    match &dialed {
+        None if row.dial_addr.is_some() => {
+            return error(StatusCode::FORBIDDEN, "listen_mode");
+        }
+        None => {}
+        Some(d) => {
+            if let Some(res) = refuse_dialed(&st, &row, d).await {
+                return res;
+            }
+        }
+    }
     let ws = match ws {
         Ok(ws) => ws,
         Err(rejection) => return rejection.into_response(),
     };
+    if let Some(d) = &dialed {
+        d.phase.send_replace(DialPhase::Session);
+    }
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let id = row.id.clone();
             Connection::run(st, row, socket).await;
             tracing::info!(collector = %id.0, "ingest: collector disconnected");
+            if let Some(d) = dialed {
+                d.phase.send_replace(DialPhase::Done);
+            }
         })
+}
+
+/// On a dialed connection: the token must belong to the dialed collector,
+/// and the presented certificate must be the pinned one (pinned now if none
+/// is stored). `Some` is the refusal to answer.
+async fn refuse_dialed(st: &AppState, row: &CollectorRow, d: &Dialed) -> Option<Response> {
+    if row.id != d.collector {
+        return Some(refuse(
+            Some(d),
+            "token belongs to another collector",
+            StatusCode::FORBIDDEN,
+            "wrong_collector",
+        ));
+    }
+    let (id, peer) = (row.id.clone(), d.peer);
+    match store::blocking(st.store.clone(), move |s| s.pin_collector_peer(&id, &peer)).await {
+        Ok(true) => None,
+        Ok(false) => Some(refuse(
+            Some(d),
+            "certificate changed",
+            StatusCode::FORBIDDEN,
+            "certificate_changed",
+        )),
+        Err(StoreError::NotFound) => Some(refuse(
+            Some(d),
+            "unknown token",
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "ingest: pinning the collector certificate failed");
+            Some(error(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+        }
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

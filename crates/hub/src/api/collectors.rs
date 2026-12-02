@@ -286,6 +286,7 @@ async fn revoke(State(st): State<AppState>, Path(id): Path<String>) -> Result<Re
         Err(e) => return Err(internal(e)),
     }
     st.registry.kick(&id);
+    st.dialer.poke();
     tracing::info!(collector = %id.0, "collector revoked");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -320,6 +321,7 @@ async fn remove_host(
         .await
         .map_err(internal)?;
     kick_all(&st, &late);
+    st.dialer.poke();
     st.publish(LiveEvent::InventoryChanged);
     tracing::info!(host = %host.0, collectors = collectors.len() + late.len(), "host removed");
     Ok(StatusCode::NO_CONTENT.into_response())
