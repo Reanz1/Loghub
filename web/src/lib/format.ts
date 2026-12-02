@@ -1,5 +1,5 @@
 import { ApiError } from './api';
-import type { Host, ProxmoxStatus } from './types';
+import type { CollectorRow, Host, ProxmoxStatus } from './types';
 
 export function pct(v: number | null | undefined): string {
   return v == null || !Number.isFinite(v) ? '–' : `${v.toFixed(0)}%`;
@@ -43,6 +43,8 @@ export function errorText(code: string): string {
     host_in_proxmox:
       'Proxmox still lists this guest, so the next poll would add it back. Remove the guest in Proxmox, or disconnect Proxmox, first.',
     host_has_collector: 'This host already has a collector — revoke it first.',
+    bad_address: 'Enter an IP address or host name, with an optional port (for example 192.0.2.50:8444).',
+    address_in_use: 'Another collector already uses this address.',
   };
   return map[code] ?? `Request failed (${code}).`;
 }
@@ -88,4 +90,27 @@ export function authErrorText(err: unknown): string {
 /** `1 guest`, `2 guests`. */
 export function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+export function connectionText(c: Pick<CollectorRow, 'mode' | 'address'>): string {
+  return c.mode === 'listen' ? `hub → ${c.address}` : 'collector → hub';
+}
+
+export function linkText(c: Pick<CollectorRow, 'online' | 'link'>): string {
+  const l = c.link;
+  if (!l) return c.online ? 'online' : 'offline';
+  switch (l.state) {
+    case 'connected':
+      return 'online';
+    case 'connecting':
+      return 'connecting…';
+    case 'unreachable':
+      return `unreachable: ${l.detail}`;
+    case 'handshake_failed':
+      return `handshake failed: ${l.detail}`;
+    case 'cert_changed':
+      return 'certificate changed';
+    case 'rejected':
+      return `refused: ${l.detail}`;
+  }
 }

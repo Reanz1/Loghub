@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { ApiError, apiFetch, postJson } from '../lib/api';
-  import { ago, apiErrorText, hostRemoveBlocked, plural, pollStatusText, proxmoxSaveError } from '../lib/format';
+  import { ago, apiErrorText, connectionText, hostRemoveBlocked, linkText, plural, pollStatusText, proxmoxSaveError } from '../lib/format';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { CollectorRow, Host, ProxmoxDisconnectResult, ProxmoxSettings, ProxmoxStatus, ProxmoxTestResult } from '../lib/types';
   import AddCollectorDialog from './AddCollectorDialog.svelte';
@@ -198,6 +198,42 @@
     }
   }
 
+  let editing = $state<string | null>(null);
+  let editValue = $state('');
+  let editError = $state<string | null>(null);
+
+  function startEdit(c: CollectorRow) {
+    editing = c.id;
+    editValue = c.address ?? '';
+    editError = null;
+  }
+
+  async function patchCollector(c: CollectorRow, body: Record<string, unknown>): Promise<boolean> {
+    try {
+      await postJson<unknown>(`/api/v1/collectors/${encodeURIComponent(c.id)}`, body, 'PATCH');
+      await loadCollectors();
+      return true;
+    } catch (err) {
+      editError = apiErrorText(err);
+      return false;
+    }
+  }
+
+  async function saveEdit(c: CollectorRow) {
+    const v = editValue.trim();
+    if (!v && !confirm(`Switch ${c.host_name ?? c.host_id} to "collector connects to the hub"? The hub stops connecting to it.`)) return;
+    editError = null;
+    if (await patchCollector(c, { address: v || null })) editing = null;
+  }
+
+  async function forgetCert(c: CollectorRow) {
+    collectorsError = null;
+    if (!(await patchCollector(c, { forget_fingerprint: true }))) {
+      collectorsError = editError;
+      editError = null;
+    }
+  }
+
   async function remove(c: CollectorRow) {
     if (!confirm(`Remove collector for ${c.host_name ?? c.host_id}?`)) return;
     try {
@@ -269,17 +305,35 @@
   {:else}
     <table>
       <thead>
-        <tr><th>Host</th><th>Status</th><th>Version</th><th>Cipher</th><th>Last seen</th><th><span class="sr-only">Actions</span></th></tr>
+        <tr><th>Host</th><th>Connection</th><th>Status</th><th>Version</th><th>Cipher</th><th>Last seen</th><th><span class="sr-only">Actions</span></th></tr>
       </thead>
       <tbody>
         {#each collectors as c (c.id)}
           <tr>
             <td>{c.host_name ?? c.host_id}</td>
-            <td>{c.online ? 'online' : 'offline'}</td>
+            <td>
+              {#if editing === c.id}
+                <form onsubmit={(e) => { e.preventDefault(); void saveEdit(c); }}>
+                  <input type="text" aria-label="Collector address" bind:value={editValue} autocomplete="off" />
+                  <button type="submit" class="btn btn-primary">Save</button>
+                  <button type="button" class="btn" onclick={() => (editing = null)}>Cancel</button>
+                  {#if editError}<p role="alert" class="error">{editError}</p>{/if}
+                </form>
+              {:else}
+                {connectionText(c)}
+              {/if}
+            </td>
+            <td>{linkText(c)}</td>
             <td>{c.version ?? '–'}</td>
             <td>{c.cipher ?? '–'}</td>
             <td>{ago(c.last_seen_ms)}</td>
-            <td><button type="button" class="btn btn-quiet" onclick={() => remove(c)}>Remove</button></td>
+            <td>
+              <button type="button" class="btn btn-quiet" onclick={() => startEdit(c)}>Address…</button>
+              {#if c.link?.state === 'cert_changed'}
+                <button type="button" class="btn btn-quiet" onclick={() => forgetCert(c)}>Forget certificate</button>
+              {/if}
+              <button type="button" class="btn btn-quiet" onclick={() => remove(c)}>Remove</button>
+            </td>
           </tr>
         {/each}
       </tbody>

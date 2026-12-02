@@ -247,3 +247,133 @@ describe('Sources settings: hosts and Disconnect', () => {
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
 });
+
+describe('Sources settings: collector connection', () => {
+  let target: HTMLElement;
+  let app: ReturnType<typeof mount> | null = null;
+  let collectors: unknown[];
+  let calls: { path: string; method: string; body: unknown }[];
+  let patchReply: () => Response;
+  let confirmFn: ReturnType<typeof vi.fn>;
+  const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: 'c1',
+    host_id: 'h1',
+    host_name: 'nas',
+    online: false,
+    version: null,
+    cipher: null,
+    last_seen_ms: null,
+    mode: 'listen',
+    address: '192.0.2.50:8444',
+    peer_fingerprint: null,
+    link: { state: 'unreachable', detail: 'connection refused', since_ms: 1 },
+    ...over,
+  });
+
+  beforeEach(() => {
+    collectors = [row()];
+    calls = [];
+    patchReply = () => json({});
+    confirmFn = vi.fn(() => true);
+    vi.stubGlobal('confirm', confirmFn);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        calls.push({ path, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
+        if (path === '/api/v1/dashboard') return json({ hosts: [] });
+        if (path === '/api/v1/collectors' && method === 'GET') return json({ collectors });
+        if (path === '/api/v1/settings/proxmox') return json(unconfigured);
+        if (method === 'PATCH') return patchReply();
+        return json({});
+      }),
+    );
+    target = document.createElement('div');
+    document.body.append(target);
+  });
+  afterEach(() => {
+    if (app) unmount(app);
+    app = null;
+    target.remove();
+    vi.unstubAllGlobals();
+  });
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+  };
+  async function open() {
+    app = mount(SourcesSettings, { target });
+    await settle();
+  }
+  const button = (label: string) => [...target.querySelectorAll('button')].find((b) => b.textContent === label) ?? null;
+  const editor = () => target.querySelector<HTMLInputElement>('input[aria-label="Collector address"]');
+  const save = () => [...editor()!.form!.querySelectorAll('button')].find((b) => b.textContent === 'Save')!.click();
+  const patches = () => calls.filter((c) => c.method === 'PATCH');
+  const edit = (v: string) => {
+    const el = editor()!;
+    el.value = v;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+  };
+
+  it('listen row shows direction and status', async () => {
+    await open();
+    expect(target.textContent).toContain('hub → 192.0.2.50:8444');
+    expect(target.textContent).toContain('unreachable: connection refused');
+  });
+
+  it('Forget certificate only when the certificate changed', async () => {
+    await open();
+    expect(button('Forget certificate')).toBeNull();
+    unmount(app!);
+    collectors = [row({ link: { state: 'cert_changed', detail: '', since_ms: 1 } })];
+    await open();
+    const gets = calls.filter((c) => c.path === '/api/v1/collectors' && c.method === 'GET').length;
+    button('Forget certificate')!.click();
+    await settle();
+    expect(patches()[0]).toMatchObject({ path: '/api/v1/collectors/c1', body: { forget_fingerprint: true } });
+    expect(calls.filter((c) => c.path === '/api/v1/collectors' && c.method === 'GET').length).toBeGreaterThan(gets);
+  });
+
+  it('Address… patches the new address', async () => {
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    expect(editor()!.value).toBe('192.0.2.50:8444');
+    edit('192.0.2.51:8444');
+    save();
+    await settle();
+    expect(patches()[0].body).toEqual({ address: '192.0.2.51:8444' });
+    expect(editor()).toBeNull();
+  });
+
+  it('Address… shows the error and stays open', async () => {
+    patchReply = () => json({ error: 'address_in_use' }, 409);
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('192.0.2.51:8444');
+    save();
+    await settle();
+    expect(target.textContent).toContain('Another collector already uses this address.');
+    expect(editor()).not.toBeNull();
+  });
+
+  it('an empty address switches to dial after confirm', async () => {
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('');
+    confirmFn.mockReturnValue(false);
+    save();
+    await settle();
+    expect(confirmFn).toHaveBeenCalledWith('Switch nas to "collector connects to the hub"? The hub stops connecting to it.');
+    expect(patches()).toHaveLength(0);
+    confirmFn.mockReturnValue(true);
+    save();
+    await settle();
+    expect(patches()[0].body).toEqual({ address: null });
+  });
+});
