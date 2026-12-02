@@ -165,7 +165,8 @@ fn compose_snippet(hub_url: &str, token: &str, fingerprint: &str) -> String {
       # stats. For defence in depth, put a socket proxy that allows only
       # read endpoints in front and set DOCKER_HOST (tcp://...) to it.
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Only /var/log/*-updates.log is read: one box per OS update log.
+      # OS update-log boxes: only /var/log/*-updates.log is read.
+      # Remove this line if you don't want them. SELinux hosts: add ,z
       - /var/log:/var/log:ro
       - collector-state:/var/lib/loghub-collector
     # The collector runs as UID 10001 and needs the group of the Docker socket.
@@ -221,7 +222,8 @@ fn compose_listen_snippet(
       # stats. For defence in depth, put a socket proxy that allows only
       # read endpoints in front and set DOCKER_HOST (tcp://...) to it.
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Only /var/log/*-updates.log is read: one box per OS update log.
+      # OS update-log boxes: only /var/log/*-updates.log is read.
+      # Remove this line if you don't want them. SELinux hosts: add ,z
       - /var/log:/var/log:ro
       - collector-state:/var/lib/loghub-collector
     # The collector runs as UID 10001 and needs the group of the Docker socket.
