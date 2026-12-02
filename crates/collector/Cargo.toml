@@ -23,6 +23,7 @@ bollard.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,6 +31,7 @@ sysinfo = { workspace = true, features = ["system"] }
 toml = "1"
 time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
 # `__rustls-tls` = rustls glue without bundled roots or a default provider; the
 # pinned config from loghub-tls is passed in explicitly.
 tokio-tungstenite = { workspace = true, features = ["connect", "__rustls-tls"] }
@@ -38,6 +40,4 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std",
 url.workspace = true
 
 [dev-dependencies]
-rcgen.workspace = true
-tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
