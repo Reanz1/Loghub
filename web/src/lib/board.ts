@@ -88,8 +88,12 @@ export function visibleSources(host: Host, f: Filters, linesOf: LinesOf): Source
     }
     return !f.errorsOnly || errorCount(linesOf(s.id)) > 0;
   });
-  list = [...list].sort((a, b) =>
-    f.sort === 'name' ? byName(a, b) : sourceKey(b, f.sort, linesOf) - sourceKey(a, f.sort, linesOf) || byName(a, b),
+  // Running containers first, exited and other stopped ones last; within each, the chosen order.
+  list = [...list].sort(
+    (a, b) =>
+      Number(b.state === 'running') - Number(a.state === 'running') ||
+      (f.sort === 'name' ? 0 : sourceKey(b, f.sort, linesOf) - sourceKey(a, f.sort, linesOf)) ||
+      byName(a, b),
   );
   return list;
 }
@@ -107,9 +111,11 @@ export function visibleHosts(hosts: Host[], f: Filters, linesOf: LinesOf): { hos
     if (f.sort === 'errors') return sources.reduce((n, s) => n + errorCount(linesOf(s.id)), 0);
     return 0;
   };
-  // Guests with log boxes first, then the rest; within each, the chosen order.
+  // Running guests first, stopped ones last; then guests with log boxes
+  // before the rest; within each, the chosen order.
   return rows.sort(
     (a, b) =>
+      Number(isRunning(b.host)) - Number(isRunning(a.host)) ||
       Number(b.host.sources.length > 0) - Number(a.host.sources.length > 0) ||
       (f.sort === 'name' ? 0 : key(b.host, b.sources) - key(a.host, a.sources)) ||
       byName(a.host, b.host),

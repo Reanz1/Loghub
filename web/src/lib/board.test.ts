@@ -61,6 +61,26 @@ describe('visibleHosts', () => {
     expect(visibleHosts(hosts, { query: 'WEB', errorsOnly: false, sort: 'name' }, of)[0].sources.map((s) => s.name)).toEqual(['web']);
     expect(visibleHosts(hosts, { query: 'win', errorsOnly: false, sort: 'name' }, of).map((x) => x.host.name)).toEqual(['win-test']);
   });
+  it('puts running guests first and stopped ones last, even with boxes', () => {
+    const v = visibleHosts(
+      [host('a-stopped', { status: 'stopped', sources: [src(5, 'old')] }), host('z-idle'), host('m-boxes', { sources: [src(6, 'app')] })],
+      { query: '', errorsOnly: false, sort: 'name' },
+      of,
+    );
+    expect(v.map((x) => x.host.name)).toEqual(['m-boxes', 'z-idle', 'a-stopped']);
+  });
+  it('puts running containers first and exited ones last, in every sort', () => {
+    const busy = { cpu_pct: 1, cpu_docker_pct: 2, mem_pct: 90, ts_ms: 1 };
+    const h = host('d', {
+      sources: [src(7, 'a-exited', { state: 'exited', metrics: null }), src(8, 'b-up'), src(9, 'c-up', { metrics: busy })],
+    });
+    for (const sort of ['name', 'cpu', 'ram', 'errors'] as const) {
+      const names = visibleHosts([h], { query: '', errorsOnly: false, sort }, of)[0].sources.map((s) => s.name);
+      expect(names.at(-1)).toBe('a-exited');
+    }
+    const byRam = visibleHosts([h], { query: '', errorsOnly: false, sort: 'ram' }, of)[0].sources.map((s) => s.name);
+    expect(byRam).toEqual(['c-up', 'b-up', 'a-exited']);
+  });
   it('sorts boxes by errors, most first', () => {
     const v = visibleHosts(hosts, { query: '', errorsOnly: false, sort: 'errors' }, of);
     expect(v[0].sources.map((s) => s.name)).toEqual(['media', 'web']);
