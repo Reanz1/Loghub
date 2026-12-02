@@ -1,9 +1,17 @@
 //! TLS helpers shared by the Loghub hub and collector.
 //!
-//! The collector→hub link is TLS 1.3 only. The collector does not use a CA or
-//! check hostnames: it trusts exactly one leaf certificate, identified by its
-//! SHA-256 fingerprint (see [`PinnedVerifier`]). The hub owner picks the cipher
-//! strength with [`Strength`].
+//! The link is TLS 1.3 only, in both directions. Neither side uses a CA or
+//! checks hostnames: each trusts exactly one leaf certificate, identified by its
+//! SHA-256 fingerprint.
+//!
+//! - Collector dials hub: the collector pins the hub ([`pinned_client_config`],
+//!   [`PinnedVerifier`]); the hub serves [`server_config`].
+//! - Hub dials collector (listen mode): the pins are mutual. The collector
+//!   serves [`listener_server_config`] and requires the hub's certificate as a
+//!   client certificate ([`PinnedClientVerifier`]); the hub dials with
+//!   [`dialer_client_config`] and presents that certificate.
+//!
+//! The hub owner picks the cipher strength with [`Strength`].
 //!
 //! Every config built here uses the *ring* provider explicitly; nothing relies
 //! on a process-default provider.
@@ -18,8 +26,9 @@ use rustls::crypto::ring::cipher_suite::{
 };
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
-    CertificateError, DigitallySignedStruct, Error, OtherError, SignatureScheme,
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error, OtherError, SignatureScheme,
     SupportedCipherSuite,
 };
 use sha2::{Digest, Sha256};
@@ -153,6 +162,17 @@ impl fmt::Debug for FingerprintMismatch {
 
 impl std::error::Error for FingerprintMismatch {}
 
+fn check_pin(pin: Fingerprint, leaf: &CertificateDer<'_>) -> Result<(), Error> {
+    let got = Fingerprint::of_der(leaf);
+    if got != pin {
+        let err = FingerprintMismatch { expected: pin, got };
+        return Err(Error::InvalidCertificate(CertificateError::Other(
+            OtherError(Arc::new(err)),
+        )));
+    }
+    Ok(())
+}
+
 /// Server certificate verifier that trusts only the pinned leaf.
 ///
 /// It accepts an end-entity certificate if and only if its SHA-256 fingerprint
@@ -185,16 +205,7 @@ impl ServerCertVerifier for PinnedVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let got = Fingerprint::of_der(end_entity);
-        if got != self.pin {
-            let err = FingerprintMismatch {
-                expected: self.pin,
-                got,
-            };
-            return Err(Error::InvalidCertificate(CertificateError::Other(
-                OtherError(Arc::new(err)),
-            )));
-        }
+        check_pin(self.pin, end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -321,6 +332,161 @@ pub fn server_config(
     // Auto: honour the collector's preference (it knows its own CPU). Forced
     // strengths offer a single suite, so the order does not matter there.
     config.ignore_client_order = false;
+    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Client-certificate verifier trusting only the pinned leaf (the hub).
+///
+/// Like [`PinnedVerifier`], but for the collector's listen-mode server: it
+/// accepts a client certificate if and only if its fingerprint equals the pin,
+/// and still verifies handshake signatures against that certificate's key.
+/// Client authentication is mandatory.
+#[derive(Debug)]
+pub struct PinnedClientVerifier {
+    pin: Fingerprint,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedClientVerifier {
+    /// Verifier trusting only the client certificate with fingerprint `pin`.
+    pub fn new(pin: Fingerprint) -> Arc<Self> {
+        Arc::new(PinnedClientVerifier {
+            pin,
+            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        })
+    }
+}
+
+impl ClientCertVerifier for PinnedClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        check_pin(self.pin, end_entity)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// Collector listen-mode server config: TLS 1.3 only, [`client_suites`] order
+/// (this CPU's preference wins over the hub's), ALPN `http/1.1`, and a
+/// mandatory client certificate that must match `hub_pin`.
+pub fn listener_server_config(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    hub_pin: Fingerprint,
+) -> Result<Arc<rustls::ServerConfig>, Error> {
+    let key = PrivateKeyDer::try_from(key_der)
+        .map_err(|e| Error::General(format!("invalid private key: {e}")))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(ring_provider(client_suites()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(PinnedClientVerifier::new(hub_pin))
+        .with_single_cert(vec![CertificateDer::from(cert_der)], key)?;
+    config.ignore_client_order = true;
+    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// What the dialing hub requires of the collector's certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerPin {
+    /// Only the certificate with this fingerprint.
+    Pinned(Fingerprint),
+    /// Any certificate (trust on first use); the caller records what it saw.
+    FirstUse,
+}
+
+/// Accepts any leaf but verifies handshake signatures, so the peer must hold
+/// the private key of the certificate it presents.
+#[derive(Debug)]
+struct FirstUseVerifier {
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for FirstUseVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// Hub dial config: TLS 1.3 only, [`server_suites`] for `s`, ALPN `http/1.1`,
+/// presenting `cert_der` as the client certificate.
+pub fn dialer_client_config(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    s: Strength,
+    peer: PeerPin,
+) -> Result<Arc<rustls::ClientConfig>, Error> {
+    let key = PrivateKeyDer::try_from(key_der)
+        .map_err(|e| Error::General(format!("invalid private key: {e}")))?;
+    let verifier: Arc<dyn ServerCertVerifier> = match peer {
+        PeerPin::Pinned(fp) => PinnedVerifier::new(fp),
+        PeerPin::FirstUse => Arc::new(FirstUseVerifier {
+            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }),
+    };
+    let mut config = rustls::ClientConfig::builder_with_provider(ring_provider(server_suites(s)))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(vec![CertificateDer::from(cert_der)], key)?;
     config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
     Ok(Arc::new(config))
 }
@@ -676,5 +842,211 @@ mod tests {
     fn server_config_rejects_bad_key() {
         let tc = test_cert();
         assert!(server_config(tc.cert_der, b"not a key".to_vec(), Strength::Auto).is_err());
+    }
+
+    /// One in-memory mutual-TLS handshake. Returns the fingerprint of the peer
+    /// certificate the client saw (or the client error) and the server result.
+    /// The client reads once: TLS 1.3 reports a refused client certificate only
+    /// then.
+    async fn mutual(
+        client: Arc<rustls::ClientConfig>,
+        server: Arc<rustls::ServerConfig>,
+    ) -> (Result<Fingerprint, String>, Result<(), String>) {
+        use tokio::io::AsyncReadExt;
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let name = ServerName::try_from("not-the-collector.invalid").unwrap();
+        let connect = TlsConnector::from(client).connect(name, c_io);
+        let accept = TlsAcceptor::from(server).accept(s_io);
+        let (c, s) = tokio::join!(connect, accept);
+        let s = s.map(|_| ()).map_err(|e| e.to_string());
+        let mut c = match c {
+            Ok(c) => c,
+            Err(e) => return (Err(e.to_string()), s),
+        };
+        let seen = Fingerprint::of_der(&c.get_ref().1.peer_certificates().unwrap()[0]);
+        let _ = c.read(&mut [0u8; 1]).await;
+        (Ok(seen), s)
+    }
+
+    #[tokio::test]
+    async fn mutual_pins_succeed() {
+        let (c, h) = (test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let client =
+            dialer_client_config(h.cert_der, h.key_der, Strength::Auto, PeerPin::Pinned(fp_c))
+                .unwrap();
+        let (seen, srv) = mutual(client.clone(), server.clone()).await;
+        assert_eq!(seen, Ok(fp_c));
+        assert_eq!(srv, Ok(()));
+        let (suite, alpn) = handshake(client, server).await.unwrap();
+        assert_eq!(suite.version(), &rustls::version::TLS13);
+        assert_eq!(alpn.as_deref(), Some(&b"http/1.1"[..]));
+    }
+
+    #[tokio::test]
+    async fn first_use_reports_the_collector_cert() {
+        let (c, h) = (test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let client =
+            dialer_client_config(h.cert_der, h.key_der, Strength::Auto, PeerPin::FirstUse).unwrap();
+        let (seen, srv) = mutual(client, server).await;
+        assert_eq!(seen, Ok(fp_c));
+        assert_eq!(srv, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn wrong_hub_cert_is_refused_by_listener() {
+        let (c, h, x) = (test_cert(), test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let client =
+            dialer_client_config(x.cert_der, x.key_der, Strength::Auto, PeerPin::Pinned(fp_c))
+                .unwrap();
+        let (_, srv) = mutual(client, server).await;
+        let err = srv.unwrap_err();
+        assert!(err.contains(MISMATCH_TEXT), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn client_without_cert_is_refused() {
+        let (c, h) = (test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let (_, srv) = mutual(pinned_client_config(fp_c), server).await;
+        assert!(srv.is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_dialer_refuses_changed_collector_cert() {
+        let (c, h, x) = (test_cert(), test_cert(), test_cert());
+        let (fp_x, fp_h) = (
+            Fingerprint::of_der(&x.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let client =
+            dialer_client_config(h.cert_der, h.key_der, Strength::Auto, PeerPin::Pinned(fp_x))
+                .unwrap();
+        let (seen, _) = mutual(client, server).await;
+        let err = seen.unwrap_err();
+        assert!(err.contains(MISMATCH_TEXT), "unexpected error: {err}");
+    }
+
+    /// Client-side twin of `FixedResolver`: serves a fixed cert with any key.
+    #[derive(Debug)]
+    struct FixedClientResolver(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::client::ResolvesClientCert for FixedClientResolver {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn stolen_hub_cert_without_key_is_refused() {
+        let (c, h, x) = (test_cert(), test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let wrong_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::try_from(x.key_der).unwrap())
+            .unwrap();
+        let ck = rustls::sign::CertifiedKey::new(vec![CertificateDer::from(h.cert_der)], wrong_key);
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(PinnedVerifier::new(fp_c))
+            .with_client_cert_resolver(Arc::new(FixedClientResolver(Arc::new(ck))));
+        let (_, srv) = mutual(Arc::new(client), server).await;
+        let err = srv.unwrap_err();
+        assert!(err.contains("BadSignature"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn first_use_still_checks_the_handshake_signature() {
+        let (_, server) = stolen_cert_server(&rustls::version::TLS13);
+        let h = test_cert();
+        let client =
+            dialer_client_config(h.cert_der, h.key_der, Strength::Auto, PeerPin::FirstUse).unwrap();
+        let (seen, _) = mutual(client, server).await;
+        let err = seen.unwrap_err();
+        assert!(err.contains("BadSignature"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn forced_strength_wins_when_dialing() {
+        let (c, h) = (test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        for (s, expected) in [
+            (Strength::Aes256, TLS13_AES_256_GCM_SHA384),
+            (Strength::ChaCha20, TLS13_CHACHA20_POLY1305_SHA256),
+            (Strength::Aes128, TLS13_AES_128_GCM_SHA256),
+        ] {
+            let client = dialer_client_config(
+                h.cert_der.clone(),
+                h.key_der.clone(),
+                s,
+                PeerPin::Pinned(fp_c),
+            )
+            .unwrap();
+            let (suite, _) = handshake(client, server.clone()).await.unwrap();
+            assert_eq!(suite.suite(), expected.suite(), "strength {s:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_refuses_tls12() {
+        let (c, h) = (test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(PinnedVerifier::new(fp_c))
+        .with_client_auth_cert(
+            vec![CertificateDer::from(h.cert_der)],
+            PrivateKeyDer::try_from(h.key_der).unwrap(),
+        )
+        .unwrap();
+        let (seen, srv) = mutual(Arc::new(client), server).await;
+        assert!(seen.is_err());
+        assert!(srv.is_err());
     }
 }
