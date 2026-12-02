@@ -1,12 +1,13 @@
 # Loghub collector in Docker mode. Configuration is environment only; the
 # hub's "Add a collector" dialog prints this file with the three LOGHUB_*
-# values filled in.
+# values filled in. For listen mode (the hub connects to the collector) see
+# compose.listen.yaml.
 services:
   loghub-collector:
     image: docker.io/randomsi/loghub-collector:latest
     container_name: loghub-collector
     # Come back after a reboot or Docker restart. A rejected token (exit 3)
-    # is retried about once a minute: stop the container then.
+    # is retried about once a minute: stop the container then (dial mode only).
     restart: unless-stopped
     environment:
       LOGHUB_HUB_URL: "wss://192.0.2.10:8443"

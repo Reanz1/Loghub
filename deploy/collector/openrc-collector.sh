@@ -4,7 +4,8 @@
 #   wget -qO- https://github.com/Reanz1/Loghub/releases/latest/download/openrc-collector.sh | sh
 #
 # Run it as root (su or doas; Alpine has no sudo by default). It asks for the
-# hub address, port, collector token and fingerprint, downloads the collector
+# hub address, port, collector token and fingerprint (or, when the hub connects
+# to this host, the port to listen on and the hub's IP address), downloads the collector
 # from the latest GitHub release, checks its SHA-256 and runs install.sh.
 # Run it again to update the collector, change its settings or uninstall it.
 #
@@ -88,6 +89,12 @@ valid_host() {
     ''|*[!A-Za-z0-9.:_-]*) return 1 ;;
   esac
 }
+# IPv4 or IPv6 characters only.
+valid_ip() {
+  case "$1" in
+    ''|*[!0-9A-Fa-f.:]*) return 1 ;;
+  esac
+}
 valid_port() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
   [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
@@ -110,11 +117,37 @@ do_uninstall() {
   say "Loghub collector removed."
 }
 
+# The service creates its certificate on first start: try once a second for up to 5 s.
+show_cert_fingerprint() {
+  _cmd="/usr/local/bin/loghub-collector fingerprint --config $CONF"
+  _n=0 _cert=""
+  while :; do
+    _cert="$(/usr/local/bin/loghub-collector fingerprint --config "$CONF" 2>/dev/null)" && [ -n "$_cert" ] && break
+    _cert=""
+    _n=$((_n + 1))
+    [ "$_n" -le 5 ] || break
+    sleep 1
+  done
+  if [ -n "$_cert" ]; then
+    say "Collector certificate: $_cert  (the hub shows the same value under Settings -> Sources)"
+  else
+    say "The collector certificate is not there yet. Show it later with:"
+    say "  $_cmd"
+  fi
+}
+
 do_install() {
   old_url="$(conf_get hub_url)"
   old_fp="$(conf_get fingerprint)"
   old_token="$(conf_get token)"
-  def_host="" def_port=8443
+  old_mode="$(conf_get mode)"
+  old_listen="$(conf_get listen)"
+  old_hub_ip="$(sed -n 's/^allow_from = \["\([^"]*\)".*/\1/p' "$CONF" 2>/dev/null | head -n 1)"
+  def_host="" def_port=8443 def_dir=1 def_lport=8444
+  if [ "$old_mode" = listen ]; then
+    def_dir=2
+    case "${old_listen##*:}" in ''|*[!0-9]*) ;; *) def_lport="${old_listen##*:}" ;; esac
+  fi
   if [ -n "$old_url" ]; then
     _hp="${old_url#wss://}"; _hp="${_hp%%/*}"
     def_host="${_hp%:*}"; def_port="${_hp##*:}"
@@ -122,30 +155,58 @@ do_install() {
   fi
 
   say ""
+  say "How should this host and the hub connect?"
+  say "  1) This host connects to the hub (default)"
+  say "  2) The hub connects to this host (for networks that must not reach the hub)"
+  while :; do
+    ask "Choose" "$def_dir"
+    case "$ans" in
+      1) listen_mode=0; break ;;
+      2) listen_mode=1; break ;;
+      *) say "  enter 1 or 2" ;;
+    esac
+  done
+
+  say ""
   say "You find the token and fingerprint in the hub: Settings -> Sources -> Add collector."
   say ""
-  while :; do
-    ask "Hub address: IP or hostname (a wss://host:port URL works too)" "$def_host"
-    host="$ans"
-    # A pasted wss://host:port URL is fine too.
-    case "$host" in
-      wss://*|https://*)
-        _hp="${host#*://}"; _hp="${_hp%%/*}"
-        case "$_hp" in
-          \[*\]:*|[!\[]*:*) host="${_hp%:*}"; def_port="${_hp##*:}" ;;
-          *) host="$_hp" ;;
-        esac ;;
-    esac
-    host="${host#[}"; host="${host%]}"
-    valid_host "$host" && break
-    say "  enter an IP address or hostname, for example 192.168.1.10 or hub.lan"
-  done
-  while :; do
-    ask "Hub port" "$def_port"
-    port="$ans"
-    valid_port "$port" && break
-    say "  enter a number from 1 to 65535"
-  done
+  if [ "$listen_mode" -eq 1 ]; then
+    while :; do
+      ask "Port to listen on" "$def_lport"
+      port="$ans"
+      valid_port "$port" && break
+      say "  enter a number from 1 to 65535"
+    done
+    while :; do
+      ask "Hub IP address (only this address may connect)" "$old_hub_ip"
+      hub_ip="$ans"
+      valid_ip "$hub_ip" && break
+      say "  enter an IP address, for example 192.0.2.10"
+    done
+  else
+    while :; do
+      ask "Hub address: IP or hostname (a wss://host:port URL works too)" "$def_host"
+      host="$ans"
+      # A pasted wss://host:port URL is fine too.
+      case "$host" in
+        wss://*|https://*)
+          _hp="${host#*://}"; _hp="${_hp%%/*}"
+          case "$_hp" in
+            \[*\]:*|[!\[]*:*) host="${_hp%:*}"; def_port="${_hp##*:}" ;;
+            *) host="$_hp" ;;
+          esac ;;
+      esac
+      host="${host#[}"; host="${host%]}"
+      valid_host "$host" && break
+      say "  enter an IP address or hostname, for example 192.168.1.10 or hub.lan"
+    done
+    while :; do
+      ask "Hub port" "$def_port"
+      port="$ans"
+      valid_port "$port" && break
+      say "  enter a number from 1 to 65535"
+    done
+  fi
   while :; do
     prompt="Collector token, lhc_... (input hidden)"
     [ -z "$old_token" ] || prompt="Collector token (input hidden; Enter keeps the current one)"
@@ -169,16 +230,24 @@ do_install() {
   if yes_no "Start the collector at boot?" "$def_boot"; then boot=1; else boot=0; fi
   if yes_no "Start the collector now?" y; then start=1; else start=0; fi
 
-  case "$host" in
-    *:*) hub_url="wss://[$host]:$port" ;;
-    *) hub_url="wss://$host:$port" ;;
-  esac
+  if [ "$listen_mode" -eq 0 ]; then
+    case "$host" in
+      *:*) hub_url="wss://[$host]:$port" ;;
+      *) hub_url="wss://$host:$port" ;;
+    esac
+  fi
   has_docker=yes
   grep -q '^docker:' /etc/group 2>/dev/null || has_docker="no: only host CPU/RAM is sent; re-run this script after installing Docker"
 
   say ""
   say "Summary"
-  say "  hub:          $hub_url"
+  if [ "$listen_mode" -eq 1 ]; then
+    say "  mode:         the hub connects to this host"
+    say "  listen:       0.0.0.0:$port"
+    say "  allowed from: $hub_ip"
+  else
+    say "  hub:          $hub_url"
+  fi
   say "  token:        (hidden, ${#token} characters)"
   say "  fingerprint:  $fp"
   say "  at boot:      $([ "$boot" -eq 1 ] && echo yes || echo no)"
@@ -194,8 +263,12 @@ do_install() {
   mv "$tmp/$ASSET" "$tmp/loghub-collector"
   chmod 0755 "$tmp/loghub-collector"
   (umask 077 && printf '%s\n' "$token" >"$tmp/token")
-  set -- --init "$INIT" --binary "$tmp/loghub-collector" --hub-url "$hub_url" \
-    --token-file "$tmp/token" --fingerprint "$fp"
+  set -- --init "$INIT" --binary "$tmp/loghub-collector" --token-file "$tmp/token" --fingerprint "$fp"
+  if [ "$listen_mode" -eq 1 ]; then
+    set -- "$@" --listen "0.0.0.0:$port" --allow-from "$hub_ip"
+  else
+    set -- "$@" --hub-url "$hub_url"
+  fi
   [ "$boot" -eq 1 ] || set -- "$@" --no-enable
   [ "$start" -eq 1 ] || set -- "$@" --no-start
   say ""
@@ -208,7 +281,11 @@ do_install() {
     exit 1
   fi
   say ""
-  if [ "$start" -eq 1 ]; then
+  if [ "$start" -eq 1 ] && [ "$listen_mode" -eq 1 ]; then
+    say "Done. The hub connects to this host within about half a minute."
+    show_cert_fingerprint
+    say "Logs: $LOGS_HINT"
+  elif [ "$start" -eq 1 ]; then
     say "Done. The host shows up on the hub's dashboard within a few seconds."
     say "Logs: $LOGS_HINT"
   else

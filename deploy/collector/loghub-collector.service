@@ -12,7 +12,7 @@ Group=loghub-collector
 ExecStart=/usr/local/bin/loghub-collector run --config /etc/loghub/collector.toml
 Restart=on-failure
 RestartSec=5
-# 2 = bad config, 3 = hub rejected the token: retrying cannot help.
+# 2 = bad config, 3 = hub rejected the token (dial mode only): retrying cannot help.
 RestartPreventExitStatus=2 3
 
 # State (log cursors, outbox) lives here; it is the only writable path.
