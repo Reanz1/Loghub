@@ -133,7 +133,7 @@ describe('Dashboard store', () => {
     }
   });
 
-  it('history_ready_once_the_first_history_settles_and_resets', async () => {
+  it('logs_known_per_source_once_its_history_settles_and_resets', async () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => (release = r));
     const fetchMock = vi.fn(async (url: string) => {
@@ -143,22 +143,25 @@ describe('Dashboard store', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const d = new Dashboard();
-    expect(d.historyReady).toBe(false);
     const pending = d.refresh();
     await vi.waitFor(() => expect(d.loaded).toBe(true));
-    expect(d.historyReady).toBe(false); // hosts are in, history is not
+    const all = d.hosts.flatMap((h) => h.sources);
+    const readable = all.filter((s) => s.logs_available);
+    expect(readable.length).toBeGreaterThan(0);
+    expect(readable.some((s) => d.logsKnown(s))).toBe(false); // hosts are in, history is not
+    expect(d.logsKnown({ id: -1, logs_available: false })).toBe(true); // unreadable: nothing to wait for
     release();
     await pending;
-    expect(d.historyReady).toBe(true);
+    expect(all.every((s) => d.logsKnown(s))).toBe(true);
     d.reset();
-    expect(d.historyReady).toBe(false);
+    expect(readable.some((s) => d.logsKnown(s))).toBe(false);
   });
 
-  it('history_ready_even_when_a_history_fetch_fails', async () => {
+  it('logs_known_even_when_a_history_fetch_fails', async () => {
     calls = installFakeFetch((url) => (url.startsWith('/api/v1/dashboard') ? [200, { hosts }] : [500, { error: 'boom' }]));
     const d = new Dashboard();
     await d.refresh();
-    expect(d.historyReady).toBe(true);
+    expect(d.hosts.flatMap((h) => h.sources).every((s) => d.logsKnown(s))).toBe(true);
   });
 
   it('load error uses errorText', async () => {

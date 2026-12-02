@@ -85,6 +85,18 @@ describe('Appearance', () => {
     expect(a.traysClosed).toBe(true);
   });
 
+  it('is loaded after the hub answers, and after a failed load too', async () => {
+    installFakeFetch(() => [200, { style: 'minimal', reduce_motion: false, hide_stopped: false, trays_closed: false }]);
+    const a = new Appearance();
+    expect(a.loaded).toBe(false);
+    await a.load();
+    expect(a.loaded).toBe(true);
+    installFakeFetch(() => [500, { error: 'boom' }]);
+    const b = new Appearance();
+    await expect(b.load()).rejects.toBeTruthy();
+    expect(b.loaded).toBe(true);
+  });
+
   it('saves all four values in one request', async () => {
     const calls = installFakeFetch((_, init) => [200, JSON.parse(String(init.body))]);
     const a = new Appearance();

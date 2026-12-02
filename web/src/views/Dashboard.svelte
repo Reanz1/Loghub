@@ -91,21 +91,22 @@
     </p>
   {/if}
 
+  <!-- Wait for the hub's board options, so hidden guests and shut trays do not flash. -->
   <div class="trays">
-    {#each shown as row (row.host.id)}
+    {#each appearance.loaded ? shown : [] as row (row.host.id)}
       <GuestTray
         host={row.host}
         sources={row.sources}
         {linesOf}
         {skippedOf}
-        startClosed={appearance.traysClosed}
-        logsKnown={dashboard.historyReady}
+        startClosed={appearance.traysClosed && !filtering}
+        logsKnown={(s) => dashboard.logsKnown(s)}
         stoppedHidden={row.stoppedHidden}
         onopen={(s, el) => onopen(row.host, s, el)}
       />
     {/each}
   </div>
-  {#if dashboard.loaded && hidden}
+  {#if dashboard.loaded && appearance.loaded && hidden}
     <p class="board-hidden">{hidden} <a href="/settings/appearance" data-nav>Show them</a></p>
   {/if}
   <p id="fbox-hint" class="sr-only">Opens the full log.</p>

@@ -429,9 +429,13 @@
   font-weight: 760;
   font-variation-settings: 'CASL' 1;
   letter-spacing: 0.03em;
-  color: #fbf0d9;
-  /* a hair of ink spread */
-  text-shadow: 0 0 0.6px rgba(251, 240, 217, 0.6);
+  color: #fff6e4;
+  /* the tape darkens where the paint marker soaked in, so the word reads
+     over the tape's sheen as well (AA against the darkest of it) */
+  text-shadow:
+    0 0 1px rgba(52, 27, 6, 0.95),
+    0 0 2.5px rgba(52, 27, 6, 0.8),
+    0 0 5px rgba(52, 27, 6, 0.45);
   rotate: -1.2deg;
   white-space: nowrap;
   pointer-events: none;

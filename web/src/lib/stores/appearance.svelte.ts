@@ -82,13 +82,20 @@ export class Appearance {
     }
   }
 
+  /** The hub's copy has been read (or could not be): the board options are final. */
+  loaded = $state(false);
+
   async load(): Promise<void> {
-    const a = await apiFetch<AppearanceDto>('/api/v1/settings/appearance');
-    this.style = a.style;
-    this.reduceMotion = a.reduce_motion;
-    this.hideStopped = a.hide_stopped ?? true;
-    this.traysClosed = a.trays_closed ?? true;
-    this.apply();
+    try {
+      const a = await apiFetch<AppearanceDto>('/api/v1/settings/appearance');
+      this.style = a.style;
+      this.reduceMotion = a.reduce_motion;
+      this.hideStopped = a.hide_stopped ?? true;
+      this.traysClosed = a.trays_closed ?? true;
+      this.apply();
+    } finally {
+      this.loaded = true;
+    }
   }
 
   async save(v: AppearanceValues): Promise<void> {

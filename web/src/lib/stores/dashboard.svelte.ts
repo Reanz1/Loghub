@@ -1,8 +1,8 @@
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { errorText } from '../format';
 import { ApiError, apiFetch } from '../api';
 import { LiveClient, liveUrl, type LiveOptions } from '../live';
-import type { DashboardResponse, Host, LinesMsg, LogRow, MetricsMsg } from '../types';
+import type { DashboardResponse, Host, LinesMsg, LogRow, MetricsMsg, Source } from '../types';
 
 export const LINE_CAP = 200;
 const HISTORY_LIMIT = 50;
@@ -10,8 +10,8 @@ const HISTORY_LIMIT = 50;
 export class Dashboard {
   hosts = $state<Host[]>([]);
   loaded = $state(false);
-  /** The first history fetch has settled: a source with no lines is then really empty. */
-  historyReady = $state(false);
+  /** Sources whose first history fetch has settled (ok or not): no lines then really means none. */
+  historySettled = new SvelteSet<number>();
   error = $state<string | null>(null);
   connected = $state(false);
   linesBySource = new SvelteMap<number, LogRow[]>();
@@ -105,10 +105,11 @@ export class Dashboard {
             this.merge(s.id, r.lines);
           } catch {
             /* history is best effort; live lines still arrive */
+          } finally {
+            this.historySettled.add(s.id);
           }
         }),
     );
-    this.historyReady = true;
   }
 
   /**
@@ -143,11 +144,16 @@ export class Dashboard {
     this.connected = false;
   }
 
+  /** True once a source's lines can be trusted to say whether it has logs. */
+  logsKnown(s: Pick<Source, 'id' | 'logs_available'>): boolean {
+    return !s.logs_available || this.historySettled.has(s.id);
+  }
+
   reset(): void {
     this.stop();
     this.hosts = [];
     this.loaded = false;
-    this.historyReady = false;
+    this.historySettled.clear();
     this.linesBySource.clear();
     this.skippedBySource.clear();
     this.historyLoaded.clear();

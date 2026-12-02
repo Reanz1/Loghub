@@ -26,7 +26,7 @@
     skippedOf,
     onopen,
     startClosed = false,
-    logsKnown = true,
+    logsKnown = () => true,
     stoppedHidden = 0,
   }: {
     host: Host;
@@ -34,10 +34,10 @@
     linesOf: (id: number) => LogRow[];
     skippedOf: (id: number) => number;
     onopen: (source: Source, el: HTMLElement) => void;
-    /** Start folded shut; read once, toggling is the reader's. */
+    /** Folded shut or open, until the reader toggles this tray. */
     startClosed?: boolean;
-    /** The first history has arrived, so "no lines" really means none. */
-    logsKnown?: boolean;
+    /** The source's history has arrived, so "no lines" really means none. */
+    logsKnown?: (s: Source) => boolean;
     /** Containers kept off this tray for being stopped. */
     stoppedHidden?: number;
   } = $props();
@@ -51,6 +51,23 @@
   let root: HTMLElement;
   let anims: Animation[] = [];
   let run_id = 0;
+  /** The reader has toggled this tray; from then on startClosed no longer moves it. */
+  let touched = false;
+
+  // Follow startClosed (the hub's setting arriving, a search opening the
+  // trays) until the reader takes over; no animation for these.
+  $effect(() => {
+    const want = startClosed;
+    untrack(() => {
+      if (touched || collapsed === want) return;
+      release(anims);
+      anims = [];
+      run_id++;
+      collapsed = want;
+      shut = want;
+      moving = false;
+    });
+  });
 
   const running = $derived(isRunning(host));
   const removed = $derived(isRemoved(host));
@@ -58,8 +75,8 @@
   const collector = $derived(collectorLabel(host));
   const look = $derived(lookOf(host.id));
   const stamp = $derived(stampLook(host));
-  /** Nothing to read on any box (true for a tray with no boxes), once history is known. */
-  const noLogs = $derived(logsKnown && sources.every((s) => linesOf(s.id).length === 0));
+  /** No log lines on any of the guest's sources, hidden ones included (true with none), once known. */
+  const noLogs = $derived(host.sources.every((s) => logsKnown(s) && linesOf(s.id).length === 0));
   const collectorState = $derived(!host.collector ? 'none' : host.collector.online ? 'online' : 'offline');
 
   // The back flap is hinged at the back rim, above the header row, so the lid
@@ -76,6 +93,7 @@
   });
 
   function toggle() {
+    touched = true;
     const els = trayEls(root);
     const closing = !collapsed;
     // Mid-move: read where every part is before letting go of it.
