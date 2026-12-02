@@ -195,6 +195,17 @@ fn check_pin(pin: Fingerprint, leaf: &CertificateDer<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// The *ring* signature algorithms used to check handshake signatures.
+fn ring_algs() -> WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
+}
+
+/// A DER private key, or a config error.
+fn parse_key(key_der: Vec<u8>) -> Result<PrivateKeyDer<'static>, Error> {
+    PrivateKeyDer::try_from(key_der)
+        .map_err(|e| Error::General(format!("invalid private key: {e}")))
+}
+
 /// Server certificate verifier that trusts only the pinned leaf.
 ///
 /// It accepts an end-entity certificate if and only if its SHA-256 fingerprint
@@ -202,18 +213,26 @@ fn check_pin(pin: Fingerprint, leaf: &CertificateDer<'_>) -> Result<(), Error> {
 /// Handshake signatures (TLS 1.2 and 1.3) are still verified against the
 /// pinned leaf's public key with the *ring* algorithms, so a copy of the
 /// certificate without its private key cannot impersonate the peer.
+///
+/// Without a pin ([`PeerPin::FirstUse`]) it accepts any leaf but still
+/// verifies handshake signatures, so the peer must hold the private key of
+/// the certificate it presents.
 #[derive(Debug)]
 pub struct PinnedVerifier {
-    pin: Fingerprint,
+    pin: Option<Fingerprint>,
     algs: WebPkiSupportedAlgorithms,
 }
 
 impl PinnedVerifier {
     /// Verifier trusting only the certificate with fingerprint `pin`.
     pub fn new(pin: Fingerprint) -> Arc<Self> {
+        Self::with_pin(Some(pin))
+    }
+
+    fn with_pin(pin: Option<Fingerprint>) -> Arc<Self> {
         Arc::new(PinnedVerifier {
             pin,
-            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algs: ring_algs(),
         })
     }
 }
@@ -227,7 +246,9 @@ impl ServerCertVerifier for PinnedVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        check_pin(self.pin, end_entity)?;
+        if let Some(pin) = self.pin {
+            check_pin(pin, end_entity)?;
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -345,8 +366,7 @@ pub fn server_config(
     key_der: Vec<u8>,
     s: Strength,
 ) -> Result<Arc<rustls::ServerConfig>, Error> {
-    let key = PrivateKeyDer::try_from(key_der)
-        .map_err(|e| Error::General(format!("invalid private key: {e}")))?;
+    let key = parse_key(key_der)?;
     let mut config = rustls::ServerConfig::builder_with_provider(ring_provider(server_suites(s)))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -375,7 +395,7 @@ impl PinnedClientVerifier {
     pub fn new(pin: Fingerprint) -> Arc<Self> {
         Arc::new(PinnedClientVerifier {
             pin,
-            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algs: ring_algs(),
         })
     }
 }
@@ -426,8 +446,7 @@ pub fn listener_server_config(
     key_der: Vec<u8>,
     hub_pin: Fingerprint,
 ) -> Result<Arc<rustls::ServerConfig>, Error> {
-    let key = PrivateKeyDer::try_from(key_der)
-        .map_err(|e| Error::General(format!("invalid private key: {e}")))?;
+    let key = parse_key(key_der)?;
     let mut config = rustls::ServerConfig::builder_with_provider(ring_provider(client_suites()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(PinnedClientVerifier::new(hub_pin))
@@ -446,48 +465,6 @@ pub enum PeerPin {
     FirstUse,
 }
 
-/// Accepts any leaf but verifies handshake signatures, so the peer must hold
-/// the private key of the certificate it presents.
-#[derive(Debug)]
-struct FirstUseVerifier {
-    algs: WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for FirstUseVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algs.supported_schemes()
-    }
-}
-
 /// Hub dial config: TLS 1.3 only, [`server_suites`] for `s`, ALPN `http/1.1`,
 /// presenting `cert_der` as the client certificate.
 pub fn dialer_client_config(
@@ -496,14 +473,11 @@ pub fn dialer_client_config(
     s: Strength,
     peer: PeerPin,
 ) -> Result<Arc<rustls::ClientConfig>, Error> {
-    let key = PrivateKeyDer::try_from(key_der)
-        .map_err(|e| Error::General(format!("invalid private key: {e}")))?;
-    let verifier: Arc<dyn ServerCertVerifier> = match peer {
-        PeerPin::Pinned(fp) => PinnedVerifier::new(fp),
-        PeerPin::FirstUse => Arc::new(FirstUseVerifier {
-            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        }),
-    };
+    let key = parse_key(key_der)?;
+    let verifier = PinnedVerifier::with_pin(match peer {
+        PeerPin::Pinned(fp) => Some(fp),
+        PeerPin::FirstUse => None,
+    });
     let mut config = rustls::ClientConfig::builder_with_provider(ring_provider(server_suites(s)))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()

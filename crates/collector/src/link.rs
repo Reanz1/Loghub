@@ -150,18 +150,21 @@ async fn open(cfg: &LinkConfig) -> Result<Ws, LinkError> {
     .map_err(classify_connect)?;
 
     let cipher = match ws.get_ref() {
-        MaybeTlsStream::Rustls(s) => s
-            .get_ref()
-            .1
-            .negotiated_cipher_suite()
-            .map(|c| format!("{:?}", c.suite()))
-            .unwrap_or_default(),
+        MaybeTlsStream::Rustls(s) => cipher_name(s.get_ref().1),
         _ => String::new(),
     };
     tracing::info!(cipher = %cipher, "connected to hub");
 
     send_hello(&mut ws, &cfg.hostname, cipher).await?;
     Ok(ws)
+}
+
+/// The negotiated cipher suite, e.g. `TLS13_AES_256_GCM_SHA384`; empty
+/// before the handshake.
+pub fn cipher_name(tls: &tokio_rustls::rustls::CommonState) -> String {
+    tls.negotiated_cipher_suite()
+        .map(|c| format!("{:?}", c.suite()))
+        .unwrap_or_default()
 }
 
 /// Upgrade request with the bearer token.
@@ -296,7 +299,7 @@ pub async fn run_until_stopped(
 
 /// Resolves once `stop` holds `true`; never when there is no stop channel
 /// or its sender is gone.
-async fn stop_requested(stop: &mut Option<watch::Receiver<bool>>) {
+pub(crate) async fn stop_requested(stop: Option<&mut watch::Receiver<bool>>) {
     if let Some(rx) = stop
         && rx.wait_for(|v| *v).await.is_ok()
     {
@@ -391,7 +394,7 @@ where
                     idle.as_secs_f32()
                 )));
             }
-            _ = stop_requested(&mut stop) => {
+            _ = stop_requested(stop.as_mut()) => {
                 while !lock(outbox).is_empty() {
                     flush(ws, outbox, notify).await?;
                 }

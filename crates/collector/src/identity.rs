@@ -82,9 +82,13 @@ pub fn load_or_create(state_dir: &Path) -> io::Result<Identity> {
     };
     // Key first: a crash in between leaves a key without a certificate,
     // which `load` reports instead of silently creating a second identity.
+    // The directory is synced after each link, so the key's link is durable
+    // before the certificate's.
+    let sync_dir = || std::fs::File::open(state_dir)?.sync_all();
     let published = write_private(state_dir, KEY_FILE, &id.key_der)
+        .and_then(|()| sync_dir())
         .and_then(|()| write_private(state_dir, CERT_FILE, &id.cert_der))
-        .and_then(|()| std::fs::File::open(state_dir)?.sync_all());
+        .and_then(|()| sync_dir());
     match published {
         Ok(()) => Ok(id),
         // Another process created the pair first: use theirs.

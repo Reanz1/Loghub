@@ -264,12 +264,7 @@ async fn handshake(tcp: TcpStream, peer: SocketAddr, shared: Arc<Shared>, slot: 
         tracing::debug!(%peer, "hub connection closed: {MAX_CONNS} hub connections already open");
         return;
     };
-    let cipher = tls
-        .get_ref()
-        .1
-        .negotiated_cipher_suite()
-        .map(|c| format!("{:?}", c.suite()))
-        .unwrap_or_default();
+    let cipher = link::cipher_name(tls.get_ref().1);
     let mut ws = match link::upgrade(tls, &cfg.token, &cfg.hostname, cipher.clone()).await {
         Ok(ws) => ws,
         Err(e) => {
@@ -299,13 +294,6 @@ async fn handshake(tcp: TcpStream, peer: SocketAddr, shared: Arc<Shared>, slot: 
         .await;
 }
 
-/// Resolves once `stop` holds `true`; never if its sender is gone.
-async fn stop_requested(stop: &mut watch::Receiver<bool>) {
-    if stop.wait_for(|v| *v).await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Streams the outbox over one hub session at a time. A newer [`Ready`]
 /// replaces the current session between sends; when a session ends it waits
 /// for the next one.
@@ -332,7 +320,7 @@ pub async fn session_loop(
                     Some(r) => r,
                     None => return,
                 },
-                _ = stop_requested(&mut stop) => return,
+                _ = link::stop_requested(Some(&mut stop)) => return,
             },
         };
         if !resumed {
