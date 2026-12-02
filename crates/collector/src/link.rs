@@ -76,11 +76,32 @@ fn hub_error(code: String, message: String) -> LinkError {
     }
 }
 
+/// Why the hub refused a collector it is set to dial (listen mode).
+pub const LISTEN_MODE_TEXT: &str = "the hub is set to connect to this collector (listen mode); \
+     reinstall it in listen mode or change it in Settings -> Sources";
+
+/// The `error` code of a hub's JSON error body, if it is a plain code.
+fn error_code(body: Option<&[u8]>) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: String,
+    }
+    let code = serde_json::from_slice::<Body>(body?).ok()?.error;
+    let plain = !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    plain.then_some(code)
+}
+
 fn classify_connect(e: WsError) -> LinkError {
     if let WsError::Http(resp) = &e {
         let code = resp.status().as_u16();
         if code == 401 || code == 403 {
-            return LinkError::Rejected(format!("HTTP {code} on upgrade"));
+            return LinkError::Rejected(match error_code(resp.body().as_deref()) {
+                Some(c) if c == "listen_mode" => LISTEN_MODE_TEXT.into(),
+                Some(c) => format!("HTTP {code} on upgrade: {c}"),
+                None => format!("HTTP {code} on upgrade"),
+            });
         }
     }
     let text = e.to_string();
@@ -843,6 +864,44 @@ mod tests {
             upgrade(a, "tok", "h1", String::new()).await,
             Err(LinkError::Rejected(_))
         ));
+    }
+
+    /// `upgrade` against a peer that answers `head` + `body` in one write.
+    async fn upgrade_refused(head: &'static str, body: &'static str) -> LinkError {
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = b.read(&mut buf).await;
+            let resp = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let _ = b.write_all(resp.as_bytes()).await;
+            let _ = b.flush().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        upgrade(a, "tok", "h1", String::new())
+            .await
+            .expect_err("refused")
+    }
+
+    #[tokio::test]
+    async fn upgrade_403_names_the_hub_error_code() {
+        match upgrade_refused("HTTP/1.1 403 Forbidden", r#"{"error":"listen_mode"}"#).await {
+            LinkError::Rejected(m) => assert_eq!(m, LISTEN_MODE_TEXT),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+        match upgrade_refused("HTTP/1.1 403 Forbidden", r#"{"error":"wrong_collector"}"#).await {
+            LinkError::Rejected(m) => assert_eq!(m, "HTTP 403 on upgrade: wrong_collector"),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+        // Not a code: never copied into the log.
+        match upgrade_refused("HTTP/1.1 401 Unauthorized", r#"{"error":"a\nb"}"#).await {
+            LinkError::Rejected(m) => assert_eq!(m, "HTTP 401 on upgrade"),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
+        match upgrade_refused("HTTP/1.1 401 Unauthorized", "not json").await {
+            LinkError::Rejected(m) => assert_eq!(m, "HTTP 401 on upgrade"),
+            e => panic!("expected Rejected, got {e:?}"),
+        }
     }
 
     async fn peer_lines(ws: &mut WebSocketStream<tokio::io::DuplexStream>) -> Vec<String> {
