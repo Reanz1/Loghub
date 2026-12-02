@@ -603,32 +603,87 @@ async fn appearance_default_and_validation() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(
         r.json,
-        json!({"style": "papercraft", "reduce_motion": false})
+        json!({
+            "style": "papercraft", "reduce_motion": false,
+            "hide_stopped": true, "trays_closed": true,
+        })
     );
 
+    let minimal = json!({
+        "style": "minimal", "reduce_motion": true,
+        "hide_stopped": true, "trays_closed": true,
+    });
     let r = hub
         .api(
             Method::PUT,
             "/api/v1/settings/appearance",
-            Some(json!({"style": "minimal", "reduce_motion": true})),
+            Some(minimal.clone()),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.json, json!({"style": "minimal", "reduce_motion": true}));
+    assert_eq!(r.json, minimal);
     let r = hub
         .api(Method::GET, "/api/v1/settings/appearance", None)
         .await;
-    assert_eq!(r.json, json!({"style": "minimal", "reduce_motion": true}));
+    assert_eq!(r.json, minimal);
 
     let r = hub
         .api(
             Method::PUT,
             "/api/v1/settings/appearance",
-            Some(json!({"style": "neon", "reduce_motion": false})),
+            Some(json!({
+                "style": "neon", "reduce_motion": false,
+                "hide_stopped": true, "trays_closed": true,
+            })),
         )
         .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.json, json!({"error": "bad_request"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appearance_old_stored_value_reads_back_with_board_options_on() {
+    let hub = start_hub().await;
+    // Written by a hub that only knew style and reduce_motion.
+    hub.store()
+        .set_setting(
+            "appearance",
+            &json!({"style": "minimal", "reduce_motion": true}),
+        )
+        .unwrap();
+    let r = hub
+        .api(Method::GET, "/api/v1/settings/appearance", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.json,
+        json!({
+            "style": "minimal", "reduce_motion": true,
+            "hide_stopped": true, "trays_closed": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appearance_board_options_round_trip_off() {
+    let hub = start_hub().await;
+    let body = json!({
+        "style": "papercraft", "reduce_motion": false,
+        "hide_stopped": false, "trays_closed": false,
+    });
+    let r = hub
+        .api(
+            Method::PUT,
+            "/api/v1/settings/appearance",
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json, body);
+    let r = hub
+        .api(Method::GET, "/api/v1/settings/appearance", None)
+        .await;
+    assert_eq!(r.json, body);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -730,7 +785,10 @@ async fn settings_puts_require_csrf() {
         .await;
     assert_eq!(
         r.json,
-        json!({"style": "papercraft", "reduce_motion": false})
+        json!({
+            "style": "papercraft", "reduce_motion": false,
+            "hide_stopped": true, "trays_closed": true,
+        })
     );
     let r = hub
         .api(Method::GET, "/api/v1/settings/security/strength", None)
