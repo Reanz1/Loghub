@@ -6,7 +6,7 @@ use clap::Parser;
 use loghub_collector::cli::{Cli, Cmd};
 use loghub_collector::config::{Config, DEFAULT_CONFIG_PATH};
 use loghub_collector::logging::log_filter;
-use loghub_collector::{check, run};
+use loghub_collector::{check, identity, run};
 
 fn load_config(path: Option<PathBuf>) -> Result<Config, ExitCode> {
     let explicit = path.is_some();
@@ -47,6 +47,25 @@ async fn main() -> ExitCode {
                     run::EXIT_FAILURE
                 })
             }
+            Err(code) => code,
+        },
+        Cmd::Fingerprint { config } => match load_config(config) {
+            Ok(cfg) => match identity::load(&cfg.state_dir) {
+                Ok(Some(id)) => {
+                    println!("{}", id.fingerprint);
+                    ExitCode::from(run::EXIT_OK)
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "no listen certificate yet: it is created when the collector first starts in listen mode"
+                    );
+                    ExitCode::from(run::EXIT_FAILURE)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(run::EXIT_FAILURE)
+                }
+            },
             Err(code) => code,
         },
     }

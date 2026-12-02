@@ -10,14 +10,15 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::backoff::Backoff;
-use crate::config::Config;
+use crate::config::{Config, LinkMode};
 use crate::docker::{DockerSource, SourceEvent};
 use crate::files;
 use crate::host::HostSampler;
 use crate::link::{self, LinkConfig, LinkError};
-use crate::lock;
+use crate::listen::{self, ListenConfig, Ready};
 use crate::outbox::Outbox;
 use crate::positions::Positions;
+use crate::{identity, lock};
 
 /// Offline buffer: 50 MiB, charged per line by `outbox::line_cost`.
 pub const OUTBOX_BYTES: usize = 52_428_800;
@@ -122,12 +123,62 @@ async fn shutdown_signal() {
     }
 }
 
-/// Runs until SIGTERM / Ctrl-C (exit 0) or a hub rejection (exit 3).
+/// Everything the listen arm needs, ready before any task starts.
+struct ListenSetup {
+    listener: tokio::net::TcpListener,
+    cfg: ListenConfig,
+}
+
+/// Loads or creates the certificate and binds `addr`. The error text is
+/// ready for the log.
+async fn listen_setup(
+    cfg: &Config,
+    addr: std::net::SocketAddr,
+    allow_from: &[std::net::IpAddr],
+) -> Result<ListenSetup, String> {
+    let id = identity::load_or_create(&cfg.state_dir)
+        .map_err(|e| format!("cannot load or create the listen certificate: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let tls = loghub_tls::listener_server_config(id.cert_der, id.key_der, cfg.fingerprint)
+        .map_err(|e| format!("cannot build the listen TLS config: {e}"))?;
+    tracing::info!(
+        address = %listener.local_addr().unwrap_or(addr),
+        certificate = %id.fingerprint,
+        allow_from_set = !allow_from.is_empty(),
+        "listening for the hub"
+    );
+    Ok(ListenSetup {
+        listener,
+        cfg: ListenConfig {
+            allow_from: allow_from.to_vec(),
+            tls,
+            token: cfg.token.clone(),
+            hostname: crate::host::hostname(),
+            handshake_timeout: listen::HANDSHAKE_TIMEOUT,
+        },
+    })
+}
+
+/// Runs until SIGTERM / Ctrl-C (exit 0) or a hub rejection (exit 3, dial mode only).
 pub async fn run(cfg: Config) -> u8 {
     if let Err(e) = std::fs::create_dir_all(&cfg.state_dir) {
         tracing::error!(dir = %cfg.state_dir.display(), error = %e, "cannot create state_dir");
         return EXIT_FAILURE;
     }
+    let listen = match &cfg.link {
+        LinkMode::Listen { addr, allow_from } => {
+            match listen_setup(&cfg, *addr, allow_from).await {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    tracing::error!("{e}");
+                    return EXIT_FAILURE;
+                }
+            }
+        }
+        LinkMode::Dial { .. } => None,
+    };
     // `None`: no Docker address is configured and the default socket is
     // missing, so wait for Docker (host stats meanwhile). A configured
     // address that does not exist stays a config error.
@@ -170,15 +221,38 @@ pub async fn run(cfg: Config) -> u8 {
         );
         tokio::spawn(std::future::pending::<()>())
     };
-    let link_cfg = cfg.link_config();
     let (stop_tx, stop_rx) = watch::channel(false);
-    let mut link_task = tokio::spawn(link_loop(
-        link_cfg,
-        outbox.clone(),
-        notify.clone(),
-        config_tx,
-        stop_rx,
-    ));
+    let listening = listen.is_some();
+    let (mut link_task, mut accept_task) = match (&cfg.link, listen) {
+        (LinkMode::Dial { hub_url }, _) => {
+            tracing::info!(hub = %hub_url, "collector started");
+            let link_task = tokio::spawn(link_loop(
+                cfg.link_config(hub_url),
+                outbox.clone(),
+                notify.clone(),
+                config_tx,
+                stop_rx,
+            ));
+            (link_task, tokio::spawn(std::future::pending::<()>()))
+        }
+        (_, Some(l)) => {
+            let (ready_tx, ready_rx) = mpsc::channel::<Ready>(1);
+            let accept_task = tokio::spawn(listen::accept_loop(
+                l.listener,
+                l.cfg,
+                config_tx.clone(),
+                ready_tx,
+            ));
+            let session =
+                listen::session_loop(ready_rx, outbox.clone(), notify.clone(), config_tx, stop_rx);
+            let link_task = tokio::spawn(async move {
+                session.await;
+                None
+            });
+            (link_task, accept_task)
+        }
+        (LinkMode::Listen { .. }, None) => unreachable!("listen setup runs in listen mode"),
+    };
 
     let mut masker = Masker::builtin();
     let mut applied_rules: Vec<MaskRuleSpec> = Vec::new();
@@ -194,7 +268,6 @@ pub async fn run(cfg: Config) -> u8 {
     let mut config_open = true;
     let stop = shutdown_signal();
     tokio::pin!(stop);
-    tracing::info!(hub = %cfg.hub_url, "collector started");
 
     let code = loop {
         tokio::select! {
@@ -204,6 +277,10 @@ pub async fn run(cfg: Config) -> u8 {
             }
             res = &mut link_task => {
                 match res {
+                    Ok(_) if listening => {
+                        tracing::error!("hub session loop stopped");
+                        break EXIT_FAILURE;
+                    }
                     Ok(reason) => tracing::error!(
                         reason = %reason.unwrap_or_default(),
                         "hub rejected this collector"
@@ -239,6 +316,10 @@ pub async fn run(cfg: Config) -> u8 {
                 tracing::error!("docker source stopped");
                 break EXIT_FAILURE;
             }
+            _ = &mut accept_task => {
+                tracing::error!("hub listener stopped");
+                break EXIT_FAILURE;
+            }
             _ = &mut files_task => {
                 tracing::error!("update log follower stopped");
                 break EXIT_FAILURE;
@@ -267,6 +348,7 @@ pub async fn run(cfg: Config) -> u8 {
 
     docker_task.abort();
     files_task.abort();
+    accept_task.abort();
     if code == EXIT_OK {
         // Lines already read (and marked sent in positions) must not be
         // left in the channel: buffer them, then give the link one bounded

@@ -32,4 +32,10 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print the listen-mode certificate fingerprint to pin in the hub
+    Fingerprint {
+        /// Config file [default: /etc/loghub/collector.toml]
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
 }
