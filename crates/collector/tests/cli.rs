@@ -149,27 +149,60 @@ fn listen_mode_runs_without_hub_url() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let cert = dir.join(loghub_collector::identity::CERT_FILE);
+    // Read stderr on a thread; it reports the "listening" line and returns
+    // the whole text at EOF.
+    let stderr = child.stderr.take().unwrap();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut all = String::new();
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.contains("listening for the hub") {
+                let _ = seen_tx.send(());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    seen_rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("collector never logged \"listening for the hub\"");
+    assert!(dir.join(loghub_collector::identity::CERT_FILE).exists());
+    // SIGTERM is caught once its bit is set in SigCgt (/proc/<pid>/status).
+    let status = format!("/proc/{}/status", child.id());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !cert.exists() {
-        assert!(std::time::Instant::now() < deadline, "no certificate");
+    loop {
+        let caught = std::fs::read_to_string(&status)
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("SigCgt:").map(|v| v.trim().to_string()))
+            })
+            .and_then(|v| u64::from_str_radix(&v, 16).ok())
+            .is_some_and(|m| m & (1 << (15 - 1)) != 0);
+        if caught {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no SIGTERM handler");
         assert!(
             child.try_wait().unwrap().is_none(),
             "collector exited early"
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // Let the listener and signal handler come up before stopping.
-    std::thread::sleep(std::time::Duration::from_millis(500));
     let killed = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
-    let out = child.wait_with_output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "{err}");
-    assert!(err.contains("listening for the hub"), "{err}");
+    let status = child.wait().unwrap();
+    let err = reader.join().unwrap();
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(err.contains("stop signal received"), "{err}");
 }
 
 #[test]
