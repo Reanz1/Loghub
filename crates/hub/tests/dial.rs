@@ -14,6 +14,7 @@ use loghub_collector::listen::{self, ListenConfig};
 use loghub_collector::outbox::Outbox;
 use loghub_hub::crypto::tls::{self, ServerTls};
 use loghub_hub::dialer::{self, LinkState, LinkStatus};
+use loghub_hub::ingest::{DialPhase, Dialed, dialed_router};
 use loghub_hub::state::AppState;
 use loghub_hub::store::{self, CollectorId, CollectorRow, HostId, SqliteStore, Store};
 use loghub_proto::{CollectorConfig, Level};
@@ -405,7 +406,10 @@ async fn token_of_another_collector_is_rejected() {
     let l = Listener::start(hub.pin, &id, &a.token).await;
     hub.set_link(&a.collector, Some(&l.addr.to_string()), None)
         .await;
-    hub.wait_state(&a.collector, LinkState::Connected).await;
+    let a_since = hub
+        .wait_state(&a.collector, LinkState::Connected)
+        .await
+        .since_ms;
     wait_until("a online", || async {
         hub.state.registry.online(&a.collector)
     })
@@ -420,6 +424,7 @@ async fn token_of_another_collector_is_rejected() {
 
     // A keeps its session and keeps delivering.
     assert_eq!(hub.state_of(&a.collector), Some(LinkState::Connected));
+    assert_eq!(hub.status(&a.collector).unwrap().since_ms, a_since);
     assert!(hub.state.registry.online(&a.collector));
     l.push_line("a is still here");
     wait_until("line stored", || async {
@@ -553,4 +558,56 @@ async fn deleting_the_collector_stops_dialing() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(p.accepted.load(Ordering::SeqCst), accepted);
     assert_eq!(hub.status(&c.collector), None);
+}
+
+/// Answers one request through `dialed_router` for `collector`, presenting
+/// `peer`; returns the HTTP status and the phase reported to the dialer.
+async fn dialed_request(
+    hub: &Hub,
+    collector: &CollectorId,
+    peer: Fingerprint,
+    req: Req,
+) -> (StatusCode, DialPhase) {
+    let (tx, rx) = watch::channel(DialPhase::Waiting);
+    let dialed = Dialed {
+        collector: collector.clone(),
+        peer,
+        phase: Arc::new(tx),
+    };
+    let r = req.send(&dialed_router(hub.state.clone(), dialed)).await;
+    (r.status, *rx.borrow())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pin_conflict_on_the_request_is_cert_changed() {
+    let hub = start_hub().await;
+    let c = hub.enrol("docker-main").await;
+    let pinned = Fingerprint::of_der(b"the pinned certificate");
+    let target = c.collector.clone();
+    store::blocking(hub.store(), move |s| {
+        s.set_collector_link(&target, None, Some(&pinned))
+    })
+    .await
+    .unwrap();
+
+    let req = Req::new(Method::GET, "/ingest/v1").bearer(&c.token);
+    let other = Fingerprint::of_der(b"another certificate");
+    let (status, phase) = dialed_request(&hub, &c.collector, other, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(phase, DialPhase::CertChanged);
+    assert_eq!(
+        hub.row(&c.collector).await.unwrap().peer_fingerprint,
+        Some(pinned)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn right_token_without_an_upgrade_is_rejected() {
+    let hub = start_hub().await;
+    let c = hub.enrol("docker-main").await;
+    let req = Req::new(Method::GET, "/ingest/v1").bearer(&c.token);
+    let peer = Fingerprint::of_der(b"collector certificate");
+    let (status, phase) = dialed_request(&hub, &c.collector, peer, req).await;
+    assert!(status.is_client_error(), "{status}");
+    assert_eq!(phase, DialPhase::Rejected("not a WebSocket upgrade"));
 }

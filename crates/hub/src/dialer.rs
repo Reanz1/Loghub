@@ -36,6 +36,9 @@ pub const DEFAULT_PORT: u16 = 8444;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for the request to be answered once its headers are in. Counted
+/// together with [`HEADER_TIMEOUT`]; it never limits a session.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The supervisor re-reads the collectors this often (and on every poke).
 const TICK: Duration = Duration::from_secs(30);
 const RETRY_MAX_SECS: u64 = 30;
@@ -384,37 +387,77 @@ async fn attempt(
     // Completes at the upgrade (or after one refused request: the dialed
     // router closes every other answer), not when the session ends; the
     // handler reports the rest through `phase`.
-    let served = http1::Builder::new()
+    let serve = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
-    let reached = *phase.borrow_and_update();
-    match reached {
-        DialPhase::Waiting => {
-            if let Err(e) = served {
-                tracing::debug!(collector = %row.id.0, addr, error = %e, "dialer: no request");
+        .with_upgrades();
+    tokio::pin!(serve);
+    // Bounds only the wait for an answer, so a stalled peer cannot hold this
+    // task; once the phase leaves `Waiting` the deadline is off.
+    let deadline = tokio::time::sleep(HEADER_TIMEOUT + ANSWER_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut waiting = true;
+    let served = loop {
+        tokio::select! {
+            r = &mut serve => break r,
+            _ = &mut deadline, if waiting => {
+                return Err((LinkState::HandshakeFailed, TIMED_OUT.into()));
             }
-            Err((LinkState::HandshakeFailed, WAITING_DETAIL.into()))
+            r = phase.changed(), if waiting => {
+                waiting = r.is_ok() && *phase.borrow_and_update() == DialPhase::Waiting;
+            }
         }
-        DialPhase::Rejected(reason) => Err((LinkState::Rejected, reason.into())),
-        DialPhase::Session | DialPhase::Done => {
-            state
-                .dialer
-                .set(&row.id, addr, LinkState::Connected, String::new());
-            let started = Instant::now();
-            // A closed channel (the upgrade failed after the answer) is an
-            // ended session too.
-            let _ = phase.wait_for(|p| *p == DialPhase::Done).await;
-            Ok(started.elapsed())
+    };
+    let reached = *phase.borrow_and_update();
+    if let Some(refused) = refusal(reached) {
+        if let (DialPhase::Waiting, Err(e)) = (reached, served) {
+            tracing::debug!(collector = %row.id.0, addr, error = %e, "dialer: no request");
         }
+        return Err(refused);
+    }
+    state
+        .dialer
+        .set(&row.id, addr, LinkState::Connected, String::new());
+    let started = Instant::now();
+    // A closed channel (the upgrade failed after the answer) is an ended
+    // session too.
+    let _ = phase.wait_for(|p| *p == DialPhase::Done).await;
+    Ok(started.elapsed())
+}
+
+/// The state and detail to report when a dialed connection ended in `phase`
+/// without a session; `None` once a session started.
+fn refusal(phase: DialPhase) -> Option<(LinkState, String)> {
+    match phase {
+        DialPhase::Waiting => Some((LinkState::HandshakeFailed, WAITING_DETAIL.into())),
+        DialPhase::Rejected(reason) => Some((LinkState::Rejected, reason.into())),
+        DialPhase::CertChanged => Some((LinkState::CertChanged, CERT_CHANGED_DETAIL.into())),
+        DialPhase::Session | DialPhase::Done => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_maps_each_phase() {
+        assert_eq!(
+            refusal(DialPhase::Waiting),
+            Some((LinkState::HandshakeFailed, WAITING_DETAIL.to_string()))
+        );
+        assert_eq!(
+            refusal(DialPhase::Rejected("unknown token")),
+            Some((LinkState::Rejected, "unknown token".to_string()))
+        );
+        assert_eq!(
+            refusal(DialPhase::CertChanged),
+            Some((LinkState::CertChanged, CERT_CHANGED_DETAIL.to_string()))
+        );
+        assert_eq!(refusal(DialPhase::Session), None);
+        assert_eq!(refusal(DialPhase::Done), None);
+    }
 
     #[test]
     fn normalize_addr_rules() {

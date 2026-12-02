@@ -92,6 +92,9 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/ingest/v1", get(ingest))
 }
 
+/// Rejection reason of a dialed connection when the hub's store failed.
+const INTERNAL_ERROR: &str = "internal error";
+
 /// How far a dialed connection got, as seen by the dialer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialPhase {
@@ -99,6 +102,8 @@ pub enum DialPhase {
     Waiting,
     /// The request was refused for this reason.
     Rejected(&'static str),
+    /// The right token, but the presented certificate is not the pinned one.
+    CertChanged,
     /// Upgraded; the session runs.
     Session,
     /// The session ended.
@@ -164,17 +169,21 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .then_some(token)
 }
 
-/// Reports `reason` to the dialer (on a dialed connection) and answers
-/// `status` with `code`.
+/// Reports `phase` to the dialer, on a dialed connection only.
+fn report(dialed: Option<&Dialed>, phase: DialPhase) {
+    if let Some(d) = dialed {
+        d.phase.send_replace(phase);
+    }
+}
+
+/// [`report`]s `phase` and answers `status` with `code`.
 fn refuse(
     dialed: Option<&Dialed>,
-    reason: &'static str,
+    phase: DialPhase,
     status: StatusCode,
     code: &'static str,
 ) -> Response {
-    if let Some(d) = dialed {
-        d.phase.send_replace(DialPhase::Rejected(reason));
-    }
+    report(dialed, phase);
     error(status, code)
 }
 
@@ -188,7 +197,7 @@ async fn ingest(
     let Some(token) = bearer(&headers) else {
         return refuse(
             dialed.as_ref(),
-            "no token sent",
+            DialPhase::Rejected("no token sent"),
             StatusCode::UNAUTHORIZED,
             "unauthorized",
         );
@@ -199,14 +208,19 @@ async fn ingest(
         Ok(None) => {
             return refuse(
                 dialed.as_ref(),
-                "unknown token",
+                DialPhase::Rejected("unknown token"),
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
             );
         }
         Err(e) => {
             tracing::error!(error = %e, "ingest: token lookup failed");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+            return refuse(
+                dialed.as_ref(),
+                DialPhase::Rejected(INTERNAL_ERROR),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+            );
         }
     };
     match &dialed {
@@ -222,20 +236,22 @@ async fn ingest(
     }
     let ws = match ws {
         Ok(ws) => ws,
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => {
+            report(
+                dialed.as_ref(),
+                DialPhase::Rejected("not a WebSocket upgrade"),
+            );
+            return rejection.into_response();
+        }
     };
-    if let Some(d) = &dialed {
-        d.phase.send_replace(DialPhase::Session);
-    }
+    report(dialed.as_ref(), DialPhase::Session);
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let id = row.id.clone();
             Connection::run(st, row, socket).await;
             tracing::info!(collector = %id.0, "ingest: collector disconnected");
-            if let Some(d) = dialed {
-                d.phase.send_replace(DialPhase::Done);
-            }
+            report(dialed.as_ref(), DialPhase::Done);
         })
 }
 
@@ -246,7 +262,7 @@ async fn refuse_dialed(st: &AppState, row: &CollectorRow, d: &Dialed) -> Option<
     if row.id != d.collector {
         return Some(refuse(
             Some(d),
-            "token belongs to another collector",
+            DialPhase::Rejected("token belongs to another collector"),
             StatusCode::FORBIDDEN,
             "wrong_collector",
         ));
@@ -256,19 +272,24 @@ async fn refuse_dialed(st: &AppState, row: &CollectorRow, d: &Dialed) -> Option<
         Ok(true) => None,
         Ok(false) => Some(refuse(
             Some(d),
-            "certificate changed",
+            DialPhase::CertChanged,
             StatusCode::FORBIDDEN,
             "certificate_changed",
         )),
         Err(StoreError::NotFound) => Some(refuse(
             Some(d),
-            "unknown token",
+            DialPhase::Rejected("unknown token"),
             StatusCode::UNAUTHORIZED,
             "unauthorized",
         )),
         Err(e) => {
             tracing::error!(error = %e, "ingest: pinning the collector certificate failed");
-            Some(error(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+            Some(refuse(
+                Some(d),
+                DialPhase::Rejected(INTERNAL_ERROR),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+            ))
         }
     }
 }
