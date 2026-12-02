@@ -79,6 +79,7 @@
     <p><strong>This token is shown once.</strong> Run one of these on the host.</p>
     {#each [
       { id: 'cmd-systemd', title: 'systemd', text: result.commands.systemd },
+      { id: 'cmd-openrc', title: 'OpenRC (Alpine, Gentoo), as root', text: result.commands.openrc },
       { id: 'cmd-compose', title: 'Docker Compose', text: result.commands.docker_compose },
     ] as c (c.id)}
       <h3>{c.title}</h3>

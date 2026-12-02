@@ -64,6 +64,18 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
       `systemctl status loghub-collector` shows `active (running)`.
 - [ ] The collector shows **online** in Settings -> Sources -> Collectors.
 
+## 4b. Enrol one guest in OpenRC mode (Alpine, Gentoo)
+
+- [ ] Add another collector and copy the OpenRC command.
+- [ ] On the guest, as root: put `loghub-collector` (copied out of the image,
+      see the README), `install.sh` and `loghub-collector.initd` in one
+      directory and run the command, for example
+      `./install.sh --init openrc --hub-url wss://192.0.2.10:8443 --token <token> --fingerprint <fp>`.
+- [ ] `rc-service loghub-collector status` shows `started` and the collector
+      shows **online**. On a guest without Docker, `check` printed a `warn`
+      line for Docker and the dashboard shows the guest's CPU and RAM only.
+- [ ] Reboot the guest: the collector comes back online by itself.
+
 ## 5. Enrol one guest in Docker mode
 
 - [ ] Add another collector and copy the Docker Compose snippet.
@@ -100,6 +112,9 @@ pveum acl modify / --tokens 'loghub@pve!hub' --roles PVEAuditor
 - [ ] systemd mode: `journalctl -u loghub-collector` shows the hub rejected
       it, and `systemctl status loghub-collector` shows `status=3`; the unit
       does not restart it.
+- [ ] OpenRC mode: `/var/log/loghub-collector.log` shows `hub rejected this
+      collector`; after about 30 s `rc-service loghub-collector status` shows
+      `stopped`.
 - [ ] Docker mode: `docker logs loghub-collector` shows the rejection. With
       `restart: unless-stopped` Docker retries it about once a minute;
       `docker ps -a` shows `Restarting (3)`.

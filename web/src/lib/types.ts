@@ -80,7 +80,7 @@ export interface EnrolResponse {
   token: string;
   fingerprint: string;
   hub_url: string;
-  commands: { systemd: string; docker_compose: string };
+  commands: { systemd: string; openrc: string; docker_compose: string };
 }
 export interface ProxmoxStatus {
   ok: boolean;

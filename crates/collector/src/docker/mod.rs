@@ -48,6 +48,9 @@ use crate::stats::CpuSample;
 use logs::{LogReport, Reports, TaskGuard};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// A session that ran this long counts as connected: its loss warns again
+/// even when the error text repeats.
+const STEADY_AFTER: Duration = Duration::from_secs(30);
 /// Retry delay for a container whose logs the API refused.
 const LOG_RETRY: Duration = Duration::from_secs(60);
 const STACK_LABEL: &str = "com.docker.compose.project";
@@ -77,6 +80,39 @@ impl DockerSource {
         Ok(Self { docker })
     }
 
+    /// Whether `connect` failed only because the socket file does not exist
+    /// (no Docker on this host, or not started yet).
+    pub fn socket_missing(e: &DockerError) -> bool {
+        matches!(e, DockerError::SocketNotFoundError(_))
+    }
+
+    /// For a host without Docker: retry `connect` every `RECONNECT_DELAY`
+    /// until the socket appears, then `run`. Host CPU/RAM flows meanwhile.
+    pub async fn connect_later_and_run(
+        tx: mpsc::Sender<SourceEvent>,
+        interval: watch::Receiver<u32>,
+        positions: Arc<Mutex<Positions>>,
+    ) {
+        let mut warned = false;
+        loop {
+            match Self::connect(None) {
+                Ok(source) => {
+                    tracing::info!("docker socket found; reading containers");
+                    return source.run(tx, interval, positions).await;
+                }
+                Err(e) if !warned => {
+                    tracing::warn!(error = %e, "no docker here; sending host CPU/RAM only until it appears");
+                    warned = true;
+                }
+                Err(e) => tracing::debug!(error = %e, "docker still missing"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+                _ = tx.closed() => return,
+            }
+        }
+    }
+
     /// The underlying client (used by `check`).
     pub fn client(&self) -> &Docker {
         &self.docker
@@ -90,10 +126,19 @@ impl DockerSource {
         mut interval: watch::Receiver<u32>,
         positions: Arc<Mutex<Positions>>,
     ) {
+        let mut last_error: Option<String> = None;
         loop {
+            let started = Instant::now();
             match session(&self.docker, &tx, &mut interval, &positions).await {
                 End::Closed => return,
-                End::Lost(e) => tracing::warn!(error = %e, "docker connection lost; retrying"),
+                End::Lost(e) => {
+                    if worth_warning(last_error.as_deref(), &e, started.elapsed()) {
+                        tracing::warn!(error = %e, "docker connection lost; retrying");
+                    } else {
+                        tracing::debug!(error = %e, "docker still unreachable; retrying");
+                    }
+                    last_error = Some(e);
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(RECONNECT_DELAY) => {}
@@ -113,6 +158,13 @@ enum End {
 
 fn lost(e: DockerError) -> End {
     End::Lost(e.to_string())
+}
+
+/// Whether a lost session warns: a new error, or one after a session that
+/// ran a while. A host without Docker fails every `RECONNECT_DELAY` with the
+/// same error; those repeats only go to debug.
+fn worth_warning(last_error: Option<&str>, error: &str, ran: Duration) -> bool {
+    ran >= STEADY_AFTER || last_error != Some(error)
 }
 
 struct Tracked {
@@ -411,6 +463,16 @@ mod tests {
             unavailable_reason: None,
             state,
         }
+    }
+
+    #[test]
+    fn repeated_docker_error_warns_once() {
+        let quick = Duration::from_millis(5);
+        assert!(worth_warning(None, "no socket", quick));
+        assert!(!worth_warning(Some("no socket"), "no socket", quick));
+        assert!(worth_warning(Some("no socket"), "refused", quick));
+        // Connected for a while, then lost with the old text: warn again.
+        assert!(worth_warning(Some("no socket"), "no socket", STEADY_AFTER));
     }
 
     #[test]

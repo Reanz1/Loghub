@@ -127,8 +127,12 @@ pub async fn run(cfg: Config) -> u8 {
         tracing::error!(dir = %cfg.state_dir.display(), error = %e, "cannot create state_dir");
         return EXIT_FAILURE;
     }
+    // `None`: no Docker address is configured and the default socket is
+    // missing, so wait for Docker (host stats meanwhile). A configured
+    // address that does not exist stays a config error.
     let source = match DockerSource::connect(cfg.docker_host.as_deref()) {
-        Ok(s) => s,
+        Ok(s) => Some(s),
+        Err(e) if cfg.docker_host.is_none() && DockerSource::socket_missing(&e) => None,
         Err(e) => {
             tracing::error!(error = %e, "config: docker_host is not usable");
             return EXIT_CONFIG;
@@ -143,7 +147,14 @@ pub async fn run(cfg: Config) -> u8 {
     let (interval_tx, interval_rx) = watch::channel(CollectorConfig::default().sample_interval_s);
     let (ev_tx, mut ev_rx) = mpsc::channel(1024);
 
-    let docker_task = tokio::spawn(source.run(ev_tx, interval_rx, positions.clone()));
+    let docker_task = match source {
+        Some(s) => tokio::spawn(s.run(ev_tx, interval_rx, positions.clone())),
+        None => tokio::spawn(DockerSource::connect_later_and_run(
+            ev_tx,
+            interval_rx,
+            positions.clone(),
+        )),
+    };
     let link_cfg = cfg.link_config();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut link_task = tokio::spawn(link_loop(

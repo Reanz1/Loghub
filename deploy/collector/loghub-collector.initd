@@ -1,0 +1,38 @@
+#!/sbin/openrc-run
+# Loghub collector for OpenRC (Alpine, Gentoo). install.sh copies this file to
+# /etc/init.d/loghub-collector and adds it to the default runlevel.
+
+name="loghub-collector"
+description="Loghub collector (container logs and CPU/RAM stats to the hub)"
+
+command="/usr/local/bin/loghub-collector"
+command_args="run --config /etc/loghub/collector.toml"
+# docker is a supplementary group of this user (install.sh adds it when the
+# group exists); OpenRC applies the user's groups from /etc/group.
+command_user="loghub-collector:loghub-collector"
+umask=0077
+# No no_new_privs: OpenRC 0.45.2 to 0.47 pass it to supervise-daemon with a
+# typo (--no_new_privs), which stops the service from starting.
+
+# supervise-daemon restarts the collector whatever its exit code. A bad
+# config (exit 2) or a rejected token (exit 3) fails within seconds, so it
+# hits the limit of 5 restarts in 60 s; the service then shows as failed.
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=5
+respawn_period=60
+
+# Opened after the switch to command_user, so start_pre gives the file to it.
+output_log="/var/log/loghub-collector.log"
+error_log="/var/log/loghub-collector.log"
+
+depend() {
+	# Order only: the collector waits for the hub and for Docker by itself,
+	# and runs without Docker (host CPU/RAM only).
+	after net docker
+}
+
+start_pre() {
+	checkpath -d -m 0750 -o loghub-collector:loghub-collector /var/lib/loghub-collector
+	checkpath -f -m 0640 -o loghub-collector:loghub-collector "$output_log"
+}
