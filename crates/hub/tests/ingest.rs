@@ -763,6 +763,12 @@ async fn enrol_returns_token_once() {
             "sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token {token} --fingerprint {fp}"
         )
     );
+    assert_eq!(
+        r.json["commands"]["openrc"],
+        format!(
+            "./install.sh --init openrc --hub-url wss://192.0.2.10:8443 --token {token} --fingerprint {fp}"
+        )
+    );
     let compose = r.json["commands"]["docker_compose"].as_str().unwrap();
     for want in [
         "loghub-collector:",

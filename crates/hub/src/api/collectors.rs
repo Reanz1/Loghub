@@ -223,9 +223,10 @@ async fn enrol(
     };
     tracing::info!(collector = %collector.0, host = %host.0, "collector enrolled");
     let fingerprint = st.tls_fingerprint.to_string();
-    let systemd = format!(
-        "sudo ./install.sh --hub-url {hub_url} --token {token} --fingerprint {fingerprint}"
-    );
+    let args = format!("--hub-url {hub_url} --token {token} --fingerprint {fingerprint}");
+    let systemd = format!("sudo ./install.sh {args}");
+    // Alpine has no sudo by default: run as root (su or doas).
+    let openrc = format!("./install.sh --init openrc {args}");
     let docker_compose = compose_snippet(&hub_url, &token, &fingerprint);
     Ok((
         StatusCode::CREATED,
@@ -235,7 +236,11 @@ async fn enrol(
             "token": token,
             "fingerprint": fingerprint,
             "hub_url": hub_url,
-            "commands": { "systemd": systemd, "docker_compose": docker_compose },
+            "commands": {
+                "systemd": systemd,
+                "openrc": openrc,
+                "docker_compose": docker_compose,
+            },
         })),
     )
         .into_response())

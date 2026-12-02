@@ -13,8 +13,9 @@ Working now:
 - Hub with first-run setup, login, TLS with a pinned fingerprint, the dashboard
   and a live log view.
 - Proxmox guest list with CPU and RAM through a read-only API token.
-- Collector for Docker containers (logs, CPU, RAM), installable with systemd or
-  as a container.
+- Collector for Docker containers (logs, CPU, RAM), installable with systemd,
+  OpenRC or as a container. On a host without Docker it sends host CPU and
+  RAM only.
 - Masking of secrets before storage; selectable encryption strength.
 - Papercraft and Minimal looks.
 
@@ -71,6 +72,33 @@ sudo ./install.sh --hub-url wss://192.0.2.10:8443 --token <token> --fingerprint 
 `install.sh --dry-run ...` prints the plan without changing anything;
 `sudo ./install.sh --uninstall [--purge]` removes it.
 
+OpenRC (Alpine, Gentoo): the same `install.sh`. It is plain `sh`, so it runs
+under BusyBox without bash, and it picks OpenRC by itself (`--init openrc`
+forces it). Run it as root (`su` or `doas`); Alpine has no `sudo` by default.
+The collector binary is static, so the one inside the image runs on any
+x86_64 Linux. Copy it out on a machine with Docker or Podman:
+
+```sh
+id=$(docker create docker.io/randomsi/loghub-collector:latest)
+docker cp "$id":/loghub-collector ./loghub-collector && docker rm "$id"
+```
+
+Put it next to `install.sh` and `loghub-collector.initd` from
+`deploy/collector`, copy the three files to the host, then:
+
+```sh
+./install.sh --init openrc --hub-url wss://192.0.2.10:8443 --token <token> --fingerprint sha256:<64 hex>
+rc-service loghub-collector status
+tail -f /var/log/loghub-collector.log
+```
+
+The service runs under `supervise-daemon` in the default runlevel, so it
+starts at boot and restarts 5 s after a crash. Without Docker on the host,
+`check` warns instead of failing and the collector sends host CPU and RAM;
+after installing Docker, re-run `install.sh` to add the `docker` group.
+The log file is not rotated; it stays small (connects, reconnects, warnings),
+but add a `logrotate` rule with `copytruncate` if you keep hosts for years.
+
 Docker:
 
 ```sh
@@ -85,7 +113,9 @@ in.
 
 Check a config without running: `loghub-collector check [--config PATH]`.
 Exit codes: 0 clean, 1 runtime failure, 2 bad usage or config, 3 hub rejected
-the token. The systemd unit does not restart on 2 or 3. The container uses
+the token. The systemd unit does not restart on 2 or 3. OpenRC restarts any
+exit, but stops after 5 restarts within 60 s, so a rejected token ends as a
+stopped service with the reason in the log. The container uses
 `restart: unless-stopped`, so it comes back after a reboot or Docker restart;
 a rejected collector is retried about once a minute until you stop it.
 
@@ -130,7 +160,7 @@ The real-lab acceptance steps are in [docs/checklists/phase-1.md](docs/checklist
   anything that can reach the socket can control Docker. What keeps the
   collector read-only is its code, which only lists containers and reads
   their logs and stats. It runs as an unprivileged user and the systemd unit
-  is sandboxed; give the socket's group only to this service. For defence in
+  is sandboxed (OpenRC has no such sandbox); give the socket's group only to this service. For defence in
   depth, put a socket proxy that allows only read endpoints in front of
   Docker and point the collector at it with `DOCKER_HOST=tcp://...`.
 - The hub is meant for a trusted LAN for now. Do not expose it to the internet;

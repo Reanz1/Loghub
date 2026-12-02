@@ -97,6 +97,17 @@ async fn step<T, E: std::fmt::Display>(
 async fn docker_checks(cfg: &Config, out: &mut Vec<Item>) {
     let source = match DockerSource::connect(cfg.docker_host.as_deref()) {
         Ok(s) => s,
+        Err(e) if cfg.docker_host.is_none() && DockerSource::socket_missing(&e) => {
+            out.push(item(
+                "docker",
+                Status::Warn,
+                format!(
+                    "not found ({e}): sending host CPU/RAM only; \
+                     container logs start once Docker runs"
+                ),
+            ));
+            return;
+        }
         Err(e) => {
             out.push(item("docker", Status::Fail, format!("cannot connect: {e}")));
             return;
@@ -184,5 +195,19 @@ async fn hub_check(cfg: &Config) -> Item {
         Err(LinkError::Transport(m)) => {
             item("hub", Status::Fail, format!("{target} unreachable: {m}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warn_keeps_report_ok() {
+        let r = Report::new(vec![
+            item("config", Status::Ok, "valid"),
+            item("docker", Status::Warn, "not found"),
+        ]);
+        assert!(r.ok);
     }
 }
