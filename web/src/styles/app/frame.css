@@ -236,6 +236,11 @@ legend {
 .muted {
   color: var(--muted);
 }
+.cert-line {
+  font-family: var(--font-log);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 pre {
   padding: 12px;
   overflow: auto;

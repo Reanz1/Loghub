@@ -324,6 +324,19 @@ describe('Sources settings: collector connection', () => {
     expect(target.textContent).toContain('unreachable: connection refused');
   });
 
+  it('shows the pinned certificate, or that none is pinned yet', async () => {
+    const fp = 'sha256:' + 'ab'.repeat(32);
+    collectors = [
+      row({ peer_fingerprint: fp }),
+      row({ id: 'c2', host_name: 'pi', address: '192.0.2.52:8444', peer_fingerprint: null }),
+      row({ id: 'c3', host_name: 'web', mode: 'dial', address: null, peer_fingerprint: null, link: null }),
+    ];
+    await open();
+    expect(target.textContent).toContain(`cert ${fp}`);
+    expect(target.textContent).toContain('cert not pinned yet');
+    expect(target.textContent?.match(/cert /g)).toHaveLength(2);
+  });
+
   it('Forget certificate only when the certificate changed', async () => {
     await open();
     expect(button('Forget certificate')).toBeNull();

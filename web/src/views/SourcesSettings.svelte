@@ -321,6 +321,9 @@
                 </form>
               {:else}
                 {connectionText(c)}
+                {#if c.mode === 'listen'}
+                  <div class="muted cert-line">{c.peer_fingerprint ? `cert ${c.peer_fingerprint}` : 'cert not pinned yet'}</div>
+                {/if}
               {/if}
             </td>
             <td>{linkText(c)}</td>
