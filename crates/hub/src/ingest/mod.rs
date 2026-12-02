@@ -115,6 +115,8 @@ pub enum DialPhase {
 #[derive(Clone)]
 pub struct Dialed {
     pub collector: CollectorId,
+    /// The address dialed; the collector's `dial_addr` must still be this.
+    pub addr: String,
     pub peer: Fingerprint,
     pub phase: Arc<watch::Sender<DialPhase>>,
 }
@@ -225,6 +227,10 @@ async fn ingest(
     };
     match &dialed {
         None if row.dial_addr.is_some() => {
+            tracing::info!(
+                collector = %row.id.0,
+                "ingest: inbound connection refused: the collector is in listen mode (403 listen_mode)"
+            );
             return error(StatusCode::FORBIDDEN, "listen_mode");
         }
         None => {}
@@ -256,8 +262,9 @@ async fn ingest(
 }
 
 /// On a dialed connection: the token must belong to the dialed collector,
-/// and the presented certificate must be the pinned one (pinned now if none
-/// is stored). `Some` is the refusal to answer.
+/// whose address must still be the one dialed, and the presented certificate
+/// must be the pinned one (pinned now if none is stored). `Some` is the
+/// refusal to answer.
 async fn refuse_dialed(st: &AppState, row: &CollectorRow, d: &Dialed) -> Option<Response> {
     if row.id != d.collector {
         return Some(refuse(
@@ -265,6 +272,14 @@ async fn refuse_dialed(st: &AppState, row: &CollectorRow, d: &Dialed) -> Option<
             DialPhase::Rejected("token belongs to another collector"),
             StatusCode::FORBIDDEN,
             "wrong_collector",
+        ));
+    }
+    if row.dial_addr.as_deref() != Some(d.addr.as_str()) {
+        return Some(refuse(
+            Some(d),
+            DialPhase::Rejected("address changed"),
+            StatusCode::FORBIDDEN,
+            "address_changed",
         ));
     }
     let (id, peer) = (row.id.clone(), d.peer);

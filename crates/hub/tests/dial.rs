@@ -33,6 +33,12 @@ use common::{Req, WAIT, seed_session, serve_tls, wait_until, ws_connect_pinned};
 
 const WAITING_DETAIL: &str =
     "closed before any request; check the hub fingerprint and allow_from in the collector's config";
+const CERT_CHANGED_DETAIL: &str = "the collector at this address has a different certificate: \
+     if you reinstalled it or moved it to another host, use Forget certificate; \
+     otherwise check the address";
+const CLOSED_DURING_TLS_DETAIL: &str = "the collector closed the connection during TLS: \
+     check that its allow_from lists this hub's address (as the collector sees it) \
+     and that its fingerprint is this hub's";
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -98,6 +104,23 @@ impl Hub {
     async fn enrol(&self, name: &str) -> Enrolled {
         let r = Req::new(Method::POST, "/api/v1/collectors")
             .json(json!({ "new_host_name": name }))
+            .cookie(&self.cookie)
+            .csrf(&self.csrf)
+            .host("192.0.2.10:8443")
+            .send(&self.app)
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        Enrolled {
+            token: r.json["token"].as_str().unwrap().to_string(),
+            host: HostId(r.json["host_id"].as_str().unwrap().to_string()),
+            collector: CollectorId(r.json["collector_id"].as_str().unwrap().to_string()),
+        }
+    }
+
+    /// Enrols a collector for a new host `name` in listen mode at `addr`.
+    async fn enrol_listen(&self, name: &str, addr: &str) -> Enrolled {
+        let r = Req::new(Method::POST, "/api/v1/collectors")
+            .json(json!({ "new_host_name": name, "address": addr }))
             .cookie(&self.cookie)
             .csrf(&self.csrf)
             .host("192.0.2.10:8443")
@@ -203,12 +226,22 @@ impl Listener {
     }
 
     fn start_on(tcp: TcpListener, hub_pin: Fingerprint, id: &Identity, token: &str) -> Listener {
+        Listener::start_allowing(tcp, hub_pin, id, token, Vec::new())
+    }
+
+    fn start_allowing(
+        tcp: TcpListener,
+        hub_pin: Fingerprint,
+        id: &Identity,
+        token: &str,
+        allow_from: Vec<std::net::IpAddr>,
+    ) -> Listener {
         let addr = tcp.local_addr().unwrap();
         let tls =
             loghub_tls::listener_server_config(id.cert_der.clone(), id.key_der.clone(), hub_pin)
                 .unwrap();
         let cfg = ListenConfig {
-            allow_from: Vec::new(),
+            allow_from,
             tls,
             token: token.to_string(),
             hostname: "docker-main".into(),
@@ -358,10 +391,7 @@ async fn changed_collector_certificate_is_refused() {
     hub.set_link(&c.collector, Some(&addr), Some(other)).await;
 
     let st = hub.wait_state(&c.collector, LinkState::CertChanged).await;
-    assert_eq!(
-        st.detail,
-        "the collector's certificate changed; use Forget certificate if you reinstalled it"
-    );
+    assert_eq!(st.detail, CERT_CHANGED_DETAIL);
     assert!(!hub.state.registry.online(&c.collector));
     assert_eq!(
         hub.row(&c.collector).await.unwrap().peer_fingerprint,
@@ -433,6 +463,109 @@ async fn token_of_another_collector_is_rejected() {
     .await;
     assert_eq!(hub.state_of(&a.collector), Some(LinkState::Connected));
     assert!(hub.lines(&b.host, "docker:app").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_token_of_another_collector_is_rejected() {
+    let hub = start_hub().await;
+    let a = hub.enrol("docker-a").await;
+    let b = hub.enrol("docker-b").await;
+    let (id, _d) = identity();
+    let l = Listener::start(hub.pin, &id, &a.token).await;
+    hub.set_link(&a.collector, Some(&l.addr.to_string()), None)
+        .await;
+    let a_since = hub
+        .wait_state(&a.collector, LinkState::Connected)
+        .await
+        .since_ms;
+    assert_eq!(
+        hub.row(&a.collector).await.unwrap().peer_fingerprint,
+        Some(id.fingerprint)
+    );
+
+    // B has its own pinned certificate; a typo points B at A's host.
+    let b_pin = Fingerprint::of_der(b"collector b's certificate");
+    let typo = format!("localhost:{}", l.addr.port());
+    hub.set_link(&b.collector, Some(&typo), Some(b_pin)).await;
+    let st = hub.wait_state(&b.collector, LinkState::Rejected).await;
+    assert_eq!(st.detail, "this address answers as collector docker-a");
+    assert_eq!(
+        hub.row(&b.collector).await.unwrap().peer_fingerprint,
+        Some(b_pin)
+    );
+
+    // A keeps its session and keeps delivering.
+    assert_eq!(hub.status(&a.collector).unwrap().since_ms, a_since);
+    l.push_line("a is still here");
+    wait_until("line stored", || async {
+        hub.lines(&a.host, "docker:app").await == vec!["a is still here"]
+    })
+    .await;
+    assert!(hub.lines(&b.host, "docker:app").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collector_refusing_the_hub_address_names_allow_from() {
+    let hub = start_hub().await;
+    let c = hub.enrol("docker-main").await;
+    let (id, _d) = identity();
+    let l = Listener::start_allowing(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        hub.pin,
+        &id,
+        &c.token,
+        vec!["192.0.2.10".parse().unwrap()],
+    );
+    hub.set_link(&c.collector, Some(&l.addr.to_string()), None)
+        .await;
+
+    let st = hub
+        .wait_state(&c.collector, LinkState::HandshakeFailed)
+        .await;
+    assert_eq!(st.detail, CLOSED_DURING_TLS_DETAIL);
+    assert_eq!(hub.row(&c.collector).await.unwrap().peer_fingerprint, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listen_enrolment_dials_at_once() {
+    let hub = start_hub().await;
+    // Let the supervisor's first read pass, so only a poke can wake it in time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (id, _d) = identity();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let c = hub.enrol_listen("docker-main", &addr.to_string()).await;
+    let _l = Listener::start_on(tcp, hub.pin, &id, &c.token);
+    hub.wait_state(&c.collector, LinkState::Connected).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn address_change_ends_the_live_session() {
+    let hub = start_hub().await;
+    let c = hub.enrol("docker-main").await;
+    let (id, _d) = identity();
+    let l = Listener::start(hub.pin, &id, &c.token).await;
+    let p = proxy(l.addr).await;
+    hub.set_link(&c.collector, Some(&p.addr.to_string()), None)
+        .await;
+    hub.wait_state(&c.collector, LinkState::Connected).await;
+    wait_until("collector online", || async {
+        hub.state.registry.online(&c.collector)
+    })
+    .await;
+
+    // Store change and poke only: the supervisor must end the old session.
+    let pin = hub.row(&c.collector).await.unwrap().peer_fingerprint;
+    hub.set_link(&c.collector, Some(&closed_port().to_string()), pin)
+        .await;
+    wait_until("old session ended", || async {
+        p.open.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    wait_until("collector offline", || async {
+        !hub.state.registry.online(&c.collector)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -560,17 +693,20 @@ async fn deleting_the_collector_stops_dialing() {
     assert_eq!(hub.status(&c.collector), None);
 }
 
-/// Answers one request through `dialed_router` for `collector`, presenting
-/// `peer`; returns the HTTP status and the phase reported to the dialer.
+/// Answers one request through `dialed_router` for `collector` dialed at
+/// `addr`, presenting `peer`; returns the HTTP status and the phase reported
+/// to the dialer.
 async fn dialed_request(
     hub: &Hub,
     collector: &CollectorId,
+    addr: &str,
     peer: Fingerprint,
     req: Req,
 ) -> (StatusCode, DialPhase) {
     let (tx, rx) = watch::channel(DialPhase::Waiting);
     let dialed = Dialed {
         collector: collector.clone(),
+        addr: addr.to_string(),
         peer,
         phase: Arc::new(tx),
     };
@@ -583,16 +719,17 @@ async fn pin_conflict_on_the_request_is_cert_changed() {
     let hub = start_hub().await;
     let c = hub.enrol("docker-main").await;
     let pinned = Fingerprint::of_der(b"the pinned certificate");
-    let target = c.collector.clone();
+    let addr = closed_port().to_string();
+    let (target, a) = (c.collector.clone(), addr.clone());
     store::blocking(hub.store(), move |s| {
-        s.set_collector_link(&target, None, Some(&pinned))
+        s.set_collector_link(&target, Some(&a), Some(&pinned))
     })
     .await
     .unwrap();
 
     let req = Req::new(Method::GET, "/ingest/v1").bearer(&c.token);
     let other = Fingerprint::of_der(b"another certificate");
-    let (status, phase) = dialed_request(&hub, &c.collector, other, req).await;
+    let (status, phase) = dialed_request(&hub, &c.collector, &addr, other, req).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(phase, DialPhase::CertChanged);
     assert_eq!(
@@ -605,9 +742,35 @@ async fn pin_conflict_on_the_request_is_cert_changed() {
 async fn right_token_without_an_upgrade_is_rejected() {
     let hub = start_hub().await;
     let c = hub.enrol("docker-main").await;
+    let addr = closed_port().to_string();
+    let (target, a) = (c.collector.clone(), addr.clone());
+    store::blocking(hub.store(), move |s| {
+        s.set_collector_link(&target, Some(&a), None)
+    })
+    .await
+    .unwrap();
     let req = Req::new(Method::GET, "/ingest/v1").bearer(&c.token);
     let peer = Fingerprint::of_der(b"collector certificate");
-    let (status, phase) = dialed_request(&hub, &c.collector, peer, req).await;
+    let (status, phase) = dialed_request(&hub, &c.collector, &addr, peer, req).await;
     assert!(status.is_client_error(), "{status}");
     assert_eq!(phase, DialPhase::Rejected("not a WebSocket upgrade"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_on_a_connection_to_an_old_address_is_refused() {
+    let hub = start_hub().await;
+    let c = hub.enrol("docker-main").await;
+    let (old, new) = (closed_port().to_string(), closed_port().to_string());
+    let (target, a) = (c.collector.clone(), new.clone());
+    store::blocking(hub.store(), move |s| {
+        s.set_collector_link(&target, Some(&a), None)
+    })
+    .await
+    .unwrap();
+    let req = Req::new(Method::GET, "/ingest/v1").bearer(&c.token);
+    let peer = Fingerprint::of_der(b"collector certificate");
+    let (status, phase) = dialed_request(&hub, &c.collector, &old, peer, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(phase, DialPhase::Rejected("address changed"));
+    assert_eq!(hub.row(&c.collector).await.unwrap().peer_fingerprint, None);
 }

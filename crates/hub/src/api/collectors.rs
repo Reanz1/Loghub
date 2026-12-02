@@ -332,6 +332,9 @@ async fn enrol(
         Err(e) => return Err(internal(e)),
     };
     tracing::info!(collector = %collector.0, host = %host.0, "collector enrolled");
+    if address.is_some() {
+        st.dialer.poke();
+    }
     let fingerprint = st.tls_fingerprint.to_string();
     let allow = address.as_ref().and_then(|_| allow_from(&hub_url));
     let (args, docker_compose) = match &address {

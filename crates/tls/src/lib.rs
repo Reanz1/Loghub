@@ -162,6 +162,28 @@ impl fmt::Debug for FingerprintMismatch {
 
 impl std::error::Error for FingerprintMismatch {}
 
+/// The fingerprint of the certificate a peer presented when the pin check
+/// refused it, from the I/O error of a TLS handshake; `None` for any other
+/// error.
+pub fn presented_fingerprint(err: &std::io::Error) -> Option<Fingerprint> {
+    let mut cur = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(e) = cur {
+        if let Some(m) = e.downcast_ref::<FingerprintMismatch>() {
+            return Some(m.got);
+        }
+        if let Some(Error::InvalidCertificate(CertificateError::Other(OtherError(o)))) =
+            e.downcast_ref::<Error>()
+            && let Some(m) = o.downcast_ref::<FingerprintMismatch>()
+        {
+            return Some(m.got);
+        }
+        cur = e.source();
+    }
+    None
+}
+
 fn check_pin(pin: Fingerprint, leaf: &CertificateDer<'_>) -> Result<(), Error> {
     let got = Fingerprint::of_der(leaf);
     if got != pin {
@@ -944,6 +966,33 @@ mod tests {
         let (seen, _) = mutual(client, server).await;
         let err = seen.unwrap_err();
         assert!(err.contains(MISMATCH_TEXT), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn presented_fingerprint_names_the_refused_cert() {
+        let (c, h) = (test_cert(), test_cert());
+        let (fp_c, fp_h) = (
+            Fingerprint::of_der(&c.cert_der),
+            Fingerprint::of_der(&h.cert_der),
+        );
+        let pinned = Fingerprint::of_der(b"the certificate before the reinstall");
+        let server = listener_server_config(c.cert_der, c.key_der, fp_h).unwrap();
+        let client = dialer_client_config(
+            h.cert_der,
+            h.key_der,
+            Strength::Auto,
+            PeerPin::Pinned(pinned),
+        )
+        .unwrap();
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let name = ServerName::try_from("loghub-collector").unwrap();
+        let connect = TlsConnector::from(client).connect(name, c_io);
+        let accept = TlsAcceptor::from(server).accept(s_io);
+        let (c, _s) = tokio::join!(connect, accept);
+        let err = c.expect_err("pin mismatch");
+        assert_eq!(presented_fingerprint(&err), Some(fp_c));
+        let other = std::io::Error::other("connection reset");
+        assert_eq!(presented_fingerprint(&other), None);
     }
 
     /// Client-side twin of `FixedResolver`: serves a fixed cert with any key.

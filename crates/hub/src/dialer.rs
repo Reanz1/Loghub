@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use loghub_tls::{Fingerprint, MISMATCH_TEXT, PeerPin, Strength};
+use loghub_tls::{Fingerprint, MISMATCH_TEXT, PeerPin, Strength, presented_fingerprint};
 use rand::RngExt;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -50,8 +50,12 @@ const SERVER_NAME: &str = "loghub-collector";
 
 const WAITING_DETAIL: &str =
     "closed before any request; check the hub fingerprint and allow_from in the collector's config";
-const CERT_CHANGED_DETAIL: &str =
-    "the collector's certificate changed; use Forget certificate if you reinstalled it";
+const CERT_CHANGED_DETAIL: &str = "the collector at this address has a different certificate: \
+     if you reinstalled it or moved it to another host, use Forget certificate; \
+     otherwise check the address";
+const CLOSED_DURING_TLS_DETAIL: &str = "the collector closed the connection during TLS: \
+     check that its allow_from lists this hub's address (as the collector sees it) \
+     and that its fingerprint is this hub's";
 const TIMED_OUT: &str = "timed out";
 
 /// "host[:port]" -> "host:port". Host: IPv4, IPv6 (bare or bracketed; stored
@@ -81,8 +85,9 @@ pub fn normalize_addr(raw: &str) -> Option<String> {
     valid.then(|| format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
+/// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is stored as plain IPv4.
 fn join(ip: IpAddr, port: u16) -> String {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(ip) => format!("{ip}:{port}"),
         IpAddr::V6(ip) => format!("[{ip}]:{port}"),
     }
@@ -262,7 +267,13 @@ async fn reconcile(
         .collect();
     for id in stale {
         if let Some(t) = tasks.remove(&id) {
+            let live = !t.handle.is_finished();
             t.stop().await;
+            // The session runs in its own task: end it too, so it cannot
+            // outlive its address (or its collector).
+            if live {
+                state.registry.kick(&id);
+            }
         }
         if !wanted.contains_key(&id) {
             state.dialer.remove(&id);
@@ -360,9 +371,9 @@ async fn attempt(
     let stream = match tokio::time::timeout(TLS_TIMEOUT, connect).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) if e.to_string().contains(MISMATCH_TEXT) => {
-            return Err((LinkState::CertChanged, CERT_CHANGED_DETAIL.into()));
+            return Err(cert_mismatch(state, row, presented_fingerprint(&e)).await);
         }
-        Ok(Err(e)) => return Err((LinkState::HandshakeFailed, e.to_string())),
+        Ok(Err(e)) => return Err((LinkState::HandshakeFailed, tls_failure(&e))),
         Err(_) => return Err((LinkState::HandshakeFailed, TIMED_OUT.into())),
     };
     let Some(peer) = stream
@@ -380,6 +391,7 @@ async fn attempt(
     let (phase_tx, mut phase) = watch::channel(DialPhase::Waiting);
     let dialed = Dialed {
         collector: row.id.clone(),
+        addr: addr.to_string(),
         peer,
         phase: Arc::new(phase_tx),
     };
@@ -399,13 +411,18 @@ async fn attempt(
     tokio::pin!(deadline);
     let mut waiting = true;
     let served = loop {
+        // Biased: a phase change that lands with the deadline wins.
         tokio::select! {
+            biased;
             r = &mut serve => break r,
-            _ = &mut deadline, if waiting => {
-                return Err((LinkState::HandshakeFailed, TIMED_OUT.into()));
-            }
             r = phase.changed(), if waiting => {
                 waiting = r.is_ok() && *phase.borrow_and_update() == DialPhase::Waiting;
+            }
+            _ = &mut deadline, if waiting => {
+                if *phase.borrow() == DialPhase::Waiting {
+                    return Err((LinkState::HandshakeFailed, TIMED_OUT.into()));
+                }
+                waiting = false;
             }
         }
     };
@@ -424,6 +441,60 @@ async fn attempt(
     // session too.
     let _ = phase.wait_for(|p| *p == DialPhase::Done).await;
     Ok(started.elapsed())
+}
+
+/// The detail for a TLS handshake that failed for another reason than the
+/// pin: a peer that closed the connection most likely refused this hub.
+fn tls_failure(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe => {
+            CLOSED_DURING_TLS_DETAIL.into()
+        }
+        _ => e.to_string(),
+    }
+}
+
+/// The state and detail for a collector certificate that is not the pinned
+/// one: `Rejected` when another collector pinned it (the address points at
+/// that collector), else `CertChanged`.
+async fn cert_mismatch(
+    state: &AppState,
+    row: &CollectorRow,
+    presented: Option<Fingerprint>,
+) -> (LinkState, String) {
+    let changed = (LinkState::CertChanged, CERT_CHANGED_DETAIL.to_string());
+    let Some(fp) = presented else {
+        return changed;
+    };
+    let me = row.id.clone();
+    let found = store::blocking(state.store.clone(), move |s| {
+        let Some(other) = s
+            .list_collectors()?
+            .into_iter()
+            .find(|r| r.id != me && r.peer_fingerprint == Some(fp))
+        else {
+            return Ok(None);
+        };
+        let name = s
+            .list_hosts()?
+            .into_iter()
+            .find(|h| h.id == other.host_id)
+            .map_or(other.id.0, |h| h.name);
+        Ok::<_, StoreError>(Some(name))
+    })
+    .await;
+    match found {
+        Ok(Some(name)) => (
+            LinkState::Rejected,
+            format!("this address answers as collector {name}"),
+        ),
+        Ok(None) => changed,
+        Err(e) => {
+            tracing::error!(collector = %row.id.0, error = %e, "dialer: cannot read collectors");
+            changed
+        }
+    }
 }
 
 /// The state and detail to report when a dialed connection ended in `phase`
@@ -460,6 +531,28 @@ mod tests {
     }
 
     #[test]
+    fn closed_during_tls_names_allow_from() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert_eq!(
+                tls_failure(&Error::new(kind, "x")),
+                CLOSED_DURING_TLS_DETAIL,
+                "{kind:?}"
+            );
+        }
+        let other = Error::new(
+            ErrorKind::InvalidData,
+            "received fatal alert: HandshakeFailure",
+        );
+        assert_eq!(tls_failure(&other), other.to_string());
+    }
+
+    #[test]
     fn normalize_addr_rules() {
         let ok = [
             ("192.0.2.50", "192.0.2.50:8444"),
@@ -469,6 +562,9 @@ mod tests {
             ("2001:db8::5", "[2001:db8::5]:8444"),
             ("[2001:db8::5]", "[2001:db8::5]:8444"),
             ("[2001:db8::5]:9000", "[2001:db8::5]:9000"),
+            ("::ffff:192.0.2.50", "192.0.2.50:8444"),
+            ("[::ffff:192.0.2.50]", "192.0.2.50:8444"),
+            ("[::ffff:192.0.2.50]:9000", "192.0.2.50:9000"),
         ];
         for (raw, want) in ok {
             assert_eq!(normalize_addr(raw).as_deref(), Some(want), "{raw}");

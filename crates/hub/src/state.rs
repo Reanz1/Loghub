@@ -47,7 +47,8 @@ pub struct AppState {
     /// `None` when not serving TLS (router-only tests).
     pub server_tls: Option<Arc<ServerTls>>,
     /// Link status of listen-mode collectors; [`Dialer::poke`] after
-    /// changing a collector's address or deleting one.
+    /// enrolling a collector in listen mode, changing a collector's address
+    /// or deleting one.
     pub dialer: Arc<Dialer>,
 }
 
