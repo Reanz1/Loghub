@@ -10,6 +10,8 @@ const HISTORY_LIMIT = 50;
 export class Dashboard {
   hosts = $state<Host[]>([]);
   loaded = $state(false);
+  /** The first history fetch has settled: a source with no lines is then really empty. */
+  historyReady = $state(false);
   error = $state<string | null>(null);
   connected = $state(false);
   linesBySource = new SvelteMap<number, LogRow[]>();
@@ -106,6 +108,7 @@ export class Dashboard {
           }
         }),
     );
+    this.historyReady = true;
   }
 
   /**
@@ -144,6 +147,7 @@ export class Dashboard {
     this.stop();
     this.hosts = [];
     this.loaded = false;
+    this.historyReady = false;
     this.linesBySource.clear();
     this.skippedBySource.clear();
     this.historyLoaded.clear();

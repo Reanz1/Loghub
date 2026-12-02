@@ -415,6 +415,44 @@
     3px 86%, 0 71%, 3px 57%, 0 42%, 3px 28%, 0 14%
   );
 }
+/* "no logs" on a shut tray: written by hand with a cream paint marker on the
+   lid's packing tape. The header sits above the lid, so the word hangs off its
+   bottom edge: the tape is 20px tall, 13px to 33px below it. */
+[data-style='papercraft'] .tray-nologs {
+  position: absolute;
+  left: 30px;
+  top: calc(100% + 13px);
+  height: 20px;
+  line-height: 20px;
+  font-family: var(--font-label);
+  font-size: 11.5px;
+  font-weight: 760;
+  font-variation-settings: 'CASL' 1;
+  letter-spacing: 0.03em;
+  color: #fbf0d9;
+  /* a hair of ink spread */
+  text-shadow: 0 0 0.6px rgba(251, 240, 217, 0.6);
+  rotate: -1.2deg;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: nologs-in 180ms ease-out;
+}
+@keyframes nologs-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+:root[data-motion='reduce'] .tray-nologs {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-style='papercraft'] .tray-nologs {
+    animation: none;
+  }
+}
 
 /* ---------- gauges: coloured tape in a pencil outline ---------- */
 [data-style='papercraft'] .g-track {

@@ -133,6 +133,34 @@ describe('Dashboard store', () => {
     }
   });
 
+  it('history_ready_once_the_first_history_settles_and_resets', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith('/api/v1/dashboard')) return new Response(JSON.stringify({ hosts }));
+      await gate;
+      return new Response(JSON.stringify({ lines: [] }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const d = new Dashboard();
+    expect(d.historyReady).toBe(false);
+    const pending = d.refresh();
+    await vi.waitFor(() => expect(d.loaded).toBe(true));
+    expect(d.historyReady).toBe(false); // hosts are in, history is not
+    release();
+    await pending;
+    expect(d.historyReady).toBe(true);
+    d.reset();
+    expect(d.historyReady).toBe(false);
+  });
+
+  it('history_ready_even_when_a_history_fetch_fails', async () => {
+    calls = installFakeFetch((url) => (url.startsWith('/api/v1/dashboard') ? [200, { hosts }] : [500, { error: 'boom' }]));
+    const d = new Dashboard();
+    await d.refresh();
+    expect(d.historyReady).toBe(true);
+  });
+
   it('load error uses errorText', async () => {
     calls = installFakeFetch(() => [500, { error: 'boom' }]);
     const d = new Dashboard();

@@ -1,8 +1,9 @@
 <script lang="ts">
   import GuestTray from '../components/GuestTray.svelte';
   import UnfoldedSheet from '../components/UnfoldedSheet.svelte';
-  import { summary, visibleHosts, type SortKey } from '../lib/board';
+  import { hiddenCounts, hiddenText, isRunning, summary, visibleHosts, type SortKey } from '../lib/board';
   import { unpin } from '../lib/pinned';
+  import { appearance } from '../lib/stores/appearance.svelte';
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { Host, LogRow, Source } from '../lib/types';
 
@@ -14,8 +15,17 @@
   const NONE: LogRow[] = [];
   const linesOf = (id: number) => dashboard.linesBySource.get(id) ?? NONE;
   const skippedOf = (id: number) => dashboard.skippedBySource.get(id) ?? 0;
-  const shown = $derived(visibleHosts(dashboard.hosts, { query, errorsOnly, sort }, linesOf));
-  const finding = $derived(summary(dashboard.hosts, linesOf));
+  const shown = $derived(
+    visibleHosts(dashboard.hosts, { query, errorsOnly, sort, hideStopped: appearance.hideStopped }, linesOf),
+  );
+  const hidden = $derived(appearance.hideStopped ? hiddenText(hiddenCounts(dashboard.hosts)) : '');
+  const finding = $derived.by(() => {
+    const hosts = appearance.hideStopped ? dashboard.hosts.filter(isRunning) : dashboard.hosts;
+    // Every guest is hidden: say so, not "No guests yet."
+    if (hosts.length === 0 && dashboard.hosts.length > 0) return hidden;
+    return summary(hosts, linesOf);
+  });
+  const filtering = $derived(query.trim() !== '' || errorsOnly);
   const nodes = $derived([...new Set(dashboard.hosts.map((h) => h.node).filter(Boolean))]);
 
   function onopen(host: Host, source: Source, box: HTMLElement) {
@@ -70,7 +80,7 @@
       <span class="note-pin" aria-hidden="true"></span>No guests yet.
       <a href="/settings/sources" data-nav>Connect Proxmox or add a collector</a>.
     </p>
-  {:else if dashboard.loaded && shown.length === 0}
+  {:else if dashboard.loaded && shown.length === 0 && filtering}
     <p class="board-empty pinned-note" data-pin="1" out:unpin>
       <span class="note-pin" aria-hidden="true"></span>Nothing matches. Clear the search or turn off “Errors only”.
     </p>
@@ -83,10 +93,16 @@
         sources={row.sources}
         {linesOf}
         {skippedOf}
+        startClosed={appearance.traysClosed}
+        logsKnown={dashboard.historyReady}
+        stoppedHidden={row.stoppedHidden}
         onopen={(s, el) => onopen(row.host, s, el)}
       />
     {/each}
   </div>
+  {#if dashboard.loaded && hidden}
+    <p class="board-hidden">{hidden} <a href="/settings/appearance" data-nav>Show them</a></p>
+  {/if}
   <p id="fbox-hint" class="sr-only">Opens the full log.</p>
 </div>
 
