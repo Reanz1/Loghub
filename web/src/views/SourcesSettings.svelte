@@ -208,30 +208,43 @@
     editError = null;
   }
 
-  async function patchCollector(c: CollectorRow, body: Record<string, unknown>): Promise<boolean> {
+  /** PATCHes `c`; returns the error text, or null on success. */
+  async function patchCollector(c: CollectorRow, body: Record<string, unknown>): Promise<string | null> {
     try {
       await postJson<unknown>(`/api/v1/collectors/${encodeURIComponent(c.id)}`, body, 'PATCH');
       await loadCollectors();
-      return true;
+      return null;
     } catch (err) {
-      editError = apiErrorText(err);
-      return false;
+      return apiErrorText(err);
     }
   }
 
   async function saveEdit(c: CollectorRow) {
     const v = editValue.trim();
-    if (!v && !confirm(`Switch ${c.host_name ?? c.host_id} to "collector connects to the hub"? The hub stops connecting to it.`)) return;
+    const name = c.host_name ?? c.host_id;
+    if (!v && c.mode === 'dial') {
+      editing = null;
+      return;
+    }
+    if (!v && !confirm(`Switch ${name} to "collector connects to the hub"? The hub stops connecting to it.`)) return;
+    if (
+      v &&
+      c.mode === 'dial' &&
+      !confirm(`Switch ${name} to "hub connects to the collector"? Reinstall the collector in listen mode, or it stops sending.`)
+    )
+      return;
     editError = null;
-    if (await patchCollector(c, { address: v || null })) editing = null;
+    const err = await patchCollector(c, { address: v || null });
+    if (err === null) editing = null;
+    else editError = err;
   }
 
   async function forgetCert(c: CollectorRow) {
+    const name = c.host_name ?? c.host_id;
+    if (!confirm(`Forget the pinned certificate of ${name}? The next connection that presents this collector's token is trusted.`)) return;
     collectorsError = null;
-    if (!(await patchCollector(c, { forget_fingerprint: true }))) {
-      collectorsError = editError;
-      editError = null;
-    }
+    const err = await patchCollector(c, { forget_fingerprint: true });
+    if (err !== null) collectorsError = err;
   }
 
   async function remove(c: CollectorRow) {

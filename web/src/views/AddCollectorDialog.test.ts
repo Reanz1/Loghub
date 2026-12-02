@@ -69,6 +69,14 @@ describe('Add collector dialog', () => {
     flushSync();
   };
 
+  it('links the help texts to their inputs', () => {
+    listen();
+    const help = (el: HTMLInputElement) => document.getElementById(el.getAttribute('aria-describedby') ?? '')?.textContent;
+    expect(help(radio('Hub connects to the collector'))).toContain('For networks that must not reach the hub.');
+    expect(help(input('ac-address'))).toBe('Port 8444 if you give none.');
+    expect(help(input('ac-fp'))).toContain('Leave empty to trust the certificate');
+  });
+
   it('dial mode posts no address', async () => {
     type('ac-name', 'n');
     await submit();

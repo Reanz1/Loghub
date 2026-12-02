@@ -79,16 +79,16 @@
       <fieldset>
         <legend>Connection</legend>
         <label><input type="radio" name="ac-dir" value="dial" bind:group={direction} /> Collector connects to the hub (default)</label>
-        <label><input type="radio" name="ac-dir" value="listen" bind:group={direction} /> Hub connects to the collector</label>
-        <p class="muted">For networks that must not reach the hub. The collector listens on a port; this hub must be able to reach it.</p>
+        <label><input type="radio" name="ac-dir" value="listen" bind:group={direction} aria-describedby="ac-dir-help" /> Hub connects to the collector</label>
+        <p id="ac-dir-help" class="muted">For networks that must not reach the hub. The collector listens on a port; this hub must be able to reach it.</p>
       </fieldset>
       {#if direction === 'listen'}
         <label for="ac-address">Collector address</label>
-        <input id="ac-address" type="text" bind:value={address} autocomplete="off" required />
-        <p class="muted">Port 8444 if you give none.</p>
+        <input id="ac-address" type="text" bind:value={address} autocomplete="off" required aria-describedby="ac-address-help" />
+        <p id="ac-address-help" class="muted">Port 8444 if you give none.</p>
         <label for="ac-fp">Collector certificate fingerprint (optional)</label>
-        <input id="ac-fp" type="text" bind:value={peerFp} autocomplete="off" />
-        <p class="muted">Leave empty to trust the certificate of the first connection that presents this token.</p>
+        <input id="ac-fp" type="text" bind:value={peerFp} autocomplete="off" aria-describedby="ac-fp-help" />
+        <p id="ac-fp-help" class="muted">Leave empty to trust the certificate of the first connection that presents this token.</p>
       {/if}
       {#if error}<p role="alert" class="error">{error}</p>{/if}
       <p>

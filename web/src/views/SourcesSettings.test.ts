@@ -398,4 +398,83 @@ describe('Sources settings: collector connection', () => {
     await settle();
     expect(patches()[0].body).toEqual({ address: null });
   });
+
+  it('an empty save on a dial row only closes the editor', async () => {
+    collectors = [row({ mode: 'dial', address: null, link: null })];
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('');
+    save();
+    await settle();
+    expect(confirmFn).not.toHaveBeenCalled();
+    expect(patches()).toHaveLength(0);
+    expect(editor()).toBeNull();
+  });
+
+  it('an address on a dial row confirms the switch to listen mode first', async () => {
+    collectors = [row({ mode: 'dial', address: null, link: null })];
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('192.0.2.51:8444');
+    confirmFn.mockReturnValue(false);
+    save();
+    await settle();
+    expect(confirmFn).toHaveBeenCalledWith(
+      'Switch nas to "hub connects to the collector"? Reinstall the collector in listen mode, or it stops sending.',
+    );
+    expect(patches()).toHaveLength(0);
+    confirmFn.mockReturnValue(true);
+    save();
+    await settle();
+    expect(patches()[0].body).toEqual({ address: '192.0.2.51:8444' });
+  });
+
+  it('a new address on a listen row needs no confirm', async () => {
+    await open();
+    button('Address…')!.click();
+    flushSync();
+    edit('192.0.2.51:8444');
+    save();
+    await settle();
+    expect(confirmFn).not.toHaveBeenCalled();
+    expect(patches()).toHaveLength(1);
+  });
+
+  it('Forget certificate asks first', async () => {
+    collectors = [row({ link: { state: 'cert_changed', detail: '', since_ms: 1 } })];
+    await open();
+    confirmFn.mockReturnValue(false);
+    button('Forget certificate')!.click();
+    await settle();
+    expect(confirmFn).toHaveBeenCalledWith(
+      "Forget the pinned certificate of nas? The next connection that presents this collector's token is trusted.",
+    );
+    expect(patches()).toHaveLength(0);
+  });
+
+  it("a failed Forget leaves another row's editor alone", async () => {
+    collectors = [
+      row({ link: { state: 'cert_changed', detail: '', since_ms: 1 } }),
+      row({ id: 'c2', host_name: 'pi', address: '192.0.2.52:8444' }),
+    ];
+    patchReply = () => json({ error: 'address_in_use' }, 409);
+    await open();
+    // Open pi's editor and get an error there.
+    [...target.querySelectorAll('button')].filter((b) => b.textContent === 'Address…')[1].click();
+    flushSync();
+    edit('192.0.2.50:8444');
+    save();
+    await settle();
+    const inUse = 'Another collector already uses this address.';
+    expect(editor()!.form!.textContent).toContain(inUse);
+    // Forget on nas fails: its error shows above the table only.
+    patchReply = () => json({ error: 'internal' }, 500);
+    button('Forget certificate')!.click();
+    await settle();
+    expect(editor()).not.toBeNull();
+    expect(editor()!.form!.textContent).toContain(inUse);
+    expect(target.querySelectorAll('[role="alert"]').length).toBe(2);
+  });
 });
