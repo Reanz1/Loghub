@@ -57,8 +57,33 @@ and there is no size limit yet. Size-based limits arrive in phase 2.
 
 ### 2. Collector
 
-In the dashboard open Settings -> Sources -> Add collector; it shows the
-exact command for your token.
+In the dashboard open Settings -> Sources -> Add collector. It creates a
+token and shows the hub's fingerprint; keep it open for the next step.
+
+**One-line install.** Run on the guest or host. The script asks for the hub
+address and port, the token, the fingerprint, and whether to start at boot
+and now. It then downloads the collector from the latest release, checks its
+SHA-256 and installs the service.
+
+systemd (Debian, Ubuntu, Fedora, ...):
+
+```sh
+curl -fsSL https://github.com/Reanz1/Loghub/releases/latest/download/systemd-collector.sh | sudo sh
+```
+
+OpenRC (Alpine, Gentoo), as root:
+
+```sh
+wget -qO- https://github.com/Reanz1/Loghub/releases/latest/download/openrc-collector.sh | sh
+```
+
+Run the same line again to update the collector, change its settings or
+uninstall it. Without `curl`, use `wget -qO-` in its place (and the other way
+round). Builds are x86_64 only. Prefer to read a script before running it?
+Download it, read it, then run `sudo sh systemd-collector.sh`.
+
+**Manual install.** The dialog also shows a full `install.sh` command for
+your token, for unattended setups or other architectures.
 
 systemd (guest or host with Docker):
 
