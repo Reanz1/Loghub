@@ -66,6 +66,20 @@ pub fn source_name(file_name: &str) -> Option<String> {
     (!os.is_empty()).then(|| format!("{os} updates"))
 }
 
+/// Why `dir` cannot be listed, or `None` when it can. A container without
+/// the `/var/log` mount has no such directory at all, which would otherwise
+/// look like a host with no update logs yet.
+pub fn dir_problem(dir: &Path) -> Option<String> {
+    match std::fs::read_dir(dir) {
+        Ok(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(format!(
+            "{} not found: in a container, mount it with `- /var/log:/var/log:ro`",
+            dir.display()
+        )),
+        Err(e) => Some(format!("cannot list {}: {}", dir.display(), reason(&e))),
+    }
+}
+
 /// Update logs in `dir`, sorted by path. Rotated copies such as
 /// `alpine-updates.log.1` do not match.
 pub fn scan(dir: &Path) -> Vec<PathBuf> {
@@ -299,10 +313,22 @@ pub async fn run(dir: PathBuf, state_path: PathBuf, tx: mpsc::Sender<SourceEvent
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u32 = 0;
+    let mut problem: Option<String> = None;
     loop {
         tick.tick().await;
         let mut changed = false;
         if n.is_multiple_of(RESCAN_EVERY) {
+            let now = dir_problem(&logs.dir);
+            if now != problem {
+                match &now {
+                    Some(p) => tracing::warn!("update logs not read: {p}"),
+                    None if n > 0 => {
+                        tracing::info!(dir = %logs.dir.display(), "update log directory is readable again")
+                    }
+                    None => {}
+                }
+                problem = now;
+            }
             changed = logs.rescan();
             if n == 0 && !logs.followers.is_empty() {
                 tracing::info!(count = logs.followers.len(), "following update logs");
@@ -370,6 +396,16 @@ mod tests {
         append(&dir.join("syslog"), "x\n");
         std::fs::create_dir(dir.join("dir-updates.log")).unwrap();
         assert_eq!(scan(&dir), vec![dir.join("alpine-updates.log")]);
+    }
+
+    #[test]
+    fn missing_dir_names_the_mount() {
+        let (dir, _) = dirs();
+        assert_eq!(dir_problem(&dir), None);
+        let gone = dir.join("nope");
+        let p = dir_problem(&gone).unwrap();
+        assert!(p.contains("not found"), "{p}");
+        assert!(p.contains("/var/log:/var/log:ro"), "{p}");
     }
 
     #[test]
