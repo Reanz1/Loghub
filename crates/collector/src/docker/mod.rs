@@ -59,7 +59,10 @@ const WATCHED_EVENTS: [&str; 6] = ["start", "stop", "die", "destroy", "remove", 
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceEvent {
+    /// The Docker containers (the whole list).
     Sources(Vec<SourceInfo>),
+    /// The followed update log files (the whole list); see `files`.
+    Files(Vec<SourceInfo>),
     Line(LogLine),
     Metrics(Vec<ContainerMetrics>),
 }

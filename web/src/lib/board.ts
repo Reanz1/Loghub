@@ -61,6 +61,14 @@ export function collectorLabel(h: Pick<Host, 'collector'>): string {
   return h.collector.online ? 'collector online' : 'collector offline';
 }
 
+/** An OS update log (`/var/log/<os>-updates.log`) followed as a file source. */
+export const isUpdatesLog = (s: Pick<Source, 'kind' | 'key'>): boolean =>
+  s.kind === 'file' && s.key.endsWith('-updates.log');
+
+/** The tag a box shows: "updates" for an update log, else its stack. */
+export const sourceTag = (s: Pick<Source, 'kind' | 'key' | 'stack'>): string | null =>
+  isUpdatesLog(s) ? 'updates' : s.stack;
+
 /** What a box and its sheet say when the logs cannot be read. */
 export const unavailableText = (s: Pick<Source, 'unavailable_reason'>): string =>
   `logs unavailable: ${s.unavailable_reason ?? 'unknown reason'}`;
@@ -88,9 +96,11 @@ export function visibleSources(host: Host, f: Filters, linesOf: LinesOf): Source
     }
     return !f.errorsOnly || errorCount(linesOf(s.id)) > 0;
   });
-  // Running containers first, exited and other stopped ones last; within each, the chosen order.
+  // Update logs always first, then running containers, exited and other
+  // stopped ones last; within each, the chosen order.
   list = [...list].sort(
     (a, b) =>
+      Number(isUpdatesLog(b)) - Number(isUpdatesLog(a)) ||
       Number(b.state === 'running') - Number(a.state === 'running') ||
       (f.sort === 'name' ? 0 : sourceKey(b, f.sort, linesOf) - sourceKey(a, f.sort, linesOf)) ||
       byName(a, b),

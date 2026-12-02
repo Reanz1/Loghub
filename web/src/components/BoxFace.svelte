@@ -6,8 +6,8 @@
    * visibly the same box.
    */
   import Gauge from './Gauge.svelte';
-  import { unavailableText } from '../lib/board';
-  import { time } from '../lib/format';
+  import { isUpdatesLog, sourceTag, unavailableText } from '../lib/board';
+  import { dateTime, time } from '../lib/format';
   import type { LogRow, Source } from '../lib/types';
 
   let {
@@ -18,19 +18,26 @@
   }: { source: Source; lines: LogRow[]; skipped?: number; stale?: boolean } = $props();
   const last = $derived(lines.slice(-4));
   const running = $derived(source.state === 'running');
+  const updates = $derived(isUpdatesLog(source));
+  const tag = $derived(sourceTag(source));
+  const lastTs = $derived(lines.at(-1)?.ts_ms ?? null);
 </script>
 
 <span class="face-flap">
   <span class="fbox-name">{source.name}</span>
   {#if !running}<span class="stamp">{source.state}</span>
-  {:else if source.stack}<span class="tag">{source.stack}</span>{/if}
+  {:else if tag}<span class="tag">{tag}</span>{/if}
   <span class="flap-notch" aria-hidden="true"></span>
 </span>
 <span class="face-body">
-  <span class="fbox-meters">
-    <Gauge label="CPU" value={source.metrics?.cpu_pct} {stale} />
-    <Gauge label="RAM" value={source.metrics?.mem_pct} {stale} />
-  </span>
+  {#if updates}
+    <span class="fbox-meters fbox-when">{lastTs == null ? 'No update run yet' : `Last line ${dateTime(lastTs)}`}</span>
+  {:else}
+    <span class="fbox-meters">
+      <Gauge label="CPU" value={source.metrics?.cpu_pct} {stale} />
+      <Gauge label="RAM" value={source.metrics?.mem_pct} {stale} />
+    </span>
+  {/if}
   {#if !source.logs_available}
     <span class="fbox-note">{unavailableText(source)}</span>
   {:else if last.length === 0}

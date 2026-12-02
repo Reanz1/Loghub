@@ -173,7 +173,7 @@ impl Running {
                     .collect();
                 format!("sources {s:?}")
             }
-            SourceEvent::Metrics(_) => String::new(),
+            SourceEvent::Metrics(_) | SourceEvent::Files(_) => String::new(),
         };
         if !entry.is_empty() {
             self.history.push(entry);

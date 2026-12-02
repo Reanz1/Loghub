@@ -8,7 +8,7 @@
    * unfolds it into the sheet.
    */
   import BoxFace from './BoxFace.svelte';
-  import { errorCount, stockFor, unavailableText } from '../lib/board';
+  import { errorCount, isUpdatesLog, sourceTag, stockFor, unavailableText } from '../lib/board';
   import { pct } from '../lib/format';
   import { gaugeWord, health, worst } from '../lib/health';
   import { plural } from '../lib/words';
@@ -30,7 +30,7 @@
   } = $props();
 
   let el: HTMLButtonElement;
-  const stock = $derived(stockFor(source.stack));
+  const stock = $derived(stockFor(sourceTag(source)));
   const band = $derived(worst(health(source.metrics?.cpu_pct), health(source.metrics?.mem_pct)));
   const running = $derived(source.state === 'running');
   // A short name for screen readers; the full log is one press away.
@@ -40,8 +40,11 @@
       return `${what} ${pct(v)}${w ? ` ${w}` : ''}`;
     };
     const parts = [source.name];
-    if (!running) parts.push(source.state);
-    parts.push(usage('CPU', source.metrics?.cpu_pct), usage('RAM', source.metrics?.mem_pct));
+    if (isUpdatesLog(source)) parts.push('update log');
+    else {
+      if (!running) parts.push(source.state);
+      parts.push(usage('CPU', source.metrics?.cpu_pct), usage('RAM', source.metrics?.mem_pct));
+    }
     if (!source.logs_available) parts.push(unavailableText(source));
     const errs = errorCount(lines);
     if (errs > 0) parts.push(plural(errs, 'error line'));

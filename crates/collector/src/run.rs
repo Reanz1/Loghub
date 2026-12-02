@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use loghub_mask::{BlockState, Masker, clamp_len};
-use loghub_proto::{CollectorConfig, ContainerMetrics, LogLine, MaskRuleSpec};
+use loghub_proto::{CollectorConfig, ContainerMetrics, LogLine, MaskRuleSpec, SourceInfo};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::docker::{DockerSource, SourceEvent};
+use crate::files;
 use crate::host::HostSampler;
 use crate::link::{self, LinkConfig, LinkError};
 use crate::lock;
@@ -147,13 +148,27 @@ pub async fn run(cfg: Config) -> u8 {
     let (interval_tx, interval_rx) = watch::channel(CollectorConfig::default().sample_interval_s);
     let (ev_tx, mut ev_rx) = mpsc::channel(1024);
 
-    let docker_task = match source {
-        Some(s) => tokio::spawn(s.run(ev_tx, interval_rx, positions.clone())),
+    let mut docker_task = match source {
+        Some(s) => tokio::spawn(s.run(ev_tx.clone(), interval_rx, positions.clone())),
         None => tokio::spawn(DockerSource::connect_later_and_run(
-            ev_tx,
+            ev_tx.clone(),
             interval_rx,
             positions.clone(),
         )),
+    };
+    let updates_dir = std::path::PathBuf::from(files::UPDATES_DIR);
+    let mut files_task = if files::allowed(&cfg.allow, &updates_dir) {
+        tokio::spawn(files::run(
+            updates_dir,
+            cfg.state_dir.join("files.json"),
+            ev_tx,
+        ))
+    } else {
+        tracing::info!(
+            dir = files::UPDATES_DIR,
+            "update logs not followed: directory not in allow"
+        );
+        tokio::spawn(std::future::pending::<()>())
     };
     let link_cfg = cfg.link_config();
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -170,6 +185,9 @@ pub async fn run(cfg: Config) -> u8 {
     let mut states: HashMap<String, BlockState> = HashMap::new();
     let mut sampler = HostSampler::new();
     let mut containers: Vec<ContainerMetrics> = Vec::new();
+    // The hub gets one list: update logs first, then the containers.
+    let mut docker_sources: Vec<SourceInfo> = Vec::new();
+    let mut file_sources: Vec<SourceInfo> = Vec::new();
     let mut sample_tick = crate::ticker(CollectorConfig::default().sample_interval_s);
     let mut save_tick = tokio::time::interval(POSITIONS_SAVE_EVERY);
     save_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -203,15 +221,28 @@ pub async fn run(cfg: Config) -> u8 {
                     notify.notify_one();
                 }
                 Some(SourceEvent::Sources(s)) => {
-                    lock(&outbox).set_sources(s);
-                    notify.notify_one();
+                    docker_sources = s;
+                    publish_sources(&outbox, &notify, &file_sources, &docker_sources);
+                }
+                Some(SourceEvent::Files(s)) => {
+                    file_sources = s;
+                    publish_sources(&outbox, &notify, &file_sources, &docker_sources);
                 }
                 Some(SourceEvent::Metrics(m)) => containers = m,
                 None => {
-                    tracing::error!("docker source stopped");
+                    tracing::error!("log sources stopped");
                     break EXIT_FAILURE;
                 }
             },
+            // Each task holds a sender, so a stopped one would not close the channel.
+            _ = &mut docker_task => {
+                tracing::error!("docker source stopped");
+                break EXIT_FAILURE;
+            }
+            _ = &mut files_task => {
+                tracing::error!("update log follower stopped");
+                break EXIT_FAILURE;
+            }
             changed = config_rx.changed(), if config_open => {
                 if changed.is_err() {
                     config_open = false;
@@ -235,6 +266,7 @@ pub async fn run(cfg: Config) -> u8 {
     };
 
     docker_task.abort();
+    files_task.abort();
     if code == EXIT_OK {
         // Lines already read (and marked sent in positions) must not be
         // left in the channel: buffer them, then give the link one bounded
@@ -255,6 +287,17 @@ pub async fn run(cfg: Config) -> u8 {
     link_task.abort();
     save_positions(&positions, &positions_path);
     code
+}
+
+/// The hub gets one list: update logs first, then the containers.
+fn publish_sources(
+    outbox: &Mutex<Outbox>,
+    notify: &Notify,
+    files: &[SourceInfo],
+    docker: &[SourceInfo],
+) {
+    lock(outbox).set_sources([files, docker].concat());
+    notify.notify_one();
 }
 
 fn save_positions(positions: &Mutex<Positions>, path: &std::path::Path) {

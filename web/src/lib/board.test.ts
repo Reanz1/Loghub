@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hostStale, isRemoved, isRunning, kindLabel, sourceStale, stockFor, STOCKS, summary, visibleHosts } from './board';
+import { hostStale, isRemoved, isRunning, isUpdatesLog, kindLabel, sourceStale, sourceTag, stockFor, STOCKS, summary, visibleHosts } from './board';
 import type { Host, LogRow, Source } from './types';
 
 const src = (id: number, name: string, extra: Partial<Source> = {}): Source => ({
@@ -80,6 +80,22 @@ describe('visibleHosts', () => {
     }
     const byRam = visibleHosts([h], { query: '', errorsOnly: false, sort: 'ram' }, of)[0].sources.map((s) => s.name);
     expect(byRam).toEqual(['c-up', 'b-up', 'a-exited']);
+  });
+  it('puts update logs first, before running containers, in every sort', () => {
+    const busy = { cpu_pct: 90, cpu_docker_pct: 2, mem_pct: 90, ts_ms: 1 };
+    const upd = src(10, 'alpine updates', { kind: 'file', key: 'file:/var/log/alpine-updates.log', metrics: null });
+    const h = host('d', { sources: [src(11, 'a-app', { metrics: busy }), upd, src(12, 'b-gone', { state: 'exited' })] });
+    for (const sort of ['name', 'cpu', 'ram', 'errors'] as const) {
+      const names = visibleHosts([h], { query: '', errorsOnly: false, sort }, of)[0].sources.map((s) => s.name);
+      expect(names).toEqual(['alpine updates', 'a-app', 'b-gone']);
+    }
+  });
+  it('tags update logs and keeps other file sources apart', () => {
+    expect(isUpdatesLog({ kind: 'file', key: 'file:/var/log/proxmox-updates.log' })).toBe(true);
+    expect(isUpdatesLog({ kind: 'file', key: 'file:/var/log/syslog' })).toBe(false);
+    expect(isUpdatesLog({ kind: 'container', key: 'docker:x-updates.log' })).toBe(false);
+    expect(sourceTag({ kind: 'file', key: 'file:/var/log/proxmox-updates.log', stack: null })).toBe('updates');
+    expect(sourceTag({ kind: 'container', key: 'docker:web', stack: 'media' })).toBe('media');
   });
   it('sorts boxes by errors, most first', () => {
     const v = visibleHosts(hosts, { query: '', errorsOnly: false, sort: 'errors' }, of);
