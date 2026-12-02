@@ -1,7 +1,7 @@
 <script lang="ts">
   import GuestTray from '../components/GuestTray.svelte';
   import UnfoldedSheet from '../components/UnfoldedSheet.svelte';
-  import { hiddenCounts, hiddenText, isRunning, summary, visibleHosts, type SortKey } from '../lib/board';
+  import { hiddenCounts, hiddenText, isRunning, isStoppedContainer, summary, visibleHosts, type SortKey } from '../lib/board';
   import { unpin } from '../lib/pinned';
   import { appearance } from '../lib/stores/appearance.svelte';
   import { dashboard } from '../lib/stores/dashboard.svelte';
@@ -20,9 +20,14 @@
   );
   const hidden = $derived(appearance.hideStopped ? hiddenText(hiddenCounts(dashboard.hosts)) : '');
   const finding = $derived.by(() => {
-    const hosts = appearance.hideStopped ? dashboard.hosts.filter(isRunning) : dashboard.hosts;
-    // Every guest is hidden: say so, not "No guests yet."
-    if (hosts.length === 0 && dashboard.hosts.length > 0) return hidden;
+    // Hidden guests and containers are left out of the summary too.
+    const hosts = appearance.hideStopped
+      ? dashboard.hosts
+          .filter(isRunning)
+          .map((h) => ({ ...h, sources: h.sources.filter((s) => !isStoppedContainer(s)) }))
+      : dashboard.hosts;
+    // Every guest is hidden (the line under the trays says how many): not "No guests yet."
+    if (hosts.length === 0 && dashboard.hosts.length > 0) return 'No guest is running.';
     return summary(hosts, linesOf);
   });
   const filtering = $derived(query.trim() !== '' || errorsOnly);

@@ -37,7 +37,8 @@ async function login(page: Page) {
   await page.getByLabel('Username').fill(creds.username);
   await page.getByLabel('Password').fill(creds.password);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page.locator('[data-box]').first()).toBeVisible();
+  // Trays may start shut (Appearance setting), so wait for a tray, not a box.
+  await expect(page.locator('.tray').first()).toBeVisible();
 }
 
 async function setStyle(page: Page, style: 'papercraft' | 'minimal') {
