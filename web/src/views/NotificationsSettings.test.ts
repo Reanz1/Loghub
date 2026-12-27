@@ -119,6 +119,41 @@ describe('Notification settings', () => {
     expect(target.querySelector('[role="alert"]')?.textContent).toBe('Test failed. The server answered HTTP 401.');
   });
 
+  it('warns about a token over http, and about an open ntfy topic', async () => {
+    const http = 'The token is sent unencrypted over http.';
+    const openTopic = 'the topic works as a password';
+    stored.token_set = false;
+    await open();
+    expect(target.textContent).toContain(openTopic);
+    set('nt-url', 'http://192.0.2.7');
+    expect(target.textContent).not.toContain(http);
+    set('nt-token', 'tk_typed');
+    expect(target.textContent).toContain(http);
+    expect(target.textContent).not.toContain(openTopic);
+    set('nt-url', 'https://ntfy.example.com');
+    expect(target.textContent).not.toContain(http);
+  });
+
+  it('keeps password managers off the token', async () => {
+    await open();
+    const input = field('nt-token')!;
+    expect(input.getAttribute('autocomplete')).toBe('new-password');
+    expect(input.hasAttribute('data-1p-ignore')).toBe(true);
+    expect(input.getAttribute('data-lpignore')).toBe('true');
+  });
+
+  it('holds Send test until the changes are saved', async () => {
+    await open();
+    expect(button('Send test').disabled).toBe(false);
+    set('nt-topic', 'other');
+    expect(button('Send test').disabled).toBe(true);
+    expect(target.textContent).toContain('Save first');
+    button('Save').click();
+    await settle();
+    expect(button('Send test').disabled).toBe(false);
+    expect(target.textContent).not.toContain('Save first');
+  });
+
   it('cannot save before the stored settings are read', async () => {
     calls = installFakeFetch(() => [500, { error: 'internal' }]);
     await open();

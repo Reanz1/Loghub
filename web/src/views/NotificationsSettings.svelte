@@ -24,8 +24,25 @@
   let failed = $state(false);
   let testMsg = $state<string | null>(null);
   let testFailed = $state(false);
+  let saved = $state<NotificationSettings | null>(null);
+
+  // Send test uses what the hub has stored, so it waits for a save.
+  const dirty = $derived(
+    saved !== null &&
+      (enabled !== saved.enabled ||
+        service !== saved.service ||
+        url !== saved.url ||
+        topic !== saved.topic ||
+        fingerprint !== (saved.fingerprint ?? '') ||
+        quietSecs !== saved.quiet_secs ||
+        token !== '' ||
+        clearToken),
+  );
+  const hasToken = $derived(token !== '' || (tokenSet && !clearToken));
+  const plainHttp = $derived(/^\s*http:\/\//i.test(url));
 
   function apply(s: NotificationSettings) {
+    saved = s;
     enabled = s.enabled;
     service = s.service;
     url = s.url;
@@ -117,13 +134,27 @@
     <input id="nt-topic" type="text" bind:value={topic} maxlength="64" autocomplete="off" />
   {/if}
   <label for="nt-token">{service === 'ntfy' ? 'Access token (optional)' : 'Application token'}</label>
-  <input id="nt-token" type="password" bind:value={token} autocomplete="off" disabled={clearToken} />
+  <input
+    id="nt-token"
+    type="password"
+    bind:value={token}
+    autocomplete="new-password"
+    data-1p-ignore
+    data-lpignore="true"
+    disabled={clearToken}
+  />
   {#if tokenSet}
     <p class="muted">A token is saved. Leave blank to keep it.</p>
     <label class="check">
       <input type="checkbox" bind:checked={clearToken} onchange={() => (token = '')} />
       <span>Forget the saved token</span>
     </label>
+  {/if}
+  {#if plainHttp && hasToken}
+    <p class="error" role="status">The token is sent unencrypted over http.</p>
+  {/if}
+  {#if service === 'ntfy' && !hasToken}
+    <p class="muted">Without a token the topic works as a password, so pick a long random one.</p>
   {/if}
   <label for="nt-fp">Certificate fingerprint (optional)</label>
   <input id="nt-fp" type="text" bind:value={fingerprint} autocomplete="off" aria-describedby="nt-fp-help" />
@@ -133,9 +164,9 @@
   <p id="nt-quiet-help" class="muted">A run is over when its log stays silent this long, or after 15 minutes.</p>
   <p>
     <button type="submit" class="btn btn-primary" disabled={busy || !loaded}>Save</button>
-    <button type="button" class="btn" disabled={busy || !loaded} onclick={sendTest}>Send test</button>
+    <button type="button" class="btn" disabled={busy || !loaded || dirty} onclick={sendTest}>Send test</button>
   </p>
-  <p class="muted">Send test uses the saved settings.</p>
+  <p class="muted">{dirty ? 'Save first. ' : ''}Send test uses the saved settings.</p>
   {#if msg}<p role={failed ? 'alert' : 'status'} class:error={failed}>{msg}</p>{/if}
   {#if testMsg}<p role={testFailed ? 'alert' : 'status'} class:error={testFailed}>{testMsg}</p>{/if}
 </form>

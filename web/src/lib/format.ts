@@ -53,7 +53,9 @@ export function errorText(code: string): string {
     notify_topic_required: 'Enter the ntfy topic.',
     notify_token_required: 'Gotify needs an application token.',
     notify_token_reenter:
-      'The saved token belongs to the previous server. Enter it again, or tick "Forget the saved token".',
+      'The saved token was entered for another service, URL or certificate. Enter it again, or tick "Forget the saved token".',
+    notify_token_conflict: 'Enter a new token or forget the saved one, not both.',
+    notify_pin_needs_https: 'A certificate fingerprint needs an https:// address. Clear it for http.',
     notify_not_configured: 'Save a complete server setup first.',
     notify_token_unreadable: 'The saved token cannot be read. Enter it again and save.',
     notify_timeout: 'The server did not answer in time.',
