@@ -39,8 +39,9 @@ Working now:
   ending together share one message, and at most ten messages go out per ten
   minutes. A container update still waiting to be sent survives a hub restart
   (for up to an hour), so updating the hub itself is reported too. Per host, at
-  most 50 container updates are listed per 15 minutes and the rest only
-  counted; a container changing again within a minute is not a new update.
+  most 50 image changes are listed per 15 minutes and the rest only
+  counted, and at most two container messages go out per ten minutes. A
+  failed send is tried again after one and two minutes, then given up; a container changing again within a minute is not a new update.
   Switching a host between Docker and Podman can report same-named containers
   as updated once.
 - Papercraft and Minimal looks.

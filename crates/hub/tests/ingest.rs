@@ -1678,13 +1678,9 @@ async fn hub_restart_loses_no_buffered_lines_and_duplicates_none() {
 // ---------------------------------------------------------------------------
 // Container updates
 
-/// Sends `sources`, then a marker line, and returns the update events the
-/// frame published as (updates, overflow).
-async fn report(
-    ws: &mut Ws,
-    rx: &mut Receiver<LiveEvent>,
-    sources: Vec<SourceInfo>,
-) -> Vec<(Vec<String>, usize)> {
+/// Sends `sources`, then a marker line, and returns the overflow count of
+/// each update event the frame published.
+async fn report(ws: &mut Ws, rx: &mut Receiver<LiveEvent>, sources: Vec<SourceInfo>) -> Vec<usize> {
     send(ws, &CollectorMsg::Sources { sources }).await;
     send(
         ws,
@@ -1697,15 +1693,7 @@ async fn report(
     tokio::time::timeout(WAIT, async {
         loop {
             match rx.recv().await.unwrap() {
-                LiveEvent::ContainerUpdated {
-                    updates, overflow, ..
-                } => events.push((
-                    updates
-                        .iter()
-                        .map(|u| format!("{} {} {}", u.name, u.old.id, u.new.id))
-                        .collect(),
-                    overflow,
-                )),
+                LiveEvent::ContainerUpdated { overflow, .. } => events.push(overflow),
                 LiveEvent::Lines { .. } => return,
                 _ => {}
             }
@@ -1714,6 +1702,16 @@ async fn report(
     .await
     .unwrap();
     events
+}
+
+/// The pending updates as `name from to`.
+fn pending(hub: &Hub) -> Vec<String> {
+    hub.store()
+        .pending_updates(None)
+        .unwrap()
+        .into_iter()
+        .map(|u| format!("{} {} {}", u.name, u.from.id, u.to.id))
+        .collect()
 }
 
 fn container(name: &str, id: &str) -> SourceInfo {
@@ -1748,10 +1746,8 @@ async fn a_new_image_publishes_one_update_even_across_a_reconnect() {
     drop(ws);
     let mut ws = raw_session(&hub, &e.token).await;
     let list = vec![web("sha256:b\n\u{202e}"), marker];
-    assert_eq!(
-        report(&mut ws, &mut rx, list.clone()).await,
-        [(vec!["web sha256:a sha256:b".to_string()], 0)]
-    );
+    assert_eq!(report(&mut ws, &mut rx, list.clone()).await, [0]);
+    assert_eq!(pending(&hub), ["web sha256:a sha256:b"]);
     assert!(report(&mut ws, &mut rx, list).await.is_empty());
 }
 
@@ -1775,10 +1771,8 @@ async fn a_frame_makes_one_event_with_one_update_per_key() {
     frame.push(container("db", "b"));
     frame.push(container("web", "b"));
     frame.push(source("docker:marker"));
-    assert_eq!(
-        report(&mut ws, &mut rx, frame).await,
-        [(vec!["db a b".to_string(), "web a b".to_string()], 0)]
-    );
+    assert_eq!(report(&mut ws, &mut rx, frame).await, [0]);
+    assert_eq!(pending(&hub), ["db a b", "web a b"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1794,7 +1788,6 @@ async fn updates_per_host_are_limited() {
     };
     assert!(report(&mut ws, &mut rx, frame("a")).await.is_empty());
     let events = report(&mut ws, &mut rx, frame("b")).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!((events[0].0.len(), events[0].1), (50, 5));
-    assert_eq!(hub.store().pending_updates(None).unwrap().len(), 50);
+    assert_eq!(events, [5]);
+    assert_eq!(pending(&hub).len(), 50);
 }

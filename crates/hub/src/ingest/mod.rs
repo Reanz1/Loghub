@@ -39,8 +39,8 @@ use crate::crypto::tokens;
 use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{
-    self, CollectorId, CollectorRow, Detect, HostId, ImageUpdate, Origin, SourceId, Store,
-    StoreError, StoredLine,
+    self, CollectorId, CollectorRow, Detect, HostId, Origin, SourceId, Store, StoreError,
+    StoredLine,
 };
 use crate::text::clean;
 
@@ -94,8 +94,7 @@ pub enum LiveEvent {
     /// reads what is pending from the store.
     ContainerUpdated {
         host: HostId,
-        updates: Arc<Vec<ImageUpdate>>,
-        /// Changes over the host's limit, not in `updates`.
+        /// Changes over the host's limit, never to be listed.
         overflow: usize,
     },
 }
@@ -847,7 +846,6 @@ impl Connection {
         if !upserted.updates.is_empty() || upserted.overflow > 0 {
             self.st.publish(LiveEvent::ContainerUpdated {
                 host: self.collector.host_id.clone(),
-                updates: Arc::new(upserted.updates),
                 overflow: upserted.overflow,
             });
         }

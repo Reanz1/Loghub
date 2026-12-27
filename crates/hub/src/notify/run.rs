@@ -35,6 +35,8 @@ const MAX_ITEMS: usize = 50;
 /// update logs must not flood the owner's server.
 pub const RATE_LIMIT: usize = 10;
 pub const RATE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Of those, at most this many report one host's container updates.
+pub const HOST_RATE_LIMIT: usize = 2;
 const LAGGED_NOTE: &str = "Some lines may be missing.";
 
 fn plural(n: usize) -> &'static str {
@@ -174,6 +176,7 @@ fn update_line(u: &PendingUpdate) -> String {
 /// The pending container updates of one host.
 #[derive(Debug)]
 pub struct HostUpdates {
+    pub id: HostId,
     pub host: String,
     /// One per source.
     pub items: Vec<PendingUpdate>,
@@ -245,11 +248,14 @@ struct Window {
     more: usize,
     started: Instant,
     last: Instant,
+    /// Not before this, after a failed send.
+    hold: Option<Instant>,
 }
 
 impl Window {
     fn deadline(&self, quiet: Duration) -> Instant {
-        (self.last + quiet).min(self.started + MAX_RUN)
+        let end = (self.last + quiet).min(self.started + MAX_RUN);
+        self.hold.map_or(end, |at| end.max(at))
     }
 }
 
@@ -264,6 +270,7 @@ impl Updates {
             more: 0,
             started: now,
             last: now,
+            hold: None,
         })
     }
 
@@ -277,6 +284,12 @@ impl Updates {
     /// Opens a window for `host` unless one is open.
     pub fn open(&mut self, host: &HostId, now: Instant) {
         self.window(host, now);
+    }
+
+    /// Opens or holds the window of `host` so it ends no earlier than `at`.
+    pub fn retry(&mut self, host: &HostId, now: Instant, at: Instant) {
+        let window = self.window(host, now);
+        window.hold = Some(window.hold.map_or(at, |held| held.max(at)));
     }
 
     pub fn next_deadline(&self, quiet: Duration) -> Option<Instant> {
@@ -326,9 +339,39 @@ pub struct Limiter {
     sent: VecDeque<Instant>,
     /// Dropped since the last message that was let through.
     dropped: Counts,
+    /// When each host's container updates were last sent.
+    hosts: HashMap<HostId, VecDeque<Instant>>,
 }
 
 impl Limiter {
+    /// Whether `host` had its share of container messages at `now`.
+    pub fn host_full(&mut self, now: Instant, host: &HostId) -> bool {
+        self.hosts.get_mut(host).is_some_and(|sent| {
+            while sent.front().is_some_and(|&t| now - t >= RATE_WINDOW) {
+                sent.pop_front();
+            }
+            sent.len() >= HOST_RATE_LIMIT
+        })
+    }
+
+    /// Counts a container message about `host`.
+    pub fn host_sent(&mut self, now: Instant, host: &HostId) {
+        self.hosts.entry(host.clone()).or_default().push_back(now);
+    }
+
+    /// Takes back the last count of `host`: its message was not delivered.
+    pub fn host_refund(&mut self, host: &HostId) {
+        if let Some(sent) = self.hosts.get_mut(host) {
+            sent.pop_back();
+        }
+    }
+
+    /// Notes what is left out of a message.
+    pub fn skip(&mut self, count: Counts) {
+        self.dropped.runs += count.runs;
+        self.dropped.containers += count.containers;
+    }
+
     /// Lets `message`, which reports `count`, through at `now`, telling it
     /// about what was dropped before it. `Err` when over the limit; true for
     /// the first drop since a message got through.
@@ -343,8 +386,7 @@ impl Limiter {
         }
         if self.sent.len() >= RATE_LIMIT {
             let first = self.dropped.note().is_none();
-            self.dropped.runs += count.runs;
-            self.dropped.containers += count.containers;
+            self.skip(count);
             return Err(first);
         }
         self.sent.push_back(now);
@@ -389,8 +431,9 @@ impl Runs {
             if run.tail.len() == TAIL_LINES {
                 run.tail.pop_front();
             }
+            // Tabs are control characters too, but they separate words.
             run.tail
-                .push_back(line.text.chars().take(TAIL_CHARS).collect());
+                .push_back(clean(&line.text.replace('\t', " "), TAIL_CHARS));
         }
     }
 
@@ -523,5 +566,15 @@ mod tests {
         runs.push(ID, &name(), &[old], t + secs(50), NOW_MS);
         let (_, run) = runs.take_due(t + QUIET, QUIET).remove(0);
         assert_eq!((run.lines, run.errors), (1, 0));
+    }
+
+    #[test]
+    fn body_lines_carry_no_bidi_or_control_characters() {
+        let t = Instant::now();
+        let mut runs = Runs::default();
+        let dirty = info("a\tb \u{202e}c\u{2066}d\u{200b}\u{1b}");
+        runs.push(ID, &name(), &[dirty], t, NOW_MS);
+        let (_, run) = runs.take_due(t + QUIET, QUIET).remove(0);
+        assert_eq!(run.message().body, "1 new line\n\na b cd");
     }
 }

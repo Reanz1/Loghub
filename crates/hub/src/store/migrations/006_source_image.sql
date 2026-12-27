@@ -8,3 +8,4 @@ ALTER TABLE sources ADD COLUMN image_changed_ms INTEGER;
 ALTER TABLE sources ADD COLUMN notified_image_ref TEXT;
 ALTER TABLE sources ADD COLUMN notified_image_id TEXT;
 ALTER TABLE sources ADD COLUMN notified_image_version TEXT;
+CREATE INDEX sources_pending ON sources(host_id) WHERE image_id <> notified_image_id;

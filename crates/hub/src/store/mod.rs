@@ -112,7 +112,7 @@ pub struct ImageUpdate {
 pub struct Detect<'a> {
     /// Time of the change.
     pub now_ms: i64,
-    /// How many more sources of this host may become pending.
+    /// How many more image changes of this host may be announced.
     pub budget: usize,
     /// Asked while the store is locked: false means the caller's data is
     /// outdated, and nothing is written.
@@ -137,9 +137,9 @@ pub const IMAGE_SETTLE_MS: i64 = 60_000;
 pub struct Upserted {
     /// `(key, id)` per input source.
     pub ids: Vec<(String, SourceId)>,
-    /// Changed images to report.
+    /// Changed images to announce.
     pub updates: Vec<ImageUpdate>,
-    /// Sources that newly became pending.
+    /// Changes charged to the budget.
     pub spent: usize,
     /// Changes over the budget, never to be reported.
     pub overflow: usize,
@@ -355,7 +355,9 @@ pub trait Store: Send + Sync {
     /// A change leaves the source pending (see
     /// [`pending_updates`](Self::pending_updates)) unless it comes within
     /// [`IMAGE_SETTLE_MS`] of the previous one or is over the budget, and
-    /// the source was not pending already.
+    /// the source was not pending already. Every change is charged to the
+    /// budget; only those within it and not that quick are in
+    /// [`Upserted::updates`].
     fn upsert_sources_detect(
         &self,
         host: &HostId,

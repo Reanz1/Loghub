@@ -242,14 +242,21 @@ fn record_image(
         ],
     )?;
     match old {
+        // Every change is charged, or a source kept pending could change for
+        // free. A quick or over-budget one is stored but not announced, so it
+        // does not restart the quiet time.
         Some(old) if changed_now && !absorbed => {
-            out.spent += usize::from(!pending);
-            out.updates.push(ImageUpdate {
-                source,
-                name: name.to_owned(),
-                old,
-                new: new.clone(),
-            });
+            if !over {
+                out.spent += 1;
+                if !recent {
+                    out.updates.push(ImageUpdate {
+                        source,
+                        name: name.to_owned(),
+                        old,
+                        new: new.clone(),
+                    });
+                }
+            }
         }
         _ => out.overflow += usize::from(absorbed && !recent),
     }
@@ -777,32 +784,41 @@ impl Store for SqliteStore {
 
     fn pending_updates(&self, host: Option<&HostId>) -> Result<Vec<PendingUpdate>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
+        // Naming the host lets the partial index `sources_pending` find it.
+        let of_host = if host.is_some() {
+            "AND s.host_id = ?1"
+        } else {
+            ""
+        };
+        let mut st = conn.prepare(&format!(
             "SELECT s.host_id, h.name, s.id, s.name,
                     s.notified_image_ref, s.notified_image_id, s.notified_image_version,
                     s.image_ref, s.image_id, s.image_version, s.image_changed_ms
              FROM sources s JOIN hosts h ON h.id = s.host_id
-             WHERE s.image_id <> s.notified_image_id AND (?1 IS NULL OR s.host_id = ?1)
-             ORDER BY s.name, s.id",
-        )?;
+             WHERE s.image_id <> s.notified_image_id {of_host}
+             ORDER BY s.name, s.id"
+        ))?;
         let rows = st
-            .query_map(params![host.map(|h| h.0.as_str())], |r| {
-                let from = image_row(r.get(4)?, r.get(5)?, r.get(6)?);
-                let to = image_row(r.get(7)?, r.get(8)?, r.get(9)?);
-                let changed: Option<i64> = r.get(10)?;
-                Ok(match (from, to) {
-                    (Some(from), Some(to)) => Some(PendingUpdate {
-                        host: HostId(r.get(0)?),
-                        host_name: r.get(1)?,
-                        source: SourceId(r.get(2)?),
-                        name: r.get(3)?,
-                        from,
-                        to,
-                        changed_ms: changed.unwrap_or(0),
-                    }),
-                    _ => None,
-                })
-            })?
+            .query_map(
+                rusqlite::params_from_iter(host.map(|h| h.0.as_str())),
+                |r| {
+                    let from = image_row(r.get(4)?, r.get(5)?, r.get(6)?);
+                    let to = image_row(r.get(7)?, r.get(8)?, r.get(9)?);
+                    let changed: Option<i64> = r.get(10)?;
+                    Ok(match (from, to) {
+                        (Some(from), Some(to)) => Some(PendingUpdate {
+                            host: HostId(r.get(0)?),
+                            host_name: r.get(1)?,
+                            source: SourceId(r.get(2)?),
+                            name: r.get(3)?,
+                            from,
+                            to,
+                            changed_ms: changed.unwrap_or(0),
+                        }),
+                        _ => None,
+                    })
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows.into_iter().flatten().collect())
     }

@@ -899,9 +899,10 @@ fn a_quick_change_is_not_a_new_update() {
     };
     put("a", 0);
     assert_eq!(put("b", 1_000).spent, 1);
-    // Still pending: a quick change keeps the first `from`.
+    // Still pending: a quick change is charged but not announced, and keeps
+    // the first `from`.
     let got = put("c", 2_000);
-    assert_eq!((got.spent, got.updates.len()), (0, 1));
+    assert_eq!((got.spent, got.updates.len()), (1, 0));
     assert_eq!(pending(), ["a c"]);
     let sent = s.pending_updates(None).unwrap().remove(0);
     s.mark_notified(&[(sent.source, sent.to)]).unwrap();
@@ -941,4 +942,27 @@ fn changes_over_the_budget_and_outdated_lists_are_not_pending() {
         .unwrap();
     assert_eq!((got.updates.len(), got.overflow), (0, 1));
     assert!(s.pending_updates(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_pending_source_cannot_change_for_free() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let put = |id: &str, n: i64, budget| {
+        let detect = Detect {
+            now_ms: n * IMAGE_SETTLE_MS,
+            budget,
+            ..Detect::default()
+        };
+        s.upsert_sources_detect(&h, &[with_image(id, None)], &detect)
+            .unwrap()
+    };
+    put("a", 0, 9);
+    assert_eq!(put("b", 1, 9).spent, 1);
+    let again = put("c", 2, 9);
+    assert_eq!((again.spent, again.updates.len()), (1, 1));
+    // Out of budget: still the latest image, but nothing to announce.
+    let over = put("d", 3, 0);
+    assert_eq!((over.spent, over.updates.len(), over.overflow), (0, 0, 0));
+    assert_eq!(s.pending_updates(Some(&h)).unwrap()[0].to.id, "d");
 }
