@@ -1,8 +1,8 @@
 //! Settings API: Proxmox connection settings and a connectivity test,
-//! appearance, and the collector encryption strength.
+//! appearance, notifications, and the collector encryption strength.
 //!
-//! The Proxmox token secret is write-only: it is sealed before it is stored
-//! and no response ever contains it.
+//! The Proxmox token secret and the notification token are write-only: they
+//! are sealed before they are stored and no response ever contains them.
 
 // Handlers return `Result<_, Response>` so `?` yields the JSON error body.
 #![allow(clippy::result_large_err)]
@@ -30,6 +30,8 @@ use crate::proxmox::{
 use crate::state::AppState;
 use crate::store::{self, Origin};
 
+mod notifications;
+
 const MAX_URL_BYTES: usize = 512;
 const MAX_TOKEN_ID_BYTES: usize = 128;
 const MAX_SECRET_BYTES: usize = 512;
@@ -50,6 +52,7 @@ pub fn router() -> Router<AppState> {
             get(get_strength).put(put_strength),
         )
         .route("/api/v1/settings/api", get(get_api).put(put_api))
+        .merge(notifications::router())
         .layer(middleware::map_response(super::no_store))
 }
 
