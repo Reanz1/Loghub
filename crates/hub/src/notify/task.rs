@@ -313,6 +313,7 @@ mod tests {
                 logs_available: true,
                 unavailable_reason: None,
                 state: SourceState::Running,
+                image: None,
             };
             let ids = self
                 .state

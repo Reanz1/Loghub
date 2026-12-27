@@ -448,6 +448,7 @@ fn summary_info(c: &ContainerSummary) -> Option<(String, SourceInfo)> {
         logs_available: true,
         unavailable_reason: None,
         state,
+        image: None,
     };
     Some((id, info))
 }
@@ -465,6 +466,7 @@ mod tests {
             logs_available,
             unavailable_reason: None,
             state,
+            image: None,
         }
     }
 

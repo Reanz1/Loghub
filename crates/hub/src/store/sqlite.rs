@@ -711,6 +711,7 @@ impl Store for SqliteStore {
                         logs_available: r.logs_available,
                         unavailable_reason: r.unavailable_reason,
                         state: enum_from::<SourceState>(r.state)?,
+                        image: None,
                     },
                 })
             })

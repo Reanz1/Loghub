@@ -55,6 +55,20 @@ pub struct SourceInfo {
     pub logs_available: bool,
     pub unavailable_reason: Option<String>,
     pub state: SourceState,
+    /// The image a container runs. `None` for other sources and from
+    /// collectors before 0.2.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInfo {
+    /// As the container was created, e.g. `jellyfin/jellyfin:latest`.
+    pub reference: String,
+    /// Full image id, `sha256:…`.
+    pub id: String,
+    /// The `org.opencontainers.image.version` label.
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,7 +185,35 @@ mod tests {
             logs_available: false,
             unavailable_reason: Some("log driver none".into()),
             state: SourceState::Restarting,
+            image: None,
         }
+    }
+
+    #[test]
+    fn source_info_round_trips_with_and_without_an_image() {
+        let without = sample_source();
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("image"), "{json}");
+        assert_eq!(serde_json::from_str::<SourceInfo>(&json).unwrap(), without);
+
+        for version in [Some("10.9.1".to_string()), None] {
+            let with = SourceInfo {
+                image: Some(ImageInfo {
+                    reference: "jellyfin/jellyfin:latest".into(),
+                    id: "sha256:abc".into(),
+                    version,
+                }),
+                ..sample_source()
+            };
+            let json = serde_json::to_string(&with).unwrap();
+            assert_eq!(serde_json::from_str::<SourceInfo>(&json).unwrap(), with);
+        }
+    }
+
+    #[test]
+    fn a_source_from_an_old_collector_has_no_image() {
+        let old = r#"{"key":"docker:a","name":"a","kind":"container","stack":null,"logs_available":true,"unavailable_reason":null,"state":"running"}"#;
+        assert_eq!(serde_json::from_str::<SourceInfo>(old).unwrap().image, None);
     }
 
     #[test]

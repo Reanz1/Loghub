@@ -183,6 +183,7 @@ impl UpdateLogs {
                 logs_available: f.error.is_none(),
                 unavailable_reason: f.error.clone(),
                 state: SourceState::Running,
+                image: None,
             })
             .collect()
     }

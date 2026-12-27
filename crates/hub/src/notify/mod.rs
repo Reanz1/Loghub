@@ -299,6 +299,7 @@ mod tests {
             logs_available: true,
             unavailable_reason: None,
             state: SourceState::Running,
+            image: None,
         };
         let file = |key| is_updates_log(&source(key, SourceKind::File));
         assert!(file("file:/var/log/alpine-updates.log"));

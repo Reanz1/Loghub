@@ -407,6 +407,7 @@ fn file_source(key: &str, name: &str) -> SourceInfo {
         logs_available: true,
         unavailable_reason: None,
         state: SourceState::Running,
+        image: None,
     }
 }
 
