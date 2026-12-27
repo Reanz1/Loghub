@@ -223,25 +223,23 @@ async fn login(
             return Err(internal(e));
         }
     };
-    // The same Argon2 work whatever the username: one verify, or two while a
-    // temporary password is pending, against the dummy hash when the username
-    // does not match.
+    // Always two Argon2 verifies, whatever the username and whether or not a
+    // temporary password is pending; the dummy hash stands in for a missing
+    // one.
     let temporary = st.reset.pending(Instant::now());
     let username = body.username.trim();
     let (user_ok, phc) = match admin {
         Some(a) if ct_eq(&a.username, username) => (true, a.password_hash),
         _ => (false, DUMMY_HASH.to_string()),
     };
-    let temporary_phc = temporary.as_ref().map(|hash| {
-        let phc = if user_ok { hash.as_str() } else { DUMMY_HASH };
-        (reset::normalize(&body.password), phc.to_string())
-    });
+    let temporary_phc = match &temporary {
+        Some(hash) if user_ok => hash.clone(),
+        _ => DUMMY_HASH.to_string(),
+    };
+    let given = reset::normalize(&body.password);
     let verified = async {
         let real = verify_password(body.password, phc).await?;
-        let temp = match temporary_phc {
-            Some((given, phc)) => verify_password(given, phc).await?,
-            None => false,
-        };
+        let temp = verify_password(given, temporary_phc).await?;
         Ok::<_, Response>((real, temp))
     };
     let (pw_ok, temp_ok) = match verified.await {
@@ -260,6 +258,10 @@ async fn login(
     if !(by_password || must_change) {
         return Err(error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
+    // The owner knows the password after all.
+    if by_password {
+        st.reset.clear();
+    }
     st.limiter.forgive(attempt);
     let (cookie, csrf) = session::start(&st, must_change).await?;
     Ok((
@@ -276,7 +278,8 @@ struct ChangePasswordBody {
     new: String,
 }
 
-/// Needs a session and its CSRF header. Signs out every other session. A
+/// Needs a session and its CSRF header. Signs out every session and answers
+/// with a new one, as login does, plus how many API tokens stay usable. A
 /// session opened with a temporary password needs no `current`. A wrong
 /// `current` is `403`, not `401`: the session itself is fine.
 async fn change_password(
@@ -315,18 +318,28 @@ async fn change_password(
         }
     }
     let hash = hash_password(body.new).await?;
-    let keep = found.session.id_hash;
-    store::blocking(st.store.clone(), move |s| {
-        s.change_admin_password(&hash, &keep)
+    let old = found.session.id_hash;
+    let (row, cookie, csrf) = session::fresh(&st, false);
+    let now = row.created_ms;
+    let tokens = store::blocking(st.store.clone(), move |s| {
+        // API tokens are left alone (integrations use them); the UI says so.
+        let tokens = s.list_api_tokens()?;
+        let usable = tokens.iter().filter(|t| t.usable_at(now)).count();
+        let changed = s.change_admin_password(&hash, &old, &row)?;
+        Ok::<_, store::StoreError>(changed.then_some(usable))
     })
     .await
-    .map_err(internal)?;
+    .map_err(internal)?
+    // Another change or a logout ended this session in the meantime.
+    .ok_or_else(unauthorized)?;
     st.reset.clear();
     tracing::info!("admin password changed; other sessions signed out");
-    Ok(session::with_refresh(
-        StatusCode::NO_CONTENT.into_response(),
-        found.refresh_cookie,
-    ))
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "csrf": csrf, "api_tokens": tokens })),
+    )
+        .into_response())
 }
 
 /// Ends the current session if any. Idempotent; with a live session the

@@ -24,6 +24,9 @@ pub struct AppState {
     /// One-time setup code; `Some` only while no admin exists.
     pub setup_code: Arc<Mutex<Option<String>>>,
     pub limiter: Arc<LoginLimiter>,
+    /// Temporary passwords issued, per client IP; separate from `limiter` so
+    /// asking never blocks signing in.
+    pub forgot_limiter: Arc<LoginLimiter>,
     /// The pending "forgot password" temporary password; memory only.
     pub reset: Arc<PasswordReset>,
     /// Failed API bearer tokens, per client IP; separate from `limiter`.
@@ -76,6 +79,7 @@ impl AppState {
             secrets: Arc::new(secrets),
             setup_code: Arc::new(Mutex::new(code)),
             limiter: Arc::new(LoginLimiter::new()),
+            forgot_limiter: Arc::new(LoginLimiter::new()),
             reset: Arc::default(),
             api_limiter: Arc::new(LoginLimiter::new()),
             api_touches: Arc::new(TokenTouches::default()),

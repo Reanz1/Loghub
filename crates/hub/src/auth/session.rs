@@ -107,30 +107,44 @@ pub(crate) fn csrf_ok(headers: &HeaderMap, session: &Session) -> bool {
         .is_some_and(|v| ct_eq(v, &session.csrf))
 }
 
+/// A new session row, its Set-Cookie value and its CSRF token; the caller
+/// stores the row. A `must_change` session lives only as long as a temporary
+/// password and never slides.
+pub(crate) fn fresh(st: &AppState, must_change: bool) -> (SessionRow, HeaderValue, String) {
+    let (id, id_hash) = tokens::new_session_id();
+    let csrf = tokens::new_session_id().0;
+    let now = now_ms();
+    let life = if must_change {
+        i64::try_from(st.reset.ttl().as_millis()).unwrap_or(SLIDING_MS)
+    } else {
+        SLIDING_MS
+    };
+    let row = SessionRow {
+        id_hash,
+        csrf: csrf.clone(),
+        created_ms: now,
+        expires_ms: now.saturating_add(life),
+        last_seen_ms: now,
+        must_change,
+    };
+    (row, cookie_value(&id), csrf)
+}
+
 /// Creates a session; returns its Set-Cookie value and CSRF token.
 pub(crate) async fn start(
     st: &AppState,
     must_change: bool,
 ) -> Result<(HeaderValue, String), Response> {
-    let (id, id_hash) = tokens::new_session_id();
-    let csrf = tokens::new_session_id().0;
-    let now = now_ms();
-    let row = SessionRow {
-        id_hash,
-        csrf: csrf.clone(),
-        created_ms: now,
-        expires_ms: now + SLIDING_MS,
-        last_seen_ms: now,
-        must_change,
-    };
+    let (row, cookie, csrf) = fresh(st, must_change);
     store::blocking(st.store.clone(), move |s| s.create_session(&row))
         .await
         .map_err(internal)?;
-    Ok((cookie_value(&id), csrf))
+    Ok((cookie, csrf))
 }
 
 /// Finds the request's session. Expired sessions are deleted; live ones
-/// slide to `now + 7 days`, never past `created + 30 days`.
+/// slide to `now + 7 days`, never past `created + 30 days`; `must_change`
+/// ones keep their first expiry.
 pub(crate) async fn lookup(st: &AppState, headers: &HeaderMap) -> Result<Option<Found>, Response> {
     let Some(id) = cookie_id(headers) else {
         return Ok(None);
@@ -146,7 +160,7 @@ pub(crate) async fn lookup(st: &AppState, headers: &HeaderMap) -> Result<Option<
             s.delete_session(&id_hash)?;
             return Ok(None);
         }
-        let touch = now - row.last_seen_ms >= TOUCH_EVERY_MS;
+        let touch = !row.must_change && now - row.last_seen_ms >= TOUCH_EVERY_MS;
         if touch {
             s.touch_session(&id_hash, now, (now + SLIDING_MS).min(cap))?;
         }

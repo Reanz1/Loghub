@@ -25,6 +25,11 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error(
+        "this database was upgraded by a newer Loghub (schema {found}, this build supports \
+         {supported}); restore a backup taken before the upgrade to run this version"
+    )]
+    Newer { found: usize, supported: usize },
     #[error("corrupt data: {0}")]
     Corrupt(String),
 }
@@ -321,9 +326,14 @@ pub trait Store: Send + Sync {
     fn admin(&self) -> Result<Option<AdminRow>>;
     /// `StoreError::AlreadyExists` if an admin exists.
     fn create_admin(&self, username: &str, password_hash: &str) -> Result<()>;
-    /// Sets the admin's password hash, deletes every session but `keep` and
-    /// clears `keep`'s `must_change`, all or nothing.
-    fn change_admin_password(&self, password_hash: &str, keep: &[u8; 32]) -> Result<()>;
+    /// Sets the admin's password hash and replaces every session with `new`,
+    /// all or nothing. False, changing nothing, if session `old` is gone.
+    fn change_admin_password(
+        &self,
+        password_hash: &str,
+        old: &[u8; 32],
+        new: &SessionRow,
+    ) -> Result<bool>;
     fn create_session(&self, session: &SessionRow) -> Result<()>;
     fn session(&self, id_hash: &[u8; 32]) -> Result<Option<SessionRow>>;
     /// Sets `last_seen_ms` and the (sliding) `expires_ms`.
