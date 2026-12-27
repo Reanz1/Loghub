@@ -166,6 +166,7 @@
 [data-style='papercraft'] input[type='text'],
 [data-style='papercraft'] input[type='password'],
 [data-style='papercraft'] input[type='url'],
+[data-style='papercraft'] input[type='number'],
 [data-style='papercraft'] input[type='search'],
 [data-style='papercraft'] select {
   border: 1px solid #9c9486;

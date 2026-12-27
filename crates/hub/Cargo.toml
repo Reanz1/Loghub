@@ -51,6 +51,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std",
 url.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
+webpki-root-certs.workspace = true
 
 [dev-dependencies]
 loghub-collector = { path = "../collector" }

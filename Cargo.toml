@@ -42,3 +42,5 @@ subtle = "2.6"
 tower = "0.5"
 libc = "0.2"
 utoipa = "6"
+# Mozilla CA roots: the hub image is `FROM scratch`, with no system bundle.
+webpki-root-certs = "1"

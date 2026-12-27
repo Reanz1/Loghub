@@ -17,6 +17,7 @@ use loghub_hub::cli::Cli;
 use loghub_hub::crypto::secretbox::{self, SecretBox};
 use loghub_hub::crypto::tls::{self, ServerTls};
 use loghub_hub::logging::log_filter;
+use loghub_hub::notify;
 use loghub_hub::proxmox::{self, CONFIG_SETTING};
 use loghub_hub::state::AppState;
 use loghub_hub::store::{SqliteStore, Store};
@@ -65,7 +66,8 @@ fn prepare_data_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// Refuses to start when `secret.key` is gone (and no env key is set) while
-/// sealed Proxmox credentials are stored: a new key could not open them.
+/// sealed credentials (Proxmox, notification token) are stored: a new key
+/// could not open them.
 fn check_secret_key(dir: &Path, store: &dyn Store) -> Result<(), String> {
     if std::env::var_os(secretbox::ENV_VAR).is_some() {
         return Ok(());
@@ -75,18 +77,24 @@ fn check_secret_key(dir: &Path, store: &dyn Store) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Ok(()),
     }
-    let stored = store
+    let read_err = |e| format!("cannot read settings: {e}");
+    let what = if store
         .get_setting(CONFIG_SETTING)
-        .map_err(|e| format!("cannot read settings: {e}"))?;
-    match stored {
-        None => Ok(()),
-        Some(_) => Err(format!(
-            "{} is missing but Proxmox credentials sealed with it are stored; \
-             restore the file or set {env} (a new key would make them unreadable)",
-            path.display(),
-            env = secretbox::ENV_VAR
-        )),
-    }
+        .map_err(read_err)?
+        .is_some()
+    {
+        "Proxmox credentials"
+    } else if notify::has_sealed_token(store).map_err(read_err)? {
+        "a notification token"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{} is missing but {what} sealed with it is stored; \
+         restore the file or set {env} (a new key would make it unreadable)",
+        path.display(),
+        env = secretbox::ENV_VAR
+    ))
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
@@ -124,6 +132,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let poller = proxmox::poller::spawn(state.clone());
     let retention = loghub_hub::retention::spawn(state.store.clone());
     let history = loghub_hub::history::spawn(&state);
+    let notifier = notify::spawn(&state);
     let dialer = loghub_hub::dialer::spawn(state.clone());
     let handle = axum_server::Handle::new();
     tokio::spawn(shutdown_on_signal(int, term, handle.clone(), state.clone()));
@@ -136,6 +145,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     retention.abort();
     history.abort();
     dialer.abort();
+    notifier.shutdown().await;
     res.map_err(|e| format!("server: {e}"))?;
     tracing::info!("loghub hub stopped");
     Ok(())

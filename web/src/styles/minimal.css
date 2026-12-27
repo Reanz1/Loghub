@@ -108,6 +108,7 @@
 [data-style='minimal'] input[type='text'],
 [data-style='minimal'] input[type='password'],
 [data-style='minimal'] input[type='url'],
+[data-style='minimal'] input[type='number'],
 [data-style='minimal'] input[type='search'],
 [data-style='minimal'] select {
   border: 1px solid var(--control);

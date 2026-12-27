@@ -34,12 +34,14 @@
   import SourcesSettings from './SourcesSettings.svelte';
   import AppearanceSettings from './AppearanceSettings.svelte';
   import SecuritySettings from './SecuritySettings.svelte';
+  import NotificationsSettings from './NotificationsSettings.svelte';
   import ApiPage from './ApiPage.svelte';
 
   const settings = [
     { to: '/settings/sources', label: 'Sources' },
     { to: '/settings/appearance', label: 'Appearance' },
     { to: '/settings/security', label: 'Security' },
+    { to: '/settings/notifications', label: 'Notifications' },
   ];
   let menuOpen = $state(false);
 
@@ -270,6 +272,8 @@
           <AppearanceSettings />
         {:else if p.path === '/settings/security'}
           <SecuritySettings />
+        {:else if p.path === '/settings/notifications'}
+          <NotificationsSettings />
         {:else if p.path === '/connect'}
           <ApiPage />
         {:else}

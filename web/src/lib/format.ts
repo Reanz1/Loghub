@@ -45,7 +45,25 @@ export function errorText(code: string): string {
     host_has_collector: 'This host already has a collector — revoke it first.',
     bad_address: 'Enter an IP address or host name, with an optional port (for example 192.0.2.50:8444).',
     address_in_use: 'Another collector already uses this address.',
+    notify_bad_url: 'Server URL must be an http:// or https:// address without user name, ? or #.',
+    notify_bad_topic: 'Topic may use letters, digits, - and _, up to 64 characters.',
+    notify_bad_token: 'Token is not valid.',
+    notify_bad_quiet_secs: 'Quiet time must be between 10 and 3600 seconds.',
+    notify_url_required: 'Enter the server URL.',
+    notify_topic_required: 'Enter the ntfy topic.',
+    notify_token_required: 'Gotify needs an application token.',
+    notify_token_reenter:
+      'The saved token was entered for another service, URL or certificate. Enter it again, or tick "Forget the saved token".',
+    notify_token_conflict: 'Enter a new token or forget the saved one, not both.',
+    notify_pin_needs_https: 'A certificate fingerprint needs an https:// address. Clear it for http.',
+    notify_not_configured: 'Save a complete server setup first.',
+    notify_token_unreadable: 'The saved token cannot be read. Enter it again and save.',
+    notify_timeout: 'The server did not answer in time.',
+    notify_connect: 'Cannot connect to the server. Check the URL and the certificate.',
+    notify_failed: 'The message could not be sent.',
   };
+  const status = /^notify_http_(\d+)$/.exec(code);
+  if (status) return `The server answered HTTP ${status[1]}.`;
   return map[code] ?? `Request failed (${code}).`;
 }
 

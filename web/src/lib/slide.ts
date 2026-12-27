@@ -30,7 +30,7 @@ export type SlideMode = Mode;
 export { canAnimate, modeFor, settled };
 
 /** The shell's views in sidebar order. */
-export const PAGE_ORDER = ['/', '/settings/sources', '/settings/appearance', '/settings/security', '/connect'] as const;
+export const PAGE_ORDER = ['/', '/settings/sources', '/settings/appearance', '/settings/security', '/settings/notifications', '/connect'] as const;
 export type PagePath = (typeof PAGE_ORDER)[number];
 
 /** The view a route shows in the shell: anything that is not one of the pages above is the dashboard. */

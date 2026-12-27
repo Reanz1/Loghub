@@ -1212,6 +1212,28 @@ fn binary_refuses_to_start_without_secret_key_when_credentials_stored() {
 }
 
 #[test]
+fn binary_refuses_to_start_without_secret_key_when_a_token_is_sealed() {
+    let dir = temp_dir();
+    {
+        let st = SqliteStore::open(dir.join("loghub.db")).unwrap();
+        // Does not parse as settings; the sealed token still counts.
+        let value = json!({"token_sealed": "c2VhbGVk", "quiet_secs": "soon"});
+        st.set_setting("notifications", &value).unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_loghub-hub"))
+        .args(["--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(&dir)
+        .env_remove("LOGHUB_SECRET_KEY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("notification token"), "{stderr}");
+    assert!(!dir.join("secret.key").exists(), "a new key was created");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn binary_usage_errors_exit_2() {
     let bin = env!("CARGO_BIN_EXE_loghub-hub");
     let out = std::process::Command::new(bin)
