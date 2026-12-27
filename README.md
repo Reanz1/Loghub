@@ -195,6 +195,27 @@ log. The container uses
 `restart: unless-stopped`, so it comes back after a reboot or Docker restart;
 a rejected collector is retried about once a minute until you stop it.
 
+## Forgot your password?
+
+Click "Forgot password?" on the sign-in page. The hub writes a temporary
+password to its log. Read it on the hub machine:
+
+```sh
+docker logs loghub-hub        # or: docker compose logs loghub-hub
+```
+
+Sign in with your username and that password, then choose a new one. Nothing
+in your data is touched.
+
+The temporary password works once, for 15 minutes, and a restart of the hub
+forgets it. Your current password keeps working until you set a new one, which
+also signs out every other browser. A new temporary password is written at most
+once a minute, and requests count toward the sign-in limit of 5 attempts per 15
+minutes per address. The line is logged at `WARN`, so `RUST_LOG=error` hides it.
+In Loghub's own log view the password shows as `••••••`.
+
+You can also change your password under Settings -> Security.
+
 ## API
 
 A token-protected read API serves guest and container summaries, metrics
