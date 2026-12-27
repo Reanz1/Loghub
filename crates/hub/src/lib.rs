@@ -10,6 +10,7 @@ pub mod history;
 pub mod ingest;
 pub mod live;
 pub mod logging;
+pub mod notify;
 pub mod proxmox;
 pub mod retention;
 pub mod state;
