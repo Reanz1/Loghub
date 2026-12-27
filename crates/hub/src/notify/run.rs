@@ -1,14 +1,15 @@
-//! Groups the lines of an update log into runs. Pure: the caller passes the
-//! time in, so nothing here sleeps.
+//! Groups the lines of an update log into runs, and container image updates
+//! into one batch per host. Pure: the caller passes the time in, so nothing
+//! here sleeps.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
 use loghub_proto::Level;
 use tokio::time::Instant;
 
 use super::send::Message;
-use crate::store::{SourceId, StoredLine};
+use crate::store::{HostId, ImageUpdate, SourceId, StoredLine};
 
 /// A run is reported after this long even if lines keep coming.
 pub const MAX_RUN: Duration = Duration::from_secs(15 * 60);
@@ -95,36 +96,184 @@ impl Run {
             title: format!("{}: {} ran", self.name.host, self.name.source),
             body: clamp_body(body),
             errors: self.errors > 0,
+            containers: false,
         }
     }
 }
 
 /// One message listing several runs, for when many end at once.
 pub fn combined(runs: &[Run]) -> Message {
-    let short = |t: &str| t.chars().take(NAME_CHARS).collect::<String>();
     let mut body = String::new();
     if runs.iter().any(|r| r.lagged) {
         body += LAGGED_NOTE;
         body += "\n";
     }
-    for (i, r) in runs.iter().enumerate() {
-        let line = format!(
+    let lines = runs.iter().map(|r| {
+        format!(
             "{}: {}: {}\n",
             short(&r.name.host),
             short(&r.name.source),
             counts(r.lines, r.errors)
-        );
-        // Leaves room for the closing line and a rate limit prefix.
-        if body.len() + line.len() > MAX_BODY_BYTES - 200 {
-            body += &format!("and {} more", runs.len() - i);
-            break;
-        }
-        body += &line;
-    }
+        )
+    });
+    push_lines(&mut body, lines, runs.len());
     Message {
         title: format!("{} update run{}", runs.len(), plural(runs.len())),
         body: body.trim_end().to_string(),
         errors: runs.iter().any(|r| r.errors > 0),
+        containers: false,
+    }
+}
+
+fn short(t: &str) -> String {
+    t.chars().take(NAME_CHARS).collect()
+}
+
+/// Appends `lines` (`total` of them) while they fit, then says how many did
+/// not.
+fn push_lines(body: &mut String, lines: impl Iterator<Item = String>, total: usize) {
+    for (i, line) in lines.enumerate() {
+        // Leaves room for the closing line and a rate limit prefix.
+        if body.len() + line.len() > MAX_BODY_BYTES - 200 {
+            *body += &format!("and {} more", total - i);
+            break;
+        }
+        *body += &line;
+    }
+}
+
+fn short_id(id: &str) -> String {
+    id.strip_prefix("sha256:")
+        .unwrap_or(id)
+        .chars()
+        .take(12)
+        .collect()
+}
+
+/// `name: reference old → new`. Version labels when both are known and tell
+/// the two apart, else short image ids.
+fn update_line(u: &ImageUpdate) -> String {
+    let (old, new) = match (&u.old.version, &u.new.version) {
+        (Some(old), Some(new)) if old != new => (short(old), short(new)),
+        _ => (short_id(&u.old.id), short_id(&u.new.id)),
+    };
+    format!(
+        "{}: {} {old} → {new}",
+        short(&u.name),
+        short(&u.new.reference)
+    )
+}
+
+/// The container updates of one host, by container name.
+#[derive(Debug)]
+pub struct HostUpdates {
+    pub host: String,
+    pub items: BTreeMap<String, ImageUpdate>,
+    started: Instant,
+    last: Instant,
+}
+
+impl HostUpdates {
+    fn deadline(&self, quiet: Duration) -> Instant {
+        (self.last + quiet).min(self.started + MAX_RUN)
+    }
+
+    pub fn message(&self) -> Message {
+        let n = self.items.len();
+        let title = match self.items.keys().next() {
+            Some(name) if n == 1 => format!("{}: {name} updated", self.host),
+            _ => format!("{}: {n} containers updated", self.host),
+        };
+        let mut body = String::new();
+        let lines = self.items.values().map(|u| update_line(u) + "\n");
+        push_lines(&mut body, lines, n);
+        Message {
+            title,
+            body: body.trim_end().to_string(),
+            errors: false,
+            containers: true,
+        }
+    }
+}
+
+/// One message listing the updates of several hosts.
+pub fn combined_updates(hosts: &[HostUpdates]) -> Message {
+    let total = hosts.iter().map(|h| h.items.len()).sum();
+    let lines = hosts.iter().flat_map(|h| {
+        h.items
+            .values()
+            .map(|u| format!("{}: {}\n", short(&h.host), update_line(u)))
+    });
+    let mut body = String::new();
+    push_lines(&mut body, lines, total);
+    Message {
+        title: format!("{total} containers updated"),
+        body: body.trim_end().to_string(),
+        errors: false,
+        containers: true,
+    }
+}
+
+/// The container updates waiting for their host to go quiet.
+#[derive(Debug, Default)]
+pub struct Updates(HashMap<HostId, HostUpdates>);
+
+impl Updates {
+    /// Adds an update seen at `now`. A container updated again before its
+    /// batch is sent keeps its first old image.
+    pub fn push(&mut self, host: &HostId, update: &ImageUpdate, now: Instant) {
+        let batch = self.0.entry(host.clone()).or_insert_with(|| HostUpdates {
+            host: String::new(),
+            items: BTreeMap::new(),
+            started: now,
+            last: now,
+        });
+        batch.last = now;
+        batch
+            .items
+            .entry(update.name.clone())
+            .and_modify(|u| u.new = update.new.clone())
+            .or_insert_with(|| update.clone());
+    }
+
+    pub fn next_deadline(&self, quiet: Duration) -> Option<Instant> {
+        self.0.values().map(|b| b.deadline(quiet)).min()
+    }
+
+    /// Removes and returns the batches that have ended. Their `host` name is
+    /// for the caller to fill in.
+    pub fn take_due(&mut self, now: Instant, quiet: Duration) -> Vec<(HostId, HostUpdates)> {
+        let due: Vec<HostId> = self
+            .0
+            .iter()
+            .filter(|(_, b)| b.deadline(quiet) <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        due.into_iter()
+            .filter_map(|id| self.0.remove(&id).map(|b| (id, b)))
+            .collect()
+    }
+}
+
+/// What a message reports, or what was left out: update runs and container
+/// updates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub runs: usize,
+    pub containers: usize,
+}
+
+impl Counts {
+    fn note(self) -> Option<String> {
+        let part = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", plural(n)));
+        let parts: Vec<String> = [
+            part(self.runs, "update run"),
+            part(self.containers, "container update"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| format!("{} not reported (rate limit)", parts.join(" and ")))
     }
 }
 
@@ -132,27 +281,31 @@ pub fn combined(runs: &[Run]) -> Message {
 #[derive(Debug, Default)]
 pub struct Limiter {
     sent: VecDeque<Instant>,
-    /// Runs dropped since the last message that was let through.
-    dropped: usize,
+    /// Dropped since the last message that was let through.
+    dropped: Counts,
 }
 
 impl Limiter {
-    /// Lets `message`, which reports `runs` runs, through at `now`, telling
-    /// it about the runs dropped before it. `Err` when over the limit; true
-    /// for the first drop since a message got through.
-    pub fn admit(&mut self, now: Instant, runs: usize, message: &mut Message) -> Result<(), bool> {
+    /// Lets `message`, which reports `count`, through at `now`, telling it
+    /// about what was dropped before it. `Err` when over the limit; true for
+    /// the first drop since a message got through.
+    pub fn admit(
+        &mut self,
+        now: Instant,
+        count: Counts,
+        message: &mut Message,
+    ) -> Result<(), bool> {
         while self.sent.front().is_some_and(|&t| now - t >= RATE_WINDOW) {
             self.sent.pop_front();
         }
         if self.sent.len() >= RATE_LIMIT {
-            let first = self.dropped == 0;
-            self.dropped += runs;
+            let first = self.dropped.note().is_none();
+            self.dropped.runs += count.runs;
+            self.dropped.containers += count.containers;
             return Err(first);
         }
         self.sent.push_back(now);
-        let n = std::mem::take(&mut self.dropped);
-        if n > 0 {
-            let note = format!("{n} update run{} not reported (rate limit)", plural(n));
+        if let Some(note) = std::mem::take(&mut self.dropped).note() {
             message.body = clamp_body(format!("{note}\n{}", message.body));
         }
         Ok(())
@@ -277,6 +430,7 @@ mod tests {
                 title: "nas: alpine updates ran".into(),
                 body: "2 new lines\n\na\nb".into(),
                 errors: false,
+                containers: false,
             }
         );
         assert!(runs.take_due(t + secs(200), QUIET).is_empty());

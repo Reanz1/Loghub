@@ -1,5 +1,5 @@
 //! The notifier task: follows [`AppState::live`] and sends a message when an
-//! update run ends.
+//! update run ends, or when a host's container updates have gone quiet.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,33 +11,40 @@ use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::run::{Limiter, Runs, SourceName, combined};
+use super::run::{Counts, Limiter, Runs, SourceName, Updates, combined, combined_updates};
 use super::send::{Message, Sender, client};
 use super::{NotifyConfig, QUIET_SECS, is_updates_log, stored};
 use crate::crypto::secretbox::SecretBox;
 use crate::ingest::LiveEvent;
 use crate::now_ms;
 use crate::state::AppState;
-use crate::store::{self, SourceId, Store};
+use crate::store::{self, HostId, SourceId, Store};
 
-/// More runs than this ending together are reported in one message.
+/// More runs, or hosts with container updates, than this ending together are
+/// reported in one message.
 const MAX_SEPARATE: usize = 3;
 /// How long shutdown waits for sends in flight.
 const DRAIN: Duration = Duration::from_secs(3);
 
-/// Host and name of every source, and whether it is an update log.
-type Names = HashMap<SourceId, (bool, SourceName)>;
+/// Names as last read from the store.
+#[derive(Default)]
+struct Names {
+    hosts: HashMap<HostId, String>,
+    /// Host and name of every source, and whether it is an update log.
+    sources: HashMap<SourceId, (bool, SourceName)>,
+}
 
-fn source_names(store: &dyn Store) -> store::Result<Names> {
-    let mut out = HashMap::new();
+fn read_names(store: &dyn Store) -> store::Result<Names> {
+    let mut out = Names::default();
     for host in store.list_hosts()? {
+        out.hosts.insert(host.id.clone(), host.name.clone());
         for s in store.list_sources(&host.id)? {
             let updates = is_updates_log(&s.info);
             let name = SourceName {
                 host: host.name.clone(),
                 source: s.info.name,
             };
-            out.insert(s.id, (updates, name));
+            out.sources.insert(s.id, (updates, name));
         }
     }
     Ok(out)
@@ -57,6 +64,7 @@ struct Notifier {
     /// The inventory may differ from `names`.
     stale: bool,
     runs: Runs,
+    updates: Updates,
     limiter: Limiter,
     /// Quiet time as of the last firing. The shortest one until then, so the
     /// first firing comes early enough to read the real value. A lowered
@@ -69,16 +77,17 @@ impl Notifier {
         Notifier {
             store: Arc::clone(&state.store),
             secrets: Arc::clone(&state.secrets),
-            names: HashMap::new(),
+            names: Names::default(),
             stale: true,
             runs: Runs::default(),
+            updates: Updates::default(),
             limiter: Limiter::default(),
             quiet: Duration::from_secs((*QUIET_SECS.start()).into()),
         }
     }
 
     async fn reload_names(&mut self) {
-        match store::blocking(self.store.clone(), |s| source_names(s)).await {
+        match store::blocking(self.store.clone(), |s| read_names(s)).await {
             Ok(names) => {
                 self.names = names;
                 self.stale = false;
@@ -92,17 +101,19 @@ impl Notifier {
             Ok(LiveEvent::Lines { source, lines }) => {
                 // New sources are announced before their lines, so a miss
                 // with a fresh cache needs no second look.
-                if self.stale && !self.names.contains_key(&source) {
+                if self.stale && !self.names.sources.contains_key(&source) {
                     self.reload_names().await;
                 }
-                if let Some((true, name)) = self.names.get(&source) {
+                if let Some((true, name)) = self.names.sources.get(&source) {
                     self.runs
                         .push(source, name, &lines, Instant::now(), now_ms());
                 }
             }
             Ok(LiveEvent::InventoryChanged) => self.stale = true,
-            Ok(LiveEvent::Metrics { .. } | LiveEvent::ContainerUpdated { .. })
-            | Err(RecvError::Closed) => {}
+            Ok(LiveEvent::ContainerUpdated { host, update }) => {
+                self.updates.push(&host, &update, Instant::now());
+            }
+            Ok(LiveEvent::Metrics { .. }) | Err(RecvError::Closed) => {}
             Err(RecvError::Lagged(missed)) => {
                 tracing::warn!(missed, "notify: lagged");
                 self.stale = true;
@@ -111,9 +122,20 @@ impl Notifier {
         }
     }
 
-    /// Takes the runs that ended and turns them into messages. The settings
-    /// are read here, so a change applies without a restart. Runs that end
-    /// while notifications are off are dropped.
+    fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.runs.next_deadline(self.quiet),
+            self.updates.next_deadline(self.quiet),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Takes the runs and container updates that are due and turns them into
+    /// messages. The settings are read here, so a change applies without a
+    /// restart. What ends while notifications (or its kind) are off is
+    /// dropped.
     async fn fire(&mut self) -> Option<Batch> {
         let config = match store::blocking(self.store.clone(), |s| stored(s)).await {
             Ok(c) => {
@@ -126,9 +148,17 @@ impl Notifier {
                 None
             }
         };
-        let due = self.runs.take_due(Instant::now(), self.quiet);
+        let now = Instant::now();
+        let mut due = self.runs.take_due(now, self.quiet);
+        let mut updated = self.updates.take_due(now, self.quiet);
         let config = config.filter(|c| c.enabled && c.complete())?;
-        if due.is_empty() {
+        if !config.os_updates {
+            due.clear();
+        }
+        if !config.container_updates {
+            updated.clear();
+        }
+        if due.is_empty() && updated.is_empty() {
             return None;
         }
         if self.stale {
@@ -138,29 +168,56 @@ impl Notifier {
         let mut runs: Vec<_> = due
             .into_iter()
             .filter_map(|(id, mut run)| {
-                run.name = self.names.get(&id)?.1.clone();
+                run.name = self.names.sources.get(&id)?.1.clone();
                 Some(run)
             })
             .collect();
-        if runs.is_empty() {
+        // A host that is gone is not reported.
+        let mut hosts: Vec<_> = updated
+            .into_iter()
+            .filter_map(|(id, mut batch)| {
+                batch.host = self.names.hosts.get(&id)?.clone();
+                Some(batch)
+            })
+            .collect();
+        if runs.is_empty() && hosts.is_empty() {
             return None;
         }
+        hosts.sort_by(|a, b| a.host.cmp(&b.host));
         runs.sort_by(|a, b| (&a.name.host, &a.name.source).cmp(&(&b.name.host, &b.name.source)));
         let Ok(token) = config.open_token(&self.secrets) else {
             tracing::warn!("notify: stored token cannot be opened; enter it again");
             return None;
         };
-        let pending = if runs.len() > MAX_SEPARATE {
-            vec![(runs.len(), combined(&runs))]
-        } else {
-            runs.iter().map(|r| (1, r.message())).collect()
+        let run_count = |runs| Counts {
+            runs,
+            containers: 0,
         };
+        let container_count = |containers| Counts {
+            runs: 0,
+            containers,
+        };
+        let mut pending = if runs.len() > MAX_SEPARATE {
+            vec![(run_count(runs.len()), combined(&runs))]
+        } else {
+            runs.iter().map(|r| (run_count(1), r.message())).collect()
+        };
+        if hosts.len() > MAX_SEPARATE {
+            let total = hosts.iter().map(|h| h.items.len()).sum();
+            pending.push((container_count(total), combined_updates(&hosts)));
+        } else {
+            pending.extend(
+                hosts
+                    .iter()
+                    .map(|h| (container_count(h.items.len()), h.message())),
+            );
+        }
         let now = Instant::now();
         let mut messages = Vec::new();
         for (count, mut message) in pending {
             match self.limiter.admit(now, count, &mut message) {
                 Ok(()) => messages.push(message),
-                Err(true) => tracing::warn!("notify: rate limit reached; dropping update runs"),
+                Err(true) => tracing::warn!("notify: rate limit reached; dropping updates"),
                 Err(false) => {}
             }
         }
@@ -173,7 +230,7 @@ impl Notifier {
 }
 
 /// Runs until `stop` fires or the channel closes, then gives the sends in
-/// flight [`DRAIN`] to finish. Runs that have not ended yet are lost.
+/// flight [`DRAIN`] to finish. What is not due yet is lost.
 async fn run(
     mut n: Notifier,
     mut rx: broadcast::Receiver<LiveEvent>,
@@ -182,7 +239,7 @@ async fn run(
 ) {
     let mut sends = JoinSet::new();
     loop {
-        let deadline = n.runs.next_deadline(n.quiet);
+        let deadline = n.next_deadline();
         tokio::select! {
             _ = &mut stop => break,
             event = rx.recv() => {
@@ -243,8 +300,9 @@ impl NotifierHandle {
     }
 }
 
-/// Watches [`LiveEvent::Lines`] of update logs and sends one notification per
-/// run. Subscribes before returning, so events sent after the call are not
+/// Watches [`LiveEvent::Lines`] of update logs and
+/// [`LiveEvent::ContainerUpdated`], and sends one notification per run and per
+/// host's batch of container updates. Subscribes before returning, so events sent after the call are not
 /// missed. Ends when the channel closes or on
 /// [`NotifierHandle::shutdown`].
 pub fn spawn(state: &AppState) -> NotifierHandle {
@@ -259,12 +317,12 @@ mod tests {
     //! The real loop with paused time and the messages captured instead of
     //! sent: waits below take no real time.
 
-    use loghub_proto::{Level, SourceInfo, SourceKind, SourceState, Stream};
+    use loghub_proto::{ImageInfo, Level, SourceInfo, SourceKind, SourceState, Stream};
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::notify::SETTING;
-    use crate::store::{HostId, SqliteStore, StoredLine};
+    use crate::store::{ImageUpdate, SqliteStore, StoredLine};
 
     struct Rig {
         state: AppState,
@@ -343,6 +401,33 @@ mod tests {
             self.lines(source, text, Duration::ZERO);
         }
 
+        /// Reports `name` as updated on `host`; images are `(digit, version)`.
+        fn updated(&self, host: &HostId, name: &str, old: Image, new: Image) {
+            let image = |(digit, version): Image| ImageInfo {
+                reference: format!("{name}/{name}:latest"),
+                id: format!("sha256:{}", digit.to_string().repeat(64)),
+                version: version.map(Into::into),
+            };
+            self.state.publish(LiveEvent::ContainerUpdated {
+                host: host.clone(),
+                update: Arc::new(ImageUpdate {
+                    source: SourceId(1),
+                    name: name.into(),
+                    old: image(old),
+                    new: image(new),
+                }),
+            });
+        }
+
+        fn kinds(&self, os_updates: bool, container_updates: bool) {
+            let value = serde_json::json!({
+                "enabled": true, "url": "https://ntfy.example.com", "topic": "updates",
+                "quiet_secs": 10, "os_updates": os_updates,
+                "container_updates": container_updates,
+            });
+            self.state.store.set_setting(SETTING, &value).unwrap();
+        }
+
         /// Lets `secs` of paused time pass and returns what was sent.
         async fn after(&mut self, secs: u64) -> Vec<Message> {
             tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -354,6 +439,10 @@ mod tests {
             self.task.await.unwrap();
         }
     }
+
+    type Image = (char, Option<&'static str>);
+    const OLD: Image = ('a', None);
+    const NEW: Image = ('b', None);
 
     fn titles(sent: &[Message]) -> Vec<&str> {
         sent.iter().map(|m| m.title.as_str()).collect()
@@ -503,5 +592,100 @@ mod tests {
             rig.stop().await;
             assert_eq!(done.try_recv().is_ok(), finishes, "{send_secs}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hosts_container_updates_make_one_message() {
+        let mut rig = rig();
+        let host = rig.host.clone();
+        rig.updated(&host, "web", ('a', Some("1.0")), ('b', Some("1.1")));
+        assert_eq!(rig.after(9).await, []);
+        rig.updated(&host, "db", OLD, ('b', Some("16")));
+        assert_eq!(rig.after(9).await, []);
+        let sent = rig.after(2).await;
+        assert_eq!(
+            sent,
+            [Message {
+                title: "nas: 2 containers updated".into(),
+                body: "db: db/db:latest aaaaaaaaaaaa → bbbbbbbbbbbb\n\
+                       web: web/web:latest 1.0 → 1.1"
+                    .into(),
+                errors: false,
+                containers: true,
+            }]
+        );
+
+        // Updated twice before sending: from the first image to the last.
+        // An unchanged version label says nothing, so the ids do.
+        rig.updated(&host, "web", ('a', Some("1")), ('b', Some("1")));
+        rig.updated(&host, "web", ('b', Some("1")), ('c', Some("1")));
+        let sent = rig.after(11).await;
+        assert_eq!(titles(&sent), ["nas: web updated"]);
+        assert_eq!(
+            sent[0].body,
+            "web: web/web:latest aaaaaaaaaaaa → cccccccccccc"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_hosts_updating_together_make_one_message() {
+        let mut rig = rig();
+        for i in 0..4 {
+            let host = rig
+                .state
+                .store
+                .create_standalone_host(&format!("h{i}"))
+                .unwrap();
+            rig.state.publish(LiveEvent::InventoryChanged);
+            rig.updated(&host, "web", OLD, NEW);
+        }
+        let sent = rig.after(11).await;
+        assert_eq!(titles(&sent), ["4 containers updated"]);
+        assert!(sent[0].body.starts_with("h0: web: web/web:latest "));
+        assert_eq!(sent[0].body.lines().count(), 4);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_kind_has_its_own_switch() {
+        let mut rig = rig();
+        let id = rig.source("alpine", "alpine updates");
+        let host = rig.host.clone();
+        for (os, containers, want) in [
+            (true, false, vec!["nas: alpine updates ran"]),
+            (false, true, vec!["nas: web updated"]),
+            (false, false, vec![]),
+        ] {
+            rig.kinds(os, containers);
+            rig.line(id, "x");
+            rig.updated(&host, "web", OLD, NEW);
+            assert_eq!(titles(&rig.after(11).await), want, "{os} {containers}");
+        }
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_updates_share_the_rate_limit() {
+        let mut rig = rig();
+        let id = rig.source("alpine", "alpine updates");
+        let host = rig.host.clone();
+        let mut sent = Vec::new();
+        for _ in 0..10 {
+            rig.line(id, "x");
+            sent.extend(rig.after(11).await);
+        }
+        rig.updated(&host, "web", OLD, NEW);
+        rig.updated(&host, "db", OLD, NEW);
+        sent.extend(rig.after(11).await);
+        assert_eq!(sent.len(), 10);
+        rig.after(600).await;
+        rig.updated(&host, "web", OLD, NEW);
+        assert_eq!(
+            rig.after(11).await[0].body,
+            "2 container updates not reported (rate limit)\n\
+             web: web/web:latest aaaaaaaaaaaa → bbbbbbbbbbbb"
+        );
+        rig.stop().await;
     }
 }

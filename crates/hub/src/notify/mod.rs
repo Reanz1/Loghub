@@ -1,5 +1,5 @@
 //! Push notifications to the owner's ntfy or Gotify server: one message per
-//! OS update run on any host.
+//! OS update run, and one per batch of container image updates, on any host.
 //!
 //! The notifier follows [`AppState::live`], so it only ever sees line text as
 //! stored, that is already masked. The server token is sealed at rest and is
@@ -66,6 +66,10 @@ pub struct Input {
     pub topic: String,
     pub fingerprint: Option<String>,
     pub quiet_secs: u32,
+    /// Send a message for OS update runs.
+    pub os_updates: bool,
+    /// Send a message for container image updates.
+    pub container_updates: bool,
 }
 
 impl Default for Input {
@@ -77,6 +81,8 @@ impl Default for Input {
             topic: String::new(),
             fingerprint: None,
             quiet_secs: 60,
+            os_updates: true,
+            container_updates: true,
         }
     }
 }
@@ -101,6 +107,8 @@ pub struct NotifyConfig {
     pub fingerprint: Option<Fingerprint>,
     /// Silence that ends an update run.
     pub quiet_secs: u32,
+    pub os_updates: bool,
+    pub container_updates: bool,
 }
 
 impl Default for NotifyConfig {
@@ -114,6 +122,8 @@ impl Default for NotifyConfig {
             token_sealed: None,
             fingerprint: None,
             quiet_secs: i.quiet_secs,
+            os_updates: i.os_updates,
+            container_updates: i.container_updates,
         }
     }
 }
@@ -262,6 +272,8 @@ pub fn update(
         token_sealed,
         fingerprint,
         quiet_secs: input.quiet_secs,
+        os_updates: input.os_updates,
+        container_updates: input.container_updates,
     })
 }
 
@@ -462,6 +474,7 @@ mod tests {
         let c: NotifyConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(c, NotifyConfig::default());
         assert!(!c.enabled);
+        assert!(c.os_updates && c.container_updates);
         assert_eq!((c.service, c.quiet_secs), (Service::Ntfy, 60));
     }
 }

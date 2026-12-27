@@ -110,6 +110,7 @@ fn message(errors: bool) -> Message {
         title: "nas: alpine updates ran".into(),
         body: "2 new lines\n\na\nb".into(),
         errors,
+        containers: false,
     }
 }
 
@@ -283,6 +284,7 @@ async fn defaults_and_auth() {
         json!({
             "enabled": false, "service": "ntfy", "url": "", "topic": "",
             "token_set": false, "fingerprint": null, "quiet_secs": 60,
+            "os_updates": true, "container_updates": true,
         })
     );
 
