@@ -15,7 +15,7 @@ export function startGuard(session: Session): () => void {
       if (s === 'loading' || s === 'unreachable') return;
       if (s === 'setup' && p !== '/setup') navigate('/setup', true);
       else if (s === 'anonymous' && p !== '/login') navigate('/login', true);
-      else if (s === 'authed' && (p === '/login' || p === '/setup')) navigate('/', true);
+      else if ((s === 'authed' || s === 'password_change') && (p === '/login' || p === '/setup')) navigate('/', true);
     });
 
     // Live data and appearance only while signed in.

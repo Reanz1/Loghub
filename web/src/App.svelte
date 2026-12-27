@@ -6,6 +6,7 @@
   import { appearance } from './lib/stores/appearance.svelte';
   import Setup from './views/Setup.svelte';
   import Login from './views/Login.svelte';
+  import ChoosePassword from './views/ChoosePassword.svelte';
   import Shell from './views/Shell.svelte';
 
   onMount(() => {
@@ -24,6 +25,8 @@
     <Setup />
   {:else if session.status === 'anonymous'}
     <Login />
+  {:else if session.status === 'password_change'}
+    <ChoosePassword />
   {:else}
     <Shell />
   {/if}

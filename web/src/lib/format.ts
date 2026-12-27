@@ -32,6 +32,8 @@ export function errorText(code: string): string {
     password_too_long: 'Password is too long (max 1024 bytes).',
     invalid_username: 'Username must be 1 to 64 characters.',
     invalid_credentials: 'Wrong username or password.',
+    wrong_password: 'The current password is wrong.',
+    password_change_required: 'Choose a new password first. Reload the page.',
     rate_limited: 'Too many attempts.',
     bad_url: 'URL must be a valid https:// address.',
     bad_token_id: 'Token ID must look like user@realm!name.',

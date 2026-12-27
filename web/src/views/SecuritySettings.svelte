@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { apiFetch, postJson } from '../lib/api';
   import type { Strength } from '../lib/types';
+  import ChangePasswordForm from '../components/ChangePasswordForm.svelte';
 
   const options: { value: Strength; label: string; help: string }[] = [
     { value: 'auto', label: 'Auto', help: 'Recommended. Picks AES-256 on CPUs with AES hardware support, otherwise ChaCha20.' },
@@ -39,7 +40,7 @@
 
 <div class="page">
 <h1>Security</h1>
-<p class="page-lede">How collectors encrypt their link to the hub.</p>
+<p class="page-lede">Your password, and how collectors encrypt their link to the hub.</p>
 <form class="paper" onsubmit={save}>
   <fieldset>
     <legend>Encryption strength</legend>
@@ -57,4 +58,7 @@
   <p><button type="submit" class="btn btn-primary">Save</button></p>
   {#if msg}<p role={failed ? 'alert' : 'status'} class:error={failed}>{msg}</p>{/if}
 </form>
+<ChangePasswordForm class="paper" needsCurrent submitLabel="Change password">
+  <h2>Change password</h2>
+</ChangePasswordForm>
 </div>
