@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import SecretInput from '../components/SecretInput.svelte';
   import { apiFetch, postJson } from '../lib/api';
   import { apiErrorText } from '../lib/format';
   import type { NotificationSettings, NotifyService } from '../lib/types';
@@ -134,15 +135,7 @@
     <input id="nt-topic" type="text" bind:value={topic} maxlength="64" autocomplete="off" />
   {/if}
   <label for="nt-token">{service === 'ntfy' ? 'Access token (optional)' : 'Application token'}</label>
-  <input
-    id="nt-token"
-    type="password"
-    bind:value={token}
-    autocomplete="new-password"
-    data-1p-ignore
-    data-lpignore="true"
-    disabled={clearToken}
-  />
+  <SecretInput id="nt-token" bind:value={token} disabled={clearToken} />
   {#if tokenSet}
     <p class="muted">A token is saved. Leave blank to keep it.</p>
     <label class="check">

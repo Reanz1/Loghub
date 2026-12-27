@@ -6,6 +6,7 @@
   import { dashboard } from '../lib/stores/dashboard.svelte';
   import type { CollectorRow, Host, ProxmoxDisconnectResult, ProxmoxSettings, ProxmoxStatus, ProxmoxTestResult } from '../lib/types';
   import AddCollectorDialog from './AddCollectorDialog.svelte';
+  import SecretInput from '../components/SecretInput.svelte';
 
   // Proxmox form. The stored secret is never shown or prefilled.
   let baseUrl = $state('');
@@ -277,7 +278,7 @@
     <label for="pm-token">Token ID</label>
     <input id="pm-token" type="text" bind:value={tokenId} placeholder="user@realm!name" autocomplete="off" required />
     <label for="pm-secret">Token secret</label>
-    <input id="pm-secret" type="password" bind:value={tokenSecret} autocomplete="off" />
+    <SecretInput id="pm-secret" bind:value={tokenSecret} />
     {#if secretSet}<p class="muted">A token secret is saved. Leave blank to keep it.</p>{/if}
     <label for="pm-fp">Pinned certificate fingerprint</label>
     <input id="pm-fp" type="text" bind:value={fingerprint} autocomplete="off" />
