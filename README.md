@@ -37,7 +37,12 @@ Working now:
   A run ends, and a host's container updates are sent, after a quiet time
   (60 s by default) or after 15 minutes. More than three runs, or three hosts,
   ending together share one message, and at most ten messages go out per ten
-  minutes.
+  minutes. A container update still waiting to be sent survives a hub restart
+  (for up to an hour), so updating the hub itself is reported too. Per host, at
+  most 50 container updates are listed per 15 minutes and the rest only
+  counted; a container changing again within a minute is not a new update.
+  Switching a host between Docker and Podman can report same-named containers
+  as updated once.
 - Papercraft and Minimal looks.
 
 Not in phase 1 yet: journal and file logs, log search, alerts, integrations
