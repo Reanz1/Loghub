@@ -19,11 +19,12 @@ use loghub_hub::ingest::LiveEvent;
 use loghub_hub::state::AppState;
 use loghub_hub::store::{self, CollectorId, HostId, SourceId, SqliteStore, Store, StoredLine};
 use loghub_proto::{
-    CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, Level, LogLine,
-    PROTOCOL_VERSION, SourceInfo, SourceState,
+    CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, ImageInfo, Level,
+    LogLine, PROTOCOL_VERSION, SourceInfo, SourceState,
 };
 use loghub_tls::{Fingerprint, Strength};
 use serde_json::{Value, json};
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -588,6 +589,7 @@ async fn lines_metrics_and_inventory_published() {
                 LiveEvent::InventoryChanged => inv = true,
                 LiveEvent::Lines { source, lines: l } => lines = Some((source, l)),
                 ev @ LiveEvent::Metrics { .. } => metrics = Some(ev),
+                ev @ LiveEvent::ContainerUpdated { .. } => panic!("unexpected {ev:?}"),
             }
         }
     })
@@ -1671,4 +1673,121 @@ async fn hub_restart_loses_no_buffered_lines_and_duplicates_none() {
     assert_eq!(outbox.lock().unwrap().dropped(), 0);
     collector.abort();
     handle2.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Container updates
+
+/// Sends `sources`, then a marker line, and returns the overflow count of
+/// each update event the frame published.
+async fn report(ws: &mut Ws, rx: &mut Receiver<LiveEvent>, sources: Vec<SourceInfo>) -> Vec<usize> {
+    send(ws, &CollectorMsg::Sources { sources }).await;
+    send(
+        ws,
+        &CollectorMsg::Logs {
+            lines: vec![line("docker:marker", "done")],
+        },
+    )
+    .await;
+    let mut events = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match rx.recv().await.unwrap() {
+                LiveEvent::ContainerUpdated { overflow, .. } => events.push(overflow),
+                LiveEvent::Lines { .. } => return,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    events
+}
+
+/// The pending updates as `name from to`.
+fn pending(hub: &Hub) -> Vec<String> {
+    hub.store()
+        .pending_updates(None)
+        .unwrap()
+        .into_iter()
+        .map(|u| format!("{} {} {}", u.name, u.from.id, u.to.id))
+        .collect()
+}
+
+fn container(name: &str, id: &str) -> SourceInfo {
+    SourceInfo {
+        image: Some(ImageInfo {
+            reference: "nginx:latest".into(),
+            id: id.into(),
+            version: None,
+        }),
+        ..source(&format!("docker:{name}"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_image_publishes_one_update_even_across_a_reconnect() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut rx = hub.state.live.subscribe();
+    let web = |id: &str| container("web", id);
+    let marker = source("docker:marker");
+
+    let mut ws = raw_session(&hub, &e.token).await;
+    let list = vec![web("sha256:a"), marker.clone()];
+    assert!(report(&mut ws, &mut rx, list.clone()).await.is_empty());
+    assert!(report(&mut ws, &mut rx, list).await.is_empty());
+    // Removed, then recreated under the same name after a reconnect.
+    assert!(
+        report(&mut ws, &mut rx, vec![marker.clone()])
+            .await
+            .is_empty()
+    );
+    drop(ws);
+    let mut ws = raw_session(&hub, &e.token).await;
+    let list = vec![web("sha256:b\n\u{202e}"), marker];
+    assert_eq!(report(&mut ws, &mut rx, list.clone()).await, [0]);
+    assert_eq!(pending(&hub), ["web sha256:a sha256:b"]);
+    assert!(report(&mut ws, &mut rx, list).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_makes_one_event_with_one_update_per_key() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut rx = hub.state.live.subscribe();
+    let mut ws = raw_session(&hub, &e.token).await;
+    let first = vec![
+        container("web", "a"),
+        container("db", "a"),
+        source("docker:marker"),
+    ];
+    assert!(report(&mut ws, &mut rx, first).await.is_empty());
+
+    // Duplicates: only the last of each key counts.
+    let mut frame: Vec<_> = (0..500)
+        .map(|i| container("web", &format!("x{i}")))
+        .collect();
+    frame.push(container("db", "b"));
+    frame.push(container("web", "b"));
+    frame.push(source("docker:marker"));
+    assert_eq!(report(&mut ws, &mut rx, frame).await, [0]);
+    assert_eq!(pending(&hub), ["db a b", "web a b"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_per_host_are_limited() {
+    let hub = start_hub().await;
+    let e = hub.enrol().await;
+    let mut rx = hub.state.live.subscribe();
+    let mut ws = raw_session(&hub, &e.token).await;
+    let frame = |id: &str| {
+        let mut list: Vec<_> = (0..55).map(|i| container(&format!("c{i}"), id)).collect();
+        list.push(source("docker:marker"));
+        list
+    };
+    assert!(report(&mut ws, &mut rx, frame("a")).await.is_empty());
+    let events = report(&mut ws, &mut rx, frame("b")).await;
+    assert_eq!(events, [5]);
+    assert_eq!(pending(&hub).len(), 50);
 }

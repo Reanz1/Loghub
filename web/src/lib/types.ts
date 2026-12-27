@@ -113,6 +113,8 @@ export interface NotificationSettings {
   token_set: boolean;
   fingerprint: string | null;
   quiet_secs: number;
+  os_updates: boolean;
+  container_updates: boolean;
 }
 export interface ProxmoxDisconnectResult {
   hosts_removed: number;

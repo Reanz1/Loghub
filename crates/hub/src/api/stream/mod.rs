@@ -365,6 +365,8 @@ impl Conn {
                     }),
                 ))
             }
+            // The notifier's; browsers see the inventory event.
+            LiveEvent::ContainerUpdated { .. } => None,
             LiveEvent::InventoryChanged => {
                 self.mark_dirty();
                 self.wanted

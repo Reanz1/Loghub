@@ -310,6 +310,7 @@ pub fn source(key: &str, stack: Option<&str>) -> SourceInfo {
         logs_available: true,
         unavailable_reason: None,
         state: SourceState::Running,
+        image: None,
     }
 }
 

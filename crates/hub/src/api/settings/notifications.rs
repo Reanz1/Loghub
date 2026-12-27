@@ -43,6 +43,8 @@ fn view(c: &NotifyConfig) -> serde_json::Value {
         "token_set": c.token_sealed.is_some(),
         "fingerprint": c.fingerprint.map(|f| f.to_string()),
         "quiet_secs": c.quiet_secs,
+        "os_updates": c.os_updates,
+        "container_updates": c.container_updates,
     })
 }
 
@@ -98,6 +100,7 @@ async fn test_notifications(State(st): State<AppState>) -> Result<Response, Resp
         title: "Loghub test".into(),
         body: "Notifications from Loghub work.".into(),
         errors: false,
+        containers: false,
     };
     match Sender::new(&cfg, token)
         .single_attempt()

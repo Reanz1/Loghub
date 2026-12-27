@@ -23,6 +23,8 @@ pub struct Message {
     pub body: String,
     /// Raises the priority.
     pub errors: bool,
+    /// About container images; only picks the ntfy tag.
+    pub containers: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -153,7 +155,11 @@ impl Sender {
                     "title": m.title,
                     "message": m.body,
                     "priority": if m.errors { 4 } else { 3 },
-                    "tags": [if m.errors { "warning" } else { "package" }],
+                    "tags": [match (m.errors, m.containers) {
+                        (true, _) => "warning",
+                        (false, true) => "whale",
+                        (false, false) => "package",
+                    }],
                 }));
                 if let Some(token) = &self.token {
                     let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;

@@ -110,6 +110,7 @@ fn message(errors: bool) -> Message {
         title: "nas: alpine updates ran".into(),
         body: "2 new lines\n\na\nb".into(),
         errors,
+        containers: false,
     }
 }
 
@@ -148,6 +149,15 @@ async fn ntfy_request_shape() {
     assert_eq!(body["priority"], 3);
     assert_eq!(body["tags"], json!(["package"]));
     assert_eq!(got[1].header("authorization"), None);
+
+    let update = Message {
+        containers: true,
+        ..message(false)
+    };
+    Sender::new(&cfg, None).send(&update).await.unwrap();
+    let body: Value = serde_json::from_str(&server.got()[2].body).unwrap();
+    assert_eq!(body["priority"], 3);
+    assert_eq!(body["tags"], json!(["whale"]));
 }
 
 #[tokio::test]
@@ -283,6 +293,7 @@ async fn defaults_and_auth() {
         json!({
             "enabled": false, "service": "ntfy", "url": "", "topic": "",
             "token_set": false, "fingerprint": null, "quiet_secs": 60,
+            "os_updates": true, "container_updates": true,
         })
     );
 
@@ -407,6 +418,7 @@ fn file_source(key: &str, name: &str) -> SourceInfo {
         logs_available: true,
         unavailable_reason: None,
         state: SourceState::Running,
+        image: None,
     }
 }
 

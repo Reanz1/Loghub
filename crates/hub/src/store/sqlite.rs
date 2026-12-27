@@ -8,15 +8,17 @@ use std::sync::{Mutex, MutexGuard};
 use crate::auth::scope::Scope;
 use crate::now_ms;
 use loghub_proto::{
-    ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
+    ContainerMetrics, HostMetrics, ImageInfo, Level, LogLine, SourceInfo, SourceKind, SourceState,
+    Stream,
 };
 use loghub_tls::Fingerprint;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
-    AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostDetach, HostId, HostRow,
-    HostSample, LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxDisconnect, ProxmoxGuest,
-    Result, SessionRow, SourceId, SourceRow, SourceSample, Store, StoreError, StoredLine,
+    AdminRow, ApiTokenRow, CollectorId, CollectorRow, Detect, GuestKind, HostDetach, HostId,
+    HostRow, HostSample, IMAGE_SETTLE_MS, ImageUpdate, LatestMetrics, LogQuery, Origin,
+    PendingUpdate, PerOrigin, ProxmoxDisconnect, ProxmoxGuest, Result, SessionRow, SourceId,
+    SourceRow, SourceSample, Store, StoreError, StoredLine, Upserted,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
@@ -26,6 +28,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_api_tokens.sql"),
     include_str!("migrations/004_collector_link.sql"),
     include_str!("migrations/005_session_must_change.sql"),
+    include_str!("migrations/006_source_image.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -157,6 +160,105 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(sql)?;
         tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
         tx.commit()?;
+    }
+    Ok(())
+}
+
+/// The stored image columns; `None` without an id.
+fn image_row(
+    reference: Option<String>,
+    id: Option<String>,
+    version: Option<String>,
+) -> Option<ImageInfo> {
+    let id = id?;
+    Some(ImageInfo {
+        reference: reference.unwrap_or_else(|| id.clone()),
+        id,
+        version,
+    })
+}
+
+/// Stores the image a source was reported with. The `notified_*` columns
+/// keep the image the next message starts from.
+fn record_image(
+    conn: &Connection,
+    source: SourceId,
+    name: &str,
+    new: &ImageInfo,
+    detect: &Detect<'_>,
+    out: &mut Upserted,
+) -> Result<()> {
+    let (old, notified, changed): (Option<ImageInfo>, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT image_ref, image_id, image_version, notified_image_id, image_changed_ms
+             FROM sources WHERE id = ?1",
+            params![source.0],
+            |r| {
+                Ok((
+                    image_row(r.get(0)?, r.get(1)?, r.get(2)?),
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )?;
+    let same = old.as_ref().is_some_and(|old| old.id == new.id);
+    let version = match &old {
+        // A failed label lookup must not erase a known version.
+        Some(old) if same => new.version.clone().or_else(|| old.version.clone()),
+        _ => new.version.clone(),
+    };
+    if same
+        && old
+            .as_ref()
+            .is_some_and(|o| o.reference == new.reference && o.version == version)
+    {
+        return Ok(());
+    }
+    let pending = old
+        .as_ref()
+        .is_some_and(|old| notified.as_deref() != Some(&old.id));
+    // Nothing to report on first sight or for the same image.
+    let changed_now = old.is_some() && !same;
+    let recent =
+        changed.is_some_and(|at| (0..IMAGE_SETTLE_MS).contains(&detect.now_ms.saturating_sub(at)));
+    let over = out.spent >= detect.budget;
+    let absorbed = changed_now && !pending && (recent || over);
+    // Whether the next message starts from this very image.
+    let settle = old.is_none() || absorbed || notified.as_deref() == Some(new.id.as_str());
+    conn.execute(
+        "UPDATE sources SET image_ref = ?2, image_id = ?3, image_version = ?4,
+           image_changed_ms = COALESCE(?5, image_changed_ms),
+           notified_image_ref = CASE WHEN ?6 THEN ?2 ELSE notified_image_ref END,
+           notified_image_id = CASE WHEN ?6 THEN ?3 ELSE notified_image_id END,
+           notified_image_version = CASE WHEN ?6 THEN ?4 ELSE notified_image_version END
+         WHERE id = ?1",
+        params![
+            source.0,
+            new.reference,
+            new.id,
+            version,
+            changed_now.then_some(detect.now_ms),
+            settle
+        ],
+    )?;
+    match old {
+        // Every change is charged, or a source kept pending could change for
+        // free. A quick or over-budget one is stored but not announced, so it
+        // does not restart the quiet time.
+        Some(old) if changed_now && !absorbed => {
+            if !over {
+                out.spent += 1;
+                if !recent {
+                    out.updates.push(ImageUpdate {
+                        source,
+                        name: name.to_owned(),
+                        old,
+                        new: new.clone(),
+                    });
+                }
+            }
+        }
+        _ => out.overflow += usize::from(absorbed && !recent),
     }
     Ok(())
 }
@@ -341,6 +443,7 @@ fn collector_row(r: &Row<'_>) -> rusqlite::Result<CollectorRow> {
 }
 
 struct RawSource {
+    image: Option<ImageInfo>,
     id: i64,
     key: String,
     name: String,
@@ -635,14 +738,18 @@ impl Store for SqliteStore {
         require_row(n)
     }
 
-    fn upsert_sources(
+    fn upsert_sources_detect(
         &self,
         host: &HostId,
         sources: &[SourceInfo],
-    ) -> Result<Vec<(String, SourceId)>> {
+        detect: &Detect<'_>,
+    ) -> Result<Upserted> {
         let mut conn = self.conn();
+        if !(detect.current)() {
+            return Ok(Upserted::default());
+        }
         let tx = conn.transaction()?;
-        let mut out = Vec::with_capacity(sources.len());
+        let mut out = Upserted::default();
         for s in sources {
             let id: i64 = tx.query_row(
                 "INSERT INTO sources (host_id, key, name, kind, stack, logs_available, unavailable_reason, state)
@@ -665,10 +772,69 @@ impl Store for SqliteStore {
                 |r| r.get(0),
             )
             .map_err(map_fk)?;
-            out.push((s.key.clone(), SourceId(id)));
+            let id = SourceId(id);
+            out.ids.push((s.key.clone(), id));
+            if let Some(new) = &s.image {
+                record_image(&tx, id, &s.name, new, detect, &mut out)?;
+            }
         }
         tx.commit()?;
         Ok(out)
+    }
+
+    fn pending_updates(&self, host: Option<&HostId>) -> Result<Vec<PendingUpdate>> {
+        let conn = self.conn();
+        // Naming the host lets the partial index `sources_pending` find it.
+        let of_host = if host.is_some() {
+            "AND s.host_id = ?1"
+        } else {
+            ""
+        };
+        let mut st = conn.prepare(&format!(
+            "SELECT s.host_id, h.name, s.id, s.name,
+                    s.notified_image_ref, s.notified_image_id, s.notified_image_version,
+                    s.image_ref, s.image_id, s.image_version, s.image_changed_ms
+             FROM sources s JOIN hosts h ON h.id = s.host_id
+             WHERE s.image_id <> s.notified_image_id {of_host}
+             ORDER BY s.name, s.id"
+        ))?;
+        let rows = st
+            .query_map(
+                rusqlite::params_from_iter(host.map(|h| h.0.as_str())),
+                |r| {
+                    let from = image_row(r.get(4)?, r.get(5)?, r.get(6)?);
+                    let to = image_row(r.get(7)?, r.get(8)?, r.get(9)?);
+                    let changed: Option<i64> = r.get(10)?;
+                    Ok(match (from, to) {
+                        (Some(from), Some(to)) => Some(PendingUpdate {
+                            host: HostId(r.get(0)?),
+                            host_name: r.get(1)?,
+                            source: SourceId(r.get(2)?),
+                            name: r.get(3)?,
+                            from,
+                            to,
+                            changed_ms: changed.unwrap_or(0),
+                        }),
+                        _ => None,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    fn mark_notified(&self, images: &[(SourceId, ImageInfo)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (source, image) in images {
+            tx.execute(
+                "UPDATE sources SET notified_image_ref = ?2, notified_image_id = ?3,
+                   notified_image_version = ?4 WHERE id = ?1",
+                params![source.0, image.reference, image.id, image.version],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn source_exists(&self, id: SourceId) -> Result<bool> {
@@ -682,7 +848,8 @@ impl Store for SqliteStore {
     fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT id, key, name, kind, stack, logs_available, unavailable_reason, state
+            "SELECT id, key, name, kind, stack, logs_available, unavailable_reason, state,
+                    image_ref, image_id, image_version
              FROM sources WHERE host_id = ?1 ORDER BY id",
         )?;
         let raw: Vec<RawSource> = st
@@ -696,6 +863,7 @@ impl Store for SqliteStore {
                     logs_available: r.get(5)?,
                     unavailable_reason: r.get(6)?,
                     state: r.get(7)?,
+                    image: image_row(r.get(8)?, r.get(9)?, r.get(10)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -711,6 +879,7 @@ impl Store for SqliteStore {
                         logs_available: r.logs_available,
                         unavailable_reason: r.unavailable_reason,
                         state: enum_from::<SourceState>(r.state)?,
+                        image: r.image,
                     },
                 })
             })

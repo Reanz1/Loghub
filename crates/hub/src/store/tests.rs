@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use loghub_proto::{
-    ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
+    ContainerMetrics, HostMetrics, ImageInfo, Level, LogLine, SourceInfo, SourceKind, SourceState,
+    Stream,
 };
 
 use super::sqlite;
@@ -18,6 +19,7 @@ fn src(key: &str, name: &str) -> SourceInfo {
         logs_available: true,
         unavailable_reason: None,
         state: SourceState::Running,
+        image: None,
     }
 }
 
@@ -59,11 +61,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 5);
+        assert_eq!(s.user_version().unwrap(), 6);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 5);
+        assert_eq!(s.user_version().unwrap(), 6);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -701,7 +703,7 @@ fn fp(b: u8) -> loghub_tls::Fingerprint {
 #[test]
 fn migration_4_adds_link_columns() {
     let s = SqliteStore::memory().unwrap();
-    assert_eq!(s.user_version().unwrap(), 5);
+    assert_eq!(s.user_version().unwrap(), 6);
     let h = s.create_standalone_host("h").unwrap();
     s.create_collector(&h, &[1u8; 32]).unwrap();
     let row = &s.list_collectors().unwrap()[0];
@@ -807,4 +809,160 @@ fn a_newer_database_is_refused_with_advice() {
     assert!(e.contains("upgraded by a newer Loghub (schema 99"), "{e}");
     assert!(e.contains("restore a backup"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn with_image(id: &str, version: Option<&str>) -> SourceInfo {
+    SourceInfo {
+        image: Some(ImageInfo {
+            reference: "nginx:latest".into(),
+            id: id.into(),
+            version: version.map(Into::into),
+        }),
+        ..src("docker:web", "web")
+    }
+}
+
+#[test]
+fn a_changed_image_id_is_one_update() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let put = |i: SourceInfo| detect(&s, &h, i, 0).updates;
+
+    // First sight, also of a source that had no image before.
+    assert_eq!(put(src("docker:web", "web")), []);
+    assert_eq!(put(with_image("sha256:a", Some("1"))), []);
+    assert_eq!(put(with_image("sha256:a", Some("1"))), []);
+    // An old collector, or a failed label lookup, erases nothing.
+    assert_eq!(put(src("docker:web", "web")), []);
+    assert_eq!(put(with_image("sha256:a", None)), []);
+    let stored = s.list_sources(&h).unwrap()[0].info.image.clone();
+    assert_eq!(stored, with_image("sha256:a", Some("1")).image);
+
+    let updates = put(with_image("sha256:b", None));
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].name, "web");
+    assert_eq!(
+        updates[0].old,
+        with_image("sha256:a", Some("1")).image.unwrap()
+    );
+    assert_eq!(updates[0].new, with_image("sha256:b", None).image.unwrap());
+    assert_eq!(put(with_image("sha256:b", None)), []);
+}
+
+#[test]
+fn an_update_is_seen_after_a_restart_and_a_recreate() {
+    let dir = std::env::temp_dir().join(format!("loghub-image-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("loghub.db");
+    let h = {
+        let s = SqliteStore::open(&db).unwrap();
+        let h = s.create_standalone_host("h").unwrap();
+        s.upsert_sources(&h, &[with_image("sha256:a", None)])
+            .unwrap();
+        h
+    };
+    let s = SqliteStore::open(&db).unwrap();
+    // The container is gone for a moment, then back under the same name.
+    s.upsert_sources(&h, &[]).unwrap();
+    let updates = detect(&s, &h, with_image("sha256:b", None), 0).updates;
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].old.id, "sha256:a");
+    let pending = s.pending_updates(None).unwrap();
+    assert_eq!(
+        (pending[0].from.id.as_str(), pending[0].to.id.as_str()),
+        ("sha256:a", "sha256:b")
+    );
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn detect(s: &SqliteStore, h: &HostId, info: SourceInfo, now_ms: i64) -> Upserted {
+    let detect = Detect {
+        now_ms,
+        ..Detect::default()
+    };
+    s.upsert_sources_detect(h, &[info], &detect).unwrap()
+}
+
+#[test]
+fn a_quick_change_is_not_a_new_update() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let put = |id: &str, at| detect(&s, &h, with_image(id, None), at);
+    let pending = || {
+        s.pending_updates(Some(&h))
+            .unwrap()
+            .into_iter()
+            .map(|p| format!("{} {}", p.from.id, p.to.id))
+            .collect::<Vec<_>>()
+    };
+    put("a", 0);
+    assert_eq!(put("b", 1_000).spent, 1);
+    // Still pending: a quick change is charged but not announced, and keeps
+    // the first `from`.
+    let got = put("c", 2_000);
+    assert_eq!((got.spent, got.updates.len()), (1, 0));
+    assert_eq!(pending(), ["a c"]);
+    let sent = s.pending_updates(None).unwrap().remove(0);
+    s.mark_notified(&[(sent.source, sent.to)]).unwrap();
+    assert!(pending().is_empty());
+    // Just reported and changing again at once: ignored.
+    let got = put("d", 3_000);
+    assert_eq!((got.updates.len(), got.overflow), (0, 0));
+    assert!(pending().is_empty());
+    assert_eq!(put("e", 3_000 + IMAGE_SETTLE_MS).updates.len(), 1);
+    assert_eq!(pending(), ["d e"]);
+}
+
+#[test]
+fn changes_over_the_budget_and_outdated_lists_are_not_pending() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    detect(&s, &h, with_image("a", None), 0);
+    let outdated = Detect {
+        current: &|| false,
+        ..Detect::default()
+    };
+    let got = s
+        .upsert_sources_detect(&h, &[with_image("b", None)], &outdated)
+        .unwrap();
+    assert_eq!(got, Upserted::default());
+    assert_eq!(
+        s.list_sources(&h).unwrap()[0].info.image,
+        with_image("a", None).image
+    );
+
+    let spent = Detect {
+        budget: 0,
+        ..Detect::default()
+    };
+    let got = s
+        .upsert_sources_detect(&h, &[with_image("b", None)], &spent)
+        .unwrap();
+    assert_eq!((got.updates.len(), got.overflow), (0, 1));
+    assert!(s.pending_updates(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_pending_source_cannot_change_for_free() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let put = |id: &str, n: i64, budget| {
+        let detect = Detect {
+            now_ms: n * IMAGE_SETTLE_MS,
+            budget,
+            ..Detect::default()
+        };
+        s.upsert_sources_detect(&h, &[with_image(id, None)], &detect)
+            .unwrap()
+    };
+    put("a", 0, 9);
+    assert_eq!(put("b", 1, 9).spent, 1);
+    let again = put("c", 2, 9);
+    assert_eq!((again.spent, again.updates.len()), (1, 1));
+    // Out of budget: still the latest image, but nothing to announce.
+    let over = put("d", 3, 0);
+    assert_eq!((over.spent, over.updates.len(), over.overflow), (0, 0, 0));
+    assert_eq!(s.pending_updates(Some(&h)).unwrap()[0].to.id, "d");
 }

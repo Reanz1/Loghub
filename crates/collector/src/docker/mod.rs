@@ -27,6 +27,7 @@
 //!   two ticks with no event is only read again at its next start or `die`.
 //!   Docker's events are reliable, so `start`/`die` trigger a re-read there.
 
+mod image;
 mod logs;
 mod metrics;
 
@@ -222,6 +223,8 @@ struct Session {
     positions: Arc<Mutex<Positions>>,
     reports: Reports,
     containers: HashMap<String, Tracked>,
+    /// Version label per image id.
+    versions: image::Versions,
     /// Previous CPU sample per container id.
     prev_cpu: HashMap<String, CpuSample>,
     sent: Option<Vec<SourceInfo>>,
@@ -246,6 +249,7 @@ async fn session(
         positions: positions.clone(),
         reports,
         containers: HashMap::new(),
+        versions: image::Versions::default(),
         prev_cpu: HashMap::new(),
         lifecycle: HashSet::new(),
         sent: None,
@@ -309,8 +313,18 @@ impl Session {
             .await
             .map_err(lost)?;
         let mut seen = HashSet::new();
-        for (id, info) in list.iter().filter_map(summary_info) {
+        for (id, mut info) in list.iter().filter_map(summary_info) {
             seen.insert(info.key.clone());
+            if let Some(image) = &mut info.image {
+                let docker = &self.docker;
+                let image_id = image.id.clone();
+                image.version = self
+                    .versions
+                    .get(&image.id, || async move {
+                        docker.inspect_image(&image_id).await
+                    })
+                    .await;
+            }
             let t = self
                 .containers
                 .entry(info.key.clone())
@@ -327,6 +341,7 @@ impl Session {
             t.info.name = info.name;
             t.info.stack = info.stack;
             t.info.state = info.state;
+            t.info.image = info.image;
             if t.should_attach(t.reread_pending, Instant::now()) {
                 t.logs = Some(logs::spawn(
                     &self.docker,
@@ -344,6 +359,12 @@ impl Session {
         self.containers.retain(|key, _| seen.contains(key));
         let ids: HashSet<&String> = self.containers.values().map(|t| &t.id).collect();
         self.prev_cpu.retain(|id, _| ids.contains(id));
+        let images: HashSet<&str> = self
+            .containers
+            .values()
+            .filter_map(|t| Some(t.info.image.as_ref()?.id.as_str()))
+            .collect();
+        self.versions.retain(&images);
         self.send_sources().await
     }
 
@@ -448,6 +469,7 @@ fn summary_info(c: &ContainerSummary) -> Option<(String, SourceInfo)> {
         logs_available: true,
         unavailable_reason: None,
         state,
+        image: image::summary_image(c),
     };
     Some((id, info))
 }
@@ -465,6 +487,7 @@ mod tests {
             logs_available,
             unavailable_reason: None,
             state,
+            image: None,
         }
     }
 

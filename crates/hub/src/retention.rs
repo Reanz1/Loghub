@@ -71,6 +71,7 @@ mod tests {
             logs_available: true,
             unavailable_reason: None,
             state: SourceState::Running,
+            image: None,
         };
         let sid = s.upsert_sources(&h, &[src]).unwrap()[0].1;
         let now = 100 * DAY_MS;

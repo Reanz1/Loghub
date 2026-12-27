@@ -8,21 +8,24 @@
 //! (Hello, Welcome, close) therefore never kicks the running collector, while
 //! a restarted collector replaces its stale predecessor within a second.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loghub_proto::CollectorConfig;
 use tokio::sync::mpsc;
 
-use crate::store::CollectorId;
+use crate::store::{CollectorId, HostId};
 
 /// A pending connection still open after this long is promoted.
 pub const PROMOTE_AFTER: Duration = Duration::from_secs(1);
 /// Connections kept per collector; beyond this the oldest pending one is
 /// closed (the promoted one never is).
 const MAX_PER_COLLECTOR: usize = 4;
+/// Most container updates one host can have reported per [`UPDATE_WINDOW`].
+pub const MAX_UPDATES_PER_HOST: usize = 50;
+pub const UPDATE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// What the hub knows about a live (promoted) connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +71,9 @@ pub struct Registration {
 pub struct Registry {
     conns: Mutex<HashMap<CollectorId, Vec<Conn>>>,
     next_id: AtomicU64,
+    /// When each host's recent container updates were accepted. Per host, so
+    /// reconnecting does not reset it.
+    updates: Mutex<HashMap<HostId, VecDeque<Instant>>>,
 }
 
 impl Registry {
@@ -130,6 +136,34 @@ impl Registry {
                 false
             }
         });
+    }
+
+    /// Whether `conn_id` is still the collector's live connection.
+    pub fn is_current(&self, id: &CollectorId, conn_id: u64) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|l| l.iter().any(|c| c.conn_id == conn_id && c.promoted))
+    }
+
+    /// How many more container updates `host` may have at `now`.
+    pub fn update_budget(&self, host: &HostId, now: Instant) -> usize {
+        let mut map = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(seen) = map.get_mut(host) else {
+            return MAX_UPDATES_PER_HOST;
+        };
+        while seen.front().is_some_and(|&t| now - t >= UPDATE_WINDOW) {
+            seen.pop_front();
+        }
+        MAX_UPDATES_PER_HOST.saturating_sub(seen.len())
+    }
+
+    /// Counts `n` accepted updates of `host`.
+    pub fn spend_updates(&self, host: &HostId, n: usize, now: Instant) {
+        if n > 0 {
+            let mut map = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+            let seen = map.entry(host.clone()).or_default();
+            seen.extend(std::iter::repeat_n(now, n));
+        }
     }
 
     /// Removes `conn_id` (no-op if it was already kicked or replaced).
@@ -197,6 +231,32 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_promoted_connection_is_current() {
+        let reg = Registry::new();
+        let id = CollectorId("c".into());
+        let old = reg.connect(&id, "v", "x", 1).conn_id;
+        reg.promote(&id, old);
+        let new = reg.connect(&id, "v", "x", 2).conn_id;
+        assert!(reg.is_current(&id, old) && !reg.is_current(&id, new));
+        reg.promote(&id, new);
+        assert!(!reg.is_current(&id, old) && reg.is_current(&id, new));
+    }
+
+    #[test]
+    fn the_update_budget_refills_after_the_window() {
+        let reg = Registry::new();
+        let host = HostId("h".into());
+        let t = Instant::now();
+        assert_eq!(reg.update_budget(&host, t), MAX_UPDATES_PER_HOST);
+        reg.spend_updates(&host, MAX_UPDATES_PER_HOST, t);
+        assert_eq!(reg.update_budget(&host, t), 0);
+        assert_eq!(
+            reg.update_budget(&host, t + UPDATE_WINDOW),
+            MAX_UPDATES_PER_HOST
+        );
+    }
 
     fn id(s: &str) -> CollectorId {
         CollectorId(s.to_string())

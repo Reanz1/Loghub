@@ -22,12 +22,28 @@ Working now:
   box, always first on its host. apt's `E:` and `W:` lines count as errors and
   warnings.
 - Masking of secrets before storage; selectable encryption strength.
-- Push notifications to your own ntfy or Gotify server, one message per OS
-  update run on any host (Settings -> Notifications). The message carries the
-  line count, the error count and the last five lines, masked as stored.
-  A run ends after a quiet time (60 s by default) or after 15 minutes. More
-  than three runs ending together share one message, and at most ten messages
-  go out per ten minutes.
+- Push notifications to your own ntfy or Gotify server about updates on any
+  host (Settings -> Notifications), each kind with its own switch:
+  - one message per OS update run, with the line count, the error count and
+    the last five lines, masked as stored;
+  - one message per host for containers that now run another image, however
+    they were updated (Watchtower, `docker compose pull && up -d`, Dockge,
+    Coolify, a `docker run` recreate). It lists each container with its old
+    and new version label, or short image id. Needs collector 0.2.5 or newer;
+    the first report from a collector only records the current images. A hub with
+    this feature upgrades the database, so an older hub can't open it
+    afterwards.
+
+  A run ends, and a host's container updates are sent, after a quiet time
+  (60 s by default) or after 15 minutes. More than three runs, or three hosts,
+  ending together share one message, and at most ten messages go out per ten
+  minutes. A container update still waiting to be sent survives a hub restart
+  (for up to an hour), so updating the hub itself is reported too. Per host, at
+  most 50 image changes are listed per 15 minutes and the rest only
+  counted, and at most two container messages go out per ten minutes. A
+  failed send is tried again after one and two minutes, then given up; a container changing again within a minute is not a new update.
+  Switching a host between Docker and Podman can report same-named containers
+  as updated once.
 - Papercraft and Minimal looks.
 
 Not in phase 1 yet: journal and file logs, log search, alerts, integrations
