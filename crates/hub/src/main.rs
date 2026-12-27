@@ -84,11 +84,7 @@ fn check_secret_key(dir: &Path, store: &dyn Store) -> Result<(), String> {
         .is_some()
     {
         "Proxmox credentials"
-    } else if notify::stored(store)
-        .map_err(read_err)?
-        .token_sealed
-        .is_some()
-    {
+    } else if notify::has_sealed_token(store).map_err(read_err)? {
         "a notification token"
     } else {
         return Ok(());
@@ -148,8 +144,8 @@ async fn run(cli: Cli) -> Result<(), String> {
     poller.abort();
     retention.abort();
     history.abort();
-    notifier.abort();
     dialer.abort();
+    notifier.shutdown().await;
     res.map_err(|e| format!("server: {e}"))?;
     tracing::info!("loghub hub stopped");
     Ok(())

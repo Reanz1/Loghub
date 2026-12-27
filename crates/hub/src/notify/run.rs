@@ -23,6 +23,37 @@ pub const MAX_RUN: Duration = Duration::from_secs(15 * 60);
 pub const BACKFILL_MS: i64 = 15 * 60 * 1000;
 const TAIL_LINES: usize = 5;
 const TAIL_CHARS: usize = 200;
+/// ntfy turns a longer message into an attachment.
+const MAX_BODY_BYTES: usize = 4000;
+/// Longest host or source name shown in a combined message.
+const NAME_CHARS: usize = 80;
+/// At most this many messages per [`RATE_WINDOW`]: a collector that invents
+/// update logs must not flood the owner's server.
+pub const RATE_LIMIT: usize = 10;
+pub const RATE_WINDOW: Duration = Duration::from_secs(10 * 60);
+const LAGGED_NOTE: &str = "Some lines may be missing.";
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn counts(lines: usize, errors: usize) -> String {
+    let mut out = format!("{lines} new line{}", plural(lines));
+    if errors > 0 {
+        out += &format!(", {errors} error{}", plural(errors));
+    }
+    out
+}
+
+/// Cuts `body` to [`MAX_BODY_BYTES`] on a character boundary.
+fn clamp_body(mut body: String) -> String {
+    let mut end = MAX_BODY_BYTES.min(body.len());
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.truncate(end);
+    body
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceName {
@@ -38,6 +69,8 @@ pub struct Run {
     pub errors: usize,
     /// The last lines, oldest first.
     pub tail: VecDeque<String>,
+    /// The notifier missed events while this run was open.
+    pub lagged: bool,
     started: Instant,
     last: Instant,
 }
@@ -48,21 +81,81 @@ impl Run {
     }
 
     pub fn message(&self) -> Message {
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        let mut body = format!("{} new line{}", self.lines, s(self.lines));
-        if self.errors > 0 {
-            body += &format!(", {} error{}", self.errors, s(self.errors));
-        }
+        let mut body = counts(self.lines, self.errors);
         body += "\n";
+        if self.lagged {
+            body += LAGGED_NOTE;
+            body += "\n";
+        }
         for line in &self.tail {
             body += "\n";
             body += line;
         }
         Message {
             title: format!("{}: {} ran", self.name.host, self.name.source),
-            body,
+            body: clamp_body(body),
             errors: self.errors > 0,
         }
+    }
+}
+
+/// One message listing several runs, for when many end at once.
+pub fn combined(runs: &[Run]) -> Message {
+    let short = |t: &str| t.chars().take(NAME_CHARS).collect::<String>();
+    let mut body = String::new();
+    if runs.iter().any(|r| r.lagged) {
+        body += LAGGED_NOTE;
+        body += "\n";
+    }
+    for (i, r) in runs.iter().enumerate() {
+        let line = format!(
+            "{}: {}: {}\n",
+            short(&r.name.host),
+            short(&r.name.source),
+            counts(r.lines, r.errors)
+        );
+        // Leaves room for the closing line and a rate limit prefix.
+        if body.len() + line.len() > MAX_BODY_BYTES - 200 {
+            body += &format!("and {} more", runs.len() - i);
+            break;
+        }
+        body += &line;
+    }
+    Message {
+        title: format!("{} update run{}", runs.len(), plural(runs.len())),
+        body: body.trim_end().to_string(),
+        errors: runs.iter().any(|r| r.errors > 0),
+    }
+}
+
+/// Sliding window over the messages sent.
+#[derive(Debug, Default)]
+pub struct Limiter {
+    sent: VecDeque<Instant>,
+    /// Runs dropped since the last message that was let through.
+    dropped: usize,
+}
+
+impl Limiter {
+    /// Lets `message`, which reports `runs` runs, through at `now`, telling
+    /// it about the runs dropped before it. `Err` when over the limit; true
+    /// for the first drop since a message got through.
+    pub fn admit(&mut self, now: Instant, runs: usize, message: &mut Message) -> Result<(), bool> {
+        while self.sent.front().is_some_and(|&t| now - t >= RATE_WINDOW) {
+            self.sent.pop_front();
+        }
+        if self.sent.len() >= RATE_LIMIT {
+            let first = self.dropped == 0;
+            self.dropped += runs;
+            return Err(first);
+        }
+        self.sent.push_back(now);
+        let n = std::mem::take(&mut self.dropped);
+        if n > 0 {
+            let note = format!("{n} update run{} not reported (rate limit)", plural(n));
+            message.body = clamp_body(format!("{note}\n{}", message.body));
+        }
+        Ok(())
     }
 }
 
@@ -90,6 +183,7 @@ impl Runs {
                 lines: 0,
                 errors: 0,
                 tail: VecDeque::new(),
+                lagged: false,
                 started: now,
                 last: now,
             });
@@ -104,20 +198,29 @@ impl Runs {
         }
     }
 
+    /// Notes that events were lost while the open runs were collecting.
+    pub fn mark_lagged(&mut self) {
+        for run in self.0.values_mut() {
+            run.lagged = true;
+        }
+    }
+
     /// When the next run ends, if one is in progress.
     pub fn next_deadline(&self, quiet: Duration) -> Option<Instant> {
         self.0.values().map(|r| r.deadline(quiet)).min()
     }
 
     /// Removes and returns the runs that have ended.
-    pub fn take_due(&mut self, now: Instant, quiet: Duration) -> Vec<Run> {
+    pub fn take_due(&mut self, now: Instant, quiet: Duration) -> Vec<(SourceId, Run)> {
         let due: Vec<SourceId> = self
             .0
             .iter()
             .filter(|(_, r)| r.deadline(quiet) <= now)
             .map(|(&id, _)| id)
             .collect();
-        due.iter().filter_map(|id| self.0.remove(id)).collect()
+        due.iter()
+            .filter_map(|&id| self.0.remove(&id).map(|r| (id, r)))
+            .collect()
     }
 }
 
@@ -169,7 +272,7 @@ mod tests {
         let due = runs.take_due(t + secs(90), QUIET);
         assert_eq!(due.len(), 1);
         assert_eq!(
-            due[0].message(),
+            due[0].1.message(),
             Message {
                 title: "nas: alpine updates ran".into(),
                 body: "2 new lines\n\na\nb".into(),
@@ -189,7 +292,7 @@ mod tests {
         }
         assert!(runs.take_due(t + MAX_RUN - secs(1), QUIET).is_empty());
         assert_eq!(runs.next_deadline(QUIET), Some(t + MAX_RUN));
-        assert_eq!(runs.take_due(t + MAX_RUN, QUIET)[0].lines, 30);
+        assert_eq!(runs.take_due(t + MAX_RUN, QUIET)[0].1.lines, 30);
     }
 
     #[test]
@@ -201,7 +304,7 @@ mod tests {
         lines.extend((0..5).map(|i| info(&format!("l{i}"))));
         lines.push(info(&long));
         runs.push(ID, &name(), &lines, t, NOW_MS);
-        let run = runs.take_due(t + QUIET, QUIET).remove(0);
+        let (_, run) = runs.take_due(t + QUIET, QUIET).remove(0);
         assert_eq!((run.lines, run.errors), (7, 1));
         let cut = "é".repeat(200);
         assert_eq!(run.tail, ["l1", "l2", "l3", "l4", cut.as_str()]);
@@ -221,7 +324,7 @@ mod tests {
         runs.push(ID, &name(), &[info("new")], t, NOW_MS);
         // Backfill neither counts nor restarts the quiet time.
         runs.push(ID, &name(), &[old], t + secs(50), NOW_MS);
-        let run = runs.take_due(t + QUIET, QUIET).remove(0);
+        let (_, run) = runs.take_due(t + QUIET, QUIET).remove(0);
         assert_eq!((run.lines, run.errors), (1, 0));
     }
 }

@@ -1216,8 +1216,9 @@ fn binary_refuses_to_start_without_secret_key_when_a_token_is_sealed() {
     let dir = temp_dir();
     {
         let st = SqliteStore::open(dir.join("loghub.db")).unwrap();
-        st.set_setting("notifications", &json!({"token_sealed": "c2VhbGVk"}))
-            .unwrap();
+        // Does not parse as settings; the sealed token still counts.
+        let value = json!({"token_sealed": "c2VhbGVk", "quiet_secs": "soon"});
+        st.set_setting("notifications", &value).unwrap();
     }
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_loghub-hub"))
         .args(["--listen", "127.0.0.1:0", "--data-dir"])

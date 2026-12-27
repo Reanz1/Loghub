@@ -5,31 +5,21 @@
 //! stored, that is already masked. The server token is sealed at rest and is
 //! never logged or returned by the API.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use loghub_proto::{SourceInfo, SourceKind};
 use loghub_tls::Fingerprint;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast::error::RecvError;
-use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
 use url::Url;
 
 use crate::crypto::secretbox::SecretBox;
-use crate::ingest::LiveEvent;
-use crate::now_ms;
-use crate::state::AppState;
-use crate::store::{self, SourceId, Store};
+use crate::store::{self, Store};
 
 pub mod run;
 pub mod send;
+mod task;
 
-use run::{Runs, SourceName};
-use send::Sender;
+pub use task::{NotifierHandle, spawn};
 
 /// Setting key holding the [`NotifyConfig`].
 pub const SETTING: &str = "notifications";
@@ -63,6 +53,10 @@ impl Service {
 }
 
 /// The part of the settings the owner types, apart from the token.
+///
+/// A save (`PUT`) is a full replace: an omitted field takes its default, so
+/// leaving out `enabled` disables notifications and leaving out `fingerprint`
+/// removes the pin. Only the token is carried over (see [`update`]).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Input {
@@ -157,6 +151,15 @@ impl NotifyConfig {
     }
 }
 
+/// Whether a sealed token is stored, even in settings that no longer parse.
+pub fn has_sealed_token(store: &dyn Store) -> store::Result<bool> {
+    Ok(store.get_setting(SETTING)?.is_some_and(|v| {
+        v.get("token_sealed")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| !t.is_empty())
+    }))
+}
+
 /// The stored settings; defaults when unset or unreadable.
 pub fn stored(store: &dyn Store) -> store::Result<NotifyConfig> {
     Ok(match store.get_setting(SETTING)? {
@@ -192,8 +195,9 @@ fn valid_topic(t: &str) -> bool {
 
 /// The settings to store for a save request, or the error code.
 ///
-/// A blank token keeps the stored one, but only for the same service and
-/// URL: a token must never be sent to a server it was not entered for.
+/// A blank token keeps the stored one, but only for the same service, URL and
+/// pinned certificate: a token must never be sent to a server it was not
+/// entered for.
 pub fn update(
     stored: &NotifyConfig,
     input: Input,
@@ -216,7 +220,14 @@ pub fn update(
         None | Some("") => None,
         Some(s) => Some(s.parse().map_err(|_| "bad_fingerprint")?),
     };
+    // A pin on plain http would protect nothing.
+    if fingerprint.is_some() && url.starts_with("http://") {
+        return Err("notify_pin_needs_https");
+    }
     let token = token.map(str::trim).filter(|t| !t.is_empty());
+    if token.is_some() && clear_token {
+        return Err("notify_token_conflict");
+    }
     let token_sealed = match token {
         Some(t) => {
             if t.len() > MAX_TOKEN_BYTES || !t.bytes().all(|b| b.is_ascii_graphic()) {
@@ -225,7 +236,12 @@ pub fn update(
             Some(B64.encode(secrets.seal(t.as_bytes())))
         }
         None if clear_token || stored.token_sealed.is_none() => None,
-        None if stored.service == input.service && stored.url == url => stored.token_sealed.clone(),
+        None if stored.service == input.service
+            && stored.url == url
+            && stored.fingerprint == fingerprint =>
+        {
+            stored.token_sealed.clone()
+        }
         None => return Err("notify_token_reenter"),
     };
     if input.enabled {
@@ -246,128 +262,6 @@ pub fn update(
         token_sealed,
         fingerprint,
         quiet_secs: input.quiet_secs,
-    })
-}
-
-/// Host and name of every source, and whether it is an update log.
-fn source_names(store: &dyn Store) -> store::Result<HashMap<SourceId, (bool, SourceName)>> {
-    let mut out = HashMap::new();
-    for host in store.list_hosts()? {
-        for s in store.list_sources(&host.id)? {
-            let updates = is_updates_log(&s.info);
-            let name = SourceName {
-                host: host.name.clone(),
-                source: s.info.name,
-            };
-            out.insert(s.id, (updates, name));
-        }
-    }
-    Ok(out)
-}
-
-struct Notifier {
-    store: Arc<dyn Store>,
-    secrets: Arc<SecretBox>,
-    names: HashMap<SourceId, (bool, SourceName)>,
-    runs: Runs,
-    /// Quiet time as of the last settings read.
-    quiet: Duration,
-    sends: JoinSet<()>,
-}
-
-impl Notifier {
-    /// Reads the settings, so a change applies without a restart.
-    async fn config(&mut self) -> Option<NotifyConfig> {
-        match store::blocking(self.store.clone(), |s| stored(s)).await {
-            Ok(c) => {
-                let secs = c.quiet_secs.clamp(*QUIET_SECS.start(), *QUIET_SECS.end());
-                self.quiet = Duration::from_secs(secs.into());
-                Some(c)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "notify: cannot read settings");
-                None
-            }
-        }
-    }
-
-    /// The name of `source` if it is an update log.
-    async fn updates_source(&mut self, source: SourceId) -> Option<SourceName> {
-        if !self.names.contains_key(&source) {
-            match store::blocking(self.store.clone(), |s| source_names(s)).await {
-                Ok(n) => self.names = n,
-                Err(e) => tracing::warn!(error = %e, "notify: cannot list sources"),
-            }
-        }
-        let (updates, name) = self.names.get(&source)?;
-        updates.then(|| name.clone())
-    }
-
-    /// Sends the runs that ended. Sends happen on their own tasks, so a slow
-    /// server cannot make the subscriber lag.
-    async fn fire(&mut self) {
-        let config = self.config().await;
-        let due = self.runs.take_due(Instant::now(), self.quiet);
-        let Some(config) = config.filter(|c| c.enabled && c.complete()) else {
-            return;
-        };
-        if due.is_empty() {
-            return;
-        }
-        let Ok(token) = config.open_token(&self.secrets) else {
-            tracing::warn!("notify: stored token cannot be opened; enter it again");
-            return;
-        };
-        for finished in due {
-            let sender = Sender::new(&config, token.clone());
-            let service = config.service.name();
-            self.sends.spawn(async move {
-                if let Err(e) = sender.send(&finished.message()).await {
-                    tracing::warn!(service, error = %e, "notify: send failed");
-                }
-            });
-        }
-    }
-}
-
-/// Watches [`LiveEvent::Lines`] of update logs and sends one notification per
-/// run. Subscribes before returning, so events sent after the call are not
-/// missed. Ends when the channel closes.
-pub fn spawn(state: &AppState) -> JoinHandle<()> {
-    let mut rx = state.live.subscribe();
-    let mut n = Notifier {
-        store: Arc::clone(&state.store),
-        secrets: Arc::clone(&state.secrets),
-        names: HashMap::new(),
-        runs: Runs::default(),
-        quiet: Duration::from_secs(Input::default().quiet_secs.into()),
-        sends: JoinSet::new(),
-    };
-    tokio::spawn(async move {
-        loop {
-            let deadline = n.runs.next_deadline(n.quiet);
-            tokio::select! {
-                event = rx.recv() => match event {
-                    Ok(LiveEvent::Lines { source, lines }) => {
-                        if let Some(name) = n.updates_source(source).await {
-                            n.config().await;
-                            n.runs.push(source, &name, &lines, Instant::now(), now_ms());
-                        }
-                    }
-                    // Names may have changed; read them again when needed.
-                    Ok(LiveEvent::InventoryChanged) => n.names.clear(),
-                    Ok(LiveEvent::Metrics { .. }) => {}
-                    Err(RecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "notify: lagged");
-                        n.names.clear();
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
-                    if deadline.is_some() => n.fire().await,
-                Some(_) = n.sends.join_next(), if !n.sends.is_empty() => {}
-            }
-        }
     })
 }
 
@@ -522,6 +416,44 @@ mod tests {
             update(&none, input(), Some("a b"), false, &sb).unwrap_err(),
             "notify_bad_token"
         );
+    }
+
+    #[test]
+    fn a_new_pin_needs_the_token_again_and_pins_need_https() {
+        let sb = secrets();
+        let none = NotifyConfig::default();
+        let first = update(&none, input(), Some("tk_x"), false, &sb).unwrap();
+        let pinned = Input {
+            fingerprint: Some(Fingerprint::of_der(b"server").to_string()),
+            ..input()
+        };
+        assert_eq!(
+            update(&first, pinned.clone(), None, false, &sb).unwrap_err(),
+            "notify_token_reenter"
+        );
+        let with_pin = update(&first, pinned.clone(), Some("tk_x"), false, &sb).unwrap();
+        assert!(update(&with_pin, pinned.clone(), None, false, &sb).is_ok());
+        assert_eq!(
+            update(&with_pin, input(), None, false, &sb).unwrap_err(),
+            "notify_token_reenter"
+        );
+        let gotify = Input {
+            service: Service::Gotify,
+            ..input()
+        };
+        assert_eq!(
+            update(&first, gotify, None, false, &sb).unwrap_err(),
+            "notify_token_reenter"
+        );
+        assert_eq!(
+            update(&first, input(), Some("tk_y"), true, &sb).unwrap_err(),
+            "notify_token_conflict"
+        );
+        let plain = Input {
+            url: "http://192.0.2.7".into(),
+            ..pinned
+        };
+        assert_eq!(save(plain).unwrap_err(), "notify_pin_needs_https");
     }
 
     #[test]

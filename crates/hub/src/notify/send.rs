@@ -4,7 +4,7 @@
 //! certificate. Errors name a status or a kind only: never the URL, the token
 //! or a header.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use loghub_tls::{Fingerprint, PinnedVerifier};
@@ -51,13 +51,26 @@ impl SendError {
     fn retryable(self) -> bool {
         match self {
             SendError::Connect => true,
-            SendError::Status(s) => s == 429 || s >= 500,
+            // `429` asks for less, so it is not retried.
+            SendError::Status(s) => s >= 500,
             SendError::Timeout | SendError::Failed => false,
         }
     }
 }
 
-fn client(pin: Option<Fingerprint>) -> Option<reqwest::Client> {
+/// An HTTP client trusting the bundled roots, or only `pin`. Parsing the
+/// roots costs enough that callers sending often should keep it. A failure is
+/// logged once.
+pub fn client(pin: Option<Fingerprint>) -> Option<reqwest::Client> {
+    let client = build_client(pin);
+    if client.is_none() {
+        static LOGGED: Once = Once::new();
+        LOGGED.call_once(|| tracing::error!("notify: cannot build the HTTP client"));
+    }
+    client
+}
+
+fn build_client(pin: Option<Fingerprint>) -> Option<reqwest::Client> {
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -87,15 +100,6 @@ fn client(pin: Option<Fingerprint>) -> Option<reqwest::Client> {
         .ok()
 }
 
-/// A header value holding UTF-8 `text`, control characters blanked.
-fn header_text(text: &str) -> Option<HeaderValue> {
-    let clean: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    HeaderValue::from_bytes(clean.as_bytes()).ok()
-}
-
 /// The target of one or more sends. Holds the token: no `Debug`.
 pub struct Sender {
     service: Service,
@@ -108,12 +112,22 @@ pub struct Sender {
 
 impl Sender {
     pub fn new(config: &NotifyConfig, token: Option<String>) -> Sender {
+        Sender::with_client(config, token, client(config.fingerprint))
+    }
+
+    /// Like [`new`](Self::new) with a client from [`client`] for the same
+    /// fingerprint.
+    pub fn with_client(
+        config: &NotifyConfig,
+        token: Option<String>,
+        http: Option<reqwest::Client>,
+    ) -> Sender {
         Sender {
             service: config.service,
             url: config.url.clone(),
             topic: config.topic.clone(),
             token,
-            http: client(config.fingerprint),
+            http,
             backoff: BACKOFF.to_vec(),
         }
     }
@@ -132,15 +146,15 @@ impl Sender {
     fn request(&self, m: &Message) -> Option<reqwest::RequestBuilder> {
         let http = self.http.as_ref()?;
         match self.service {
+            // JSON publishing: the title may hold any UTF-8.
             Service::Ntfy => {
-                let mut req = http
-                    .post(format!("{}/{}", self.url, self.topic))
-                    .header("Title", header_text(&m.title)?)
-                    .header("Tags", if m.errors { "warning" } else { "package" })
-                    .body(m.body.clone());
-                if m.errors {
-                    req = req.header("Priority", "high");
-                }
+                let mut req = http.post(&self.url).json(&json!({
+                    "topic": self.topic,
+                    "title": m.title,
+                    "message": m.body,
+                    "priority": if m.errors { 4 } else { 3 },
+                    "tags": [if m.errors { "warning" } else { "package" }],
+                }));
                 if let Some(token) = &self.token {
                     let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
                     auth.set_sensitive(true);
@@ -175,7 +189,7 @@ impl Sender {
         }
     }
 
-    /// Sends `m`, retrying connect errors, `5xx` and `429`.
+    /// Sends `m`, retrying connect errors and `5xx`.
     pub async fn send(&self, m: &Message) -> Result<(), SendError> {
         let mut waits = self.backoff.iter();
         loop {

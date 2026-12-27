@@ -117,24 +117,36 @@ fn message(errors: bool) -> Message {
 async fn ntfy_request_shape() {
     let server = Server::start(&[]).await;
     let cfg = config(Service::Ntfy, &server.url);
+    let mut loud = message(true);
+    loud.title = "Küche: alpine updates ran".into();
     Sender::new(&cfg, Some(TOKEN.into()))
-        .send(&message(true))
+        .send(&loud)
         .await
         .unwrap();
     Sender::new(&cfg, None).send(&message(false)).await.unwrap();
 
     let got = server.got();
-    assert_eq!(got[0].path, "/updates");
-    assert_eq!(got[0].body, "2 new lines\n\na\nb");
-    assert_eq!(got[0].header("title"), Some("nas: alpine updates ran"));
-    assert_eq!(got[0].header("priority"), Some("high"));
-    assert_eq!(got[0].header("tags"), Some("warning"));
+    assert_eq!(got[0].path, "/");
+    assert_eq!(got[0].header("content-type"), Some("application/json"));
+    assert_eq!(got[0].header("title"), None);
     assert_eq!(
         got[0].header("authorization"),
         Some(format!("Bearer {TOKEN}").as_str())
     );
-    assert_eq!(got[1].header("priority"), None);
-    assert_eq!(got[1].header("tags"), Some("package"));
+    let body: Value = serde_json::from_str(&got[0].body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "topic": "updates",
+            "title": "Küche: alpine updates ran",
+            "message": "2 new lines\n\na\nb",
+            "priority": 4,
+            "tags": ["warning"],
+        })
+    );
+    let body: Value = serde_json::from_str(&got[1].body).unwrap();
+    assert_eq!(body["priority"], 3);
+    assert_eq!(body["tags"], json!(["package"]));
     assert_eq!(got[1].header("authorization"), None);
 }
 
@@ -167,9 +179,10 @@ const FAST: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(1)]
 
 #[tokio::test]
 async fn retries_server_errors_but_not_client_errors() {
-    let cases: [(&[u16], Result<(), SendError>, usize); 4] = [
+    let cases: [(&[u16], Result<(), SendError>, usize); 5] = [
         (&[503], Ok(()), 2),
-        (&[429, 500, 502], Err(SendError::Status(502)), 3),
+        (&[500, 502, 503], Err(SendError::Status(503)), 3),
+        (&[429], Err(SendError::Status(429)), 1),
         (&[401], Err(SendError::Status(401)), 1),
         (&[302], Err(SendError::Status(302)), 1),
     ];
@@ -311,8 +324,30 @@ async fn token_is_sealed_and_never_returned() {
     );
 
     // Blank keeps it; another server needs it typed again or cleared.
-    let same = json!({"service": "gotify", "url": "https://gotify.example.com", "token": ""});
-    assert_eq!(hub.put(same).await.json["token_set"], true);
+    // A save replaces everything, so `enabled` is sent again.
+    let same = json!({
+        "enabled": true, "service": "gotify", "url": "https://gotify.example.com", "token": "",
+    });
+    let r = hub.put(same).await;
+    assert_eq!(r.json["token_set"], true);
+    assert_eq!(r.json["enabled"], true);
+
+    let both = json!({
+        "service": "gotify", "url": "https://gotify.example.com",
+        "token": TOKEN, "clear_token": true,
+    });
+    let r = hub.put(both).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json, json!({"error": "notify_token_conflict"}));
+    let pinned = json!({
+        "service": "gotify", "url": "https://gotify.example.com",
+        "fingerprint": loghub_tls::Fingerprint::of_der(b"new").to_string(),
+    });
+    let r = hub.put(pinned).await;
+    assert_eq!(r.json, json!({"error": "notify_token_reenter"}));
+    let other_service = json!({"url": "https://gotify.example.com", "topic": "updates"});
+    let r = hub.put(other_service).await;
+    assert_eq!(r.json, json!({"error": "notify_token_reenter"}));
     let moved = json!({"service": "gotify", "url": "https://other.example.com"});
     let r = hub.put(moved).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -352,7 +387,8 @@ async fn test_send_uses_the_saved_settings() {
     let r = hub.api(Method::POST, TEST_URI, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.json, json!({"ok": true}));
-    assert_eq!(server.got()[0].header("title"), Some("Loghub test"));
+    let body: Value = serde_json::from_str(&server.got()[0].body).unwrap();
+    assert_eq!(body["title"], "Loghub test");
 
     let r = hub.api(Method::POST, TEST_URI, None).await;
     assert_eq!(r.status, StatusCode::BAD_GATEWAY);
@@ -388,7 +424,9 @@ fn publish(state: &AppState, source: SourceId, text: &str) {
     });
 }
 
-/// Waits the shortest allowed quiet time (10 s) for real.
+/// The whole path, from a published line to the HTTP request. The quiet time
+/// is skipped with paused time; the send itself runs in real time, so that
+/// the HTTP timeout cannot fire early.
 #[tokio::test]
 async fn an_update_run_sends_one_message() {
     let server = Server::start(&[]).await;
@@ -411,21 +449,26 @@ async fn an_update_run_sends_one_message() {
         .unwrap();
     let id = |suffix: &str| ids.iter().find(|(k, _)| k.ends_with(suffix)).unwrap().1;
 
-    let task = notify::spawn(&hub.state);
+    let notifier = notify::spawn(&hub.state);
     publish(&hub.state, id("other.log"), "not an update log");
     publish(&hub.state, id("alpine-updates.log"), "upgrading musl");
     publish(&hub.state, id("alpine-updates.log"), "OK: 42 MiB");
+    // Let the notifier take the lines in before the clock jumps.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
 
-    for _ in 0..200 {
+    for _ in 0..100 {
         if !server.got().is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    task.abort();
+    notifier.shutdown().await;
     let got = server.got();
     assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].header("title"), Some("nas: alpine updates ran"));
-    assert_eq!(got[0].body, "2 new lines\n\nupgrading musl\nOK: 42 MiB");
+    let body: Value = serde_json::from_str(&got[0].body).unwrap();
+    assert_eq!(body["title"], "nas: alpine updates ran");
+    assert_eq!(body["message"], "2 new lines\n\nupgrading musl\nOK: 42 MiB");
 }
