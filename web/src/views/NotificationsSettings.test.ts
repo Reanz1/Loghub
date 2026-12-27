@@ -144,6 +144,8 @@ describe('Notification settings', () => {
     expect(input.hasAttribute('data-1p-ignore')).toBe(true);
     expect(input.getAttribute('data-lpignore')).toBe('true');
     expect(input.classList.contains('masked')).toBe(true);
+    expect(button('Show').getAttribute('aria-controls')).toBe('nt-token');
+    expect(button('Show').getAttribute('aria-label')).toBe('Show token');
     button('Show').click();
     flushSync();
     expect(input.classList.contains('masked')).toBe(false);

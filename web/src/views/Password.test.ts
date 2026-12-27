@@ -25,7 +25,7 @@ describe('forgotten and changed passwords', () => {
     session.username = '';
     replies = {
       '/api/v1/auth/forgot': [200, { ok: true }],
-      [PASSWORD]: [204, null],
+      [PASSWORD]: [200, { csrf: 'c2', api_tokens: 0 }],
       '/api/v1/auth/state': [
         200,
         { setup_required: false, logged_in: true, csrf: 'c', must_change: true, username: 'admin' },
@@ -73,6 +73,7 @@ describe('forgotten and changed passwords', () => {
     await click('Write it to the log');
     expect(posted('/api/v1/auth/forgot')).toHaveLength(1);
     expect(target.textContent).toContain('Written to the log');
+    expect(target.textContent).toMatch(/Don't let the browser save the\s+temporary password/);
     expect(field('password')!.autocomplete).toBe('current-password');
     expect(field('username')!.autocomplete).toBe('username');
   });
@@ -126,5 +127,54 @@ describe('forgotten and changed passwords', () => {
     await click('Change password');
     expect(target.textContent).toContain('The current password is wrong.');
     expect(session.status).toBe('authed');
+  });
+
+  const fill = async () => {
+    set('cp-new', 'staple battery horse');
+    set('cp-confirm', 'staple battery horse');
+    await click('Set password');
+  };
+
+  it('uses the new CSRF token after the change', async () => {
+    await open(App);
+    await fill();
+    await session.logout();
+    const headers = posted('/api/v1/auth/logout')[0].init.headers as Headers;
+    expect(headers.get('X-CSRF-Token')).toBe('c2');
+    expect(session.username).toBe('');
+  });
+
+  it('mentions API tokens before moving on from a forced change', async () => {
+    replies[PASSWORD] = [200, { csrf: 'c2', api_tokens: 2 }];
+    await open(App);
+    await fill();
+    expect(session.status).toBe('password_change');
+    expect(target.textContent).toContain('You have 2 API tokens.');
+    expect(target.querySelector('a[href="/connect"]')).not.toBeNull();
+    await click('Continue');
+    expect(session.status).toBe('authed');
+  });
+
+  it('mentions API tokens after a change under Security', async () => {
+    session.status = 'authed';
+    replies[PASSWORD] = [200, { csrf: 'c2', api_tokens: 1 }];
+    await open(SecuritySettings);
+    set('cp-current', 'correct horse battery');
+    set('cp-new', 'staple battery horse');
+    set('cp-confirm', 'staple battery horse');
+    await click('Change password');
+    expect(target.textContent).toContain('You have 1 API token. If someone else may have had access, revoke it');
+  });
+
+  it.each(['wrong_password', 'csrf'])('reads the session again in a stale tab (%s)', async (code) => {
+    await open(App);
+    replies[PASSWORD] = [403, { error: code }];
+    replies['/api/v1/auth/state'] = [
+      200,
+      { setup_required: false, logged_in: true, csrf: 'c3', must_change: false, username: 'admin' },
+    ];
+    await fill();
+    expect(session.status).toBe('authed');
+    expect(target.textContent).not.toContain('The current password is wrong.');
   });
 });

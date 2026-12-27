@@ -135,7 +135,7 @@
     <input id="nt-topic" type="text" bind:value={topic} maxlength="64" autocomplete="off" />
   {/if}
   <label for="nt-token">{service === 'ntfy' ? 'Access token (optional)' : 'Application token'}</label>
-  <SecretInput id="nt-token" bind:value={token} disabled={clearToken} />
+  <SecretInput id="nt-token" name="token" bind:value={token} disabled={clearToken} />
   {#if tokenSet}
     <p class="muted">A token is saved. Leave blank to keep it.</p>
     <label class="check">

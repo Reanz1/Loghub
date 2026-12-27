@@ -278,7 +278,7 @@
     <label for="pm-token">Token ID</label>
     <input id="pm-token" type="text" bind:value={tokenId} placeholder="user@realm!name" autocomplete="off" required />
     <label for="pm-secret">Token secret</label>
-    <SecretInput id="pm-secret" bind:value={tokenSecret} />
+    <SecretInput id="pm-secret" name="token secret" bind:value={tokenSecret} />
     {#if secretSet}<p class="muted">A token secret is saved. Leave blank to keep it.</p>{/if}
     <label for="pm-fp">Pinned certificate fingerprint</label>
     <input id="pm-fp" type="text" bind:value={fingerprint} autocomplete="off" />

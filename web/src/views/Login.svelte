@@ -61,7 +61,10 @@
       </p>
     {:else}
       {#if written}
-        <p role="status">Written to the log. Sign in with your username and the temporary password.</p>
+        <p role="status">
+          Written to the log. Sign in with your username and the temporary password. Don't let the browser save the
+          temporary password; save the new one instead.
+        </p>
       {/if}
       <form onsubmit={submit}>
         <label for="username">Username</label>
