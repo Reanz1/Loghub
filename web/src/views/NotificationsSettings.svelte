@@ -1,0 +1,142 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { apiFetch, postJson } from '../lib/api';
+  import { apiErrorText } from '../lib/format';
+  import type { NotificationSettings, NotifyService } from '../lib/types';
+
+  const URI = '/api/v1/settings/notifications';
+
+  // The stored token is never sent to the browser, so the field starts blank.
+  let enabled = $state(false);
+  let service = $state<NotifyService>('ntfy');
+  let url = $state('');
+  let topic = $state('');
+  let token = $state('');
+  let tokenSet = $state(false);
+  let clearToken = $state(false);
+  let fingerprint = $state('');
+  let quietSecs = $state<number | null>(60);
+
+  // Saving before the stored values arrived would overwrite them with blanks.
+  let loaded = $state(false);
+  let busy = $state(false);
+  let msg = $state<string | null>(null);
+  let failed = $state(false);
+  let testMsg = $state<string | null>(null);
+  let testFailed = $state(false);
+
+  function apply(s: NotificationSettings) {
+    enabled = s.enabled;
+    service = s.service;
+    url = s.url;
+    topic = s.topic;
+    tokenSet = s.token_set;
+    fingerprint = s.fingerprint ?? '';
+    quietSecs = s.quiet_secs;
+    token = '';
+    clearToken = false;
+  }
+
+  onMount(async () => {
+    try {
+      apply(await apiFetch<NotificationSettings>(URI));
+      loaded = true;
+    } catch (e) {
+      failed = true;
+      msg = apiErrorText(e);
+    }
+  });
+
+  async function save(e: SubmitEvent) {
+    e.preventDefault();
+    busy = true;
+    msg = testMsg = null;
+    failed = false;
+    try {
+      apply(
+        await postJson<NotificationSettings>(
+          URI,
+          {
+            enabled,
+            service,
+            url: url.trim(),
+            topic: topic.trim(),
+            ...(token ? { token } : {}),
+            clear_token: clearToken,
+            fingerprint: fingerprint.trim() || null,
+            quiet_secs: quietSecs ?? 60,
+          },
+          'PUT',
+        ),
+      );
+      msg = 'Saved.';
+    } catch (err) {
+      failed = true;
+      msg = apiErrorText(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function sendTest() {
+    busy = true;
+    testMsg = null;
+    testFailed = false;
+    try {
+      await apiFetch(`${URI}/test`, { method: 'POST' });
+      testMsg = 'Test message sent.';
+    } catch (err) {
+      testFailed = true;
+      testMsg = `Test failed. ${apiErrorText(err)}`;
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<div class="page">
+<h1>Notifications</h1>
+<p class="page-lede">One message to your ntfy or Gotify server for each OS update run on any host.</p>
+<form class="paper" onsubmit={save}>
+  <label class="check">
+    <input type="checkbox" bind:checked={enabled} />
+    <span class="style-text">
+      <strong>Enabled</strong>
+      <span class="opt-help">Sends the line count, the error count and the last lines of each run.</span>
+    </span>
+  </label>
+  <label for="nt-service">Service</label>
+  <select id="nt-service" bind:value={service}>
+    <option value="ntfy">ntfy</option>
+    <option value="gotify">Gotify</option>
+  </select>
+  <label for="nt-url">Server URL</label>
+  <input id="nt-url" type="url" bind:value={url} placeholder="https://{service}.example.com" autocomplete="off" />
+  {#if service === 'ntfy'}
+    <label for="nt-topic">Topic</label>
+    <input id="nt-topic" type="text" bind:value={topic} maxlength="64" autocomplete="off" />
+  {/if}
+  <label for="nt-token">{service === 'ntfy' ? 'Access token (optional)' : 'Application token'}</label>
+  <input id="nt-token" type="password" bind:value={token} autocomplete="off" disabled={clearToken} />
+  {#if tokenSet}
+    <p class="muted">A token is saved. Leave blank to keep it.</p>
+    <label class="check">
+      <input type="checkbox" bind:checked={clearToken} onchange={() => (token = '')} />
+      <span>Forget the saved token</span>
+    </label>
+  {/if}
+  <label for="nt-fp">Certificate fingerprint (optional)</label>
+  <input id="nt-fp" type="text" bind:value={fingerprint} autocomplete="off" aria-describedby="nt-fp-help" />
+  <p id="nt-fp-help" class="muted">For self-signed https: the certificate's SHA-256 fingerprint. Leave blank otherwise.</p>
+  <label for="nt-quiet">Quiet time (seconds)</label>
+  <input id="nt-quiet" type="number" min="10" max="3600" step="1" bind:value={quietSecs} aria-describedby="nt-quiet-help" />
+  <p id="nt-quiet-help" class="muted">A run is over when its log stays silent this long, or after 15 minutes.</p>
+  <p>
+    <button type="submit" class="btn btn-primary" disabled={busy || !loaded}>Save</button>
+    <button type="button" class="btn" disabled={busy || !loaded} onclick={sendTest}>Send test</button>
+  </p>
+  <p class="muted">Send test uses the saved settings.</p>
+  {#if msg}<p role={failed ? 'alert' : 'status'} class:error={failed}>{msg}</p>{/if}
+  {#if testMsg}<p role={testFailed ? 'alert' : 'status'} class:error={testFailed}>{testMsg}</p>{/if}
+</form>
+</div>

@@ -103,6 +103,17 @@ export interface ProxmoxSettings {
   /** Outcome of the last poll; null before the first one. */
   status: ProxmoxStatus | null;
 }
+export type NotifyService = 'ntfy' | 'gotify';
+/** The hub never returns the token, only whether one is stored. */
+export interface NotificationSettings {
+  enabled: boolean;
+  service: NotifyService;
+  url: string;
+  topic: string;
+  token_set: boolean;
+  fingerprint: string | null;
+  quiet_secs: number;
+}
 export interface ProxmoxDisconnectResult {
   hosts_removed: number;
   hosts_detached: number;
