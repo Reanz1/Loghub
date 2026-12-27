@@ -149,6 +149,15 @@ async fn ntfy_request_shape() {
     assert_eq!(body["priority"], 3);
     assert_eq!(body["tags"], json!(["package"]));
     assert_eq!(got[1].header("authorization"), None);
+
+    let update = Message {
+        containers: true,
+        ..message(false)
+    };
+    Sender::new(&cfg, None).send(&update).await.unwrap();
+    let body: Value = serde_json::from_str(&server.got()[2].body).unwrap();
+    assert_eq!(body["priority"], 3);
+    assert_eq!(body["tags"], json!(["whale"]));
 }
 
 #[tokio::test]

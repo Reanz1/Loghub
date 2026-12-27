@@ -259,6 +259,15 @@ async fn recreated_container_keeps_key() {
         let mut src = start_source();
         run_container(&d, name, sh("echo first; sleep 60")).await;
         assert_eq!(src.line(&key).await.text, "first");
+        // `line` has passed the list naming the container.
+        let image = src.sources.iter().find(|s| s.key == key).unwrap();
+        let image = image.image.as_ref().expect("image reported");
+        assert!(image.reference.contains("alpine"), "{image:?}");
+        let id = d.inspect_image(IMAGE).await.unwrap().id.unwrap();
+        assert_eq!(
+            image.id.trim_start_matches("sha256:"),
+            id.trim_start_matches("sha256:")
+        );
 
         remove(&d, name).await;
         run_container(&d, name, sh("echo second; sleep 60")).await;
