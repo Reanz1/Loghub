@@ -25,7 +25,9 @@ Working now:
 - Push notifications to your own ntfy or Gotify server, one message per OS
   update run on any host (Settings -> Notifications). The message carries the
   line count, the error count and the last five lines, masked as stored.
-  A run ends after a quiet time (60 s by default) or after 15 minutes.
+  A run ends after a quiet time (60 s by default) or after 15 minutes. More
+  than three runs ending together share one message, and at most ten messages
+  go out per ten minutes.
 - Papercraft and Minimal looks.
 
 Not in phase 1 yet: journal and file logs, log search, alerts, integrations
