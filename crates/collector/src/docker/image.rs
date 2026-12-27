@@ -37,7 +37,7 @@ pub struct Versions(HashMap<String, Option<String>>);
 
 impl Versions {
     /// The cached label, else the one `inspect` finds. A failed inspect
-    /// counts as no label until the next daemon session.
+    /// counts as no label and is tried again on the next list.
     pub async fn get<F>(&mut self, id: &str, inspect: impl FnOnce() -> F) -> Option<String>
     where
         F: Future<Output = Result<ImageInspect, DockerError>>,
@@ -49,7 +49,7 @@ impl Versions {
             Ok(image) => version_label(image),
             Err(e) => {
                 tracing::debug!(image = id, error = %e, "cannot inspect image");
-                None
+                return None;
             }
         };
         self.0.insert(id.to_owned(), version.clone());
@@ -128,10 +128,10 @@ mod tests {
             })
             .await;
         assert_eq!(failed, None);
-        let again = versions
-            .get("sha256:c", || async { panic!("inspected twice") })
+        let retried = versions
+            .get("sha256:c", || async { Ok(inspect(Some("2"))) })
             .await;
-        assert_eq!(again, None);
+        assert_eq!(retried.as_deref(), Some("2"));
 
         versions.retain(&HashSet::from(["sha256:b"]));
         let fresh = versions
