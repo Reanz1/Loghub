@@ -101,7 +101,8 @@ impl Notifier {
                 }
             }
             Ok(LiveEvent::InventoryChanged) => self.stale = true,
-            Ok(LiveEvent::Metrics { .. }) | Err(RecvError::Closed) => {}
+            Ok(LiveEvent::Metrics { .. } | LiveEvent::ContainerUpdated { .. })
+            | Err(RecvError::Closed) => {}
             Err(RecvError::Lagged(missed)) => {
                 tracing::warn!(missed, "notify: lagged");
                 self.stale = true;

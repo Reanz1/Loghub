@@ -220,7 +220,7 @@ pub fn spawn(state: &AppState) -> JoinHandle<()> {
                     }
                 }
                 Ok(LiveEvent::InventoryChanged) => prune_logged(&store, &history).await,
-                Ok(LiveEvent::Lines { .. }) => {}
+                Ok(LiveEvent::Lines { .. } | LiveEvent::ContainerUpdated { .. }) => {}
                 // Missed metrics only leave gaps in the graph; a missed
                 // inventory change is caught up by pruning now.
                 Err(RecvError::Lagged(n)) => {

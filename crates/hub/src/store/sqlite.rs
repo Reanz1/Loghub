@@ -8,15 +8,17 @@ use std::sync::{Mutex, MutexGuard};
 use crate::auth::scope::Scope;
 use crate::now_ms;
 use loghub_proto::{
-    ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
+    ContainerMetrics, HostMetrics, ImageInfo, Level, LogLine, SourceInfo, SourceKind, SourceState,
+    Stream,
 };
 use loghub_tls::Fingerprint;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
     AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostDetach, HostId, HostRow,
-    HostSample, LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxDisconnect, ProxmoxGuest,
-    Result, SessionRow, SourceId, SourceRow, SourceSample, Store, StoreError, StoredLine,
+    HostSample, ImageUpdate, LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxDisconnect,
+    ProxmoxGuest, Result, SessionRow, SourceId, SourceRow, SourceSample, Store, StoreError,
+    StoredLine, Upserted,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
@@ -26,6 +28,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_api_tokens.sql"),
     include_str!("migrations/004_collector_link.sql"),
     include_str!("migrations/005_session_must_change.sql"),
+    include_str!("migrations/006_source_image.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -159,6 +162,32 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+/// The stored image columns; `None` without an id.
+fn image_row(
+    reference: Option<String>,
+    id: Option<String>,
+    version: Option<String>,
+) -> Option<ImageInfo> {
+    let id = id?;
+    Some(ImageInfo {
+        reference: reference.unwrap_or_else(|| id.clone()),
+        id,
+        version,
+    })
+}
+
+fn stored_image(conn: &Connection, host: &HostId, key: &str) -> Result<Option<ImageInfo>> {
+    Ok(conn
+        .query_row(
+            "SELECT image_ref, image_id, image_version FROM sources
+             WHERE host_id = ?1 AND key = ?2",
+            params![host.0, key],
+            |r| Ok(image_row(r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .flatten())
 }
 
 fn new_id() -> String {
@@ -341,6 +370,7 @@ fn collector_row(r: &Row<'_>) -> rusqlite::Result<CollectorRow> {
 }
 
 struct RawSource {
+    image: Option<ImageInfo>,
     id: i64,
     key: String,
     name: String,
@@ -635,15 +665,18 @@ impl Store for SqliteStore {
         require_row(n)
     }
 
-    fn upsert_sources(
-        &self,
-        host: &HostId,
-        sources: &[SourceInfo],
-    ) -> Result<Vec<(String, SourceId)>> {
+    fn upsert_sources_detect(&self, host: &HostId, sources: &[SourceInfo]) -> Result<Upserted> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let mut out = Vec::with_capacity(sources.len());
+        let mut out = Upserted {
+            ids: Vec::with_capacity(sources.len()),
+            updates: Vec::new(),
+        };
         for s in sources {
+            let old = match &s.image {
+                Some(_) => stored_image(&tx, host, &s.key)?,
+                None => None,
+            };
             let id: i64 = tx.query_row(
                 "INSERT INTO sources (host_id, key, name, kind, stack, logs_available, unavailable_reason, state)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -665,7 +698,24 @@ impl Store for SqliteStore {
                 |r| r.get(0),
             )
             .map_err(map_fk)?;
-            out.push((s.key.clone(), SourceId(id)));
+            let id = SourceId(id);
+            out.ids.push((s.key.clone(), id));
+            let Some(new) = &s.image else { continue };
+            // A failed label lookup must not erase a known version.
+            tx.execute(
+                "UPDATE sources SET image_ref = ?2, image_id = ?3,
+                   image_version = CASE WHEN image_id = ?3 THEN COALESCE(?4, image_version) ELSE ?4 END
+                 WHERE id = ?1",
+                params![id.0, new.reference, new.id, new.version],
+            )?;
+            if let Some(old) = old.filter(|old| old.id != new.id) {
+                out.updates.push(ImageUpdate {
+                    source: id,
+                    name: s.name.clone(),
+                    old,
+                    new: new.clone(),
+                });
+            }
         }
         tx.commit()?;
         Ok(out)
@@ -682,7 +732,8 @@ impl Store for SqliteStore {
     fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT id, key, name, kind, stack, logs_available, unavailable_reason, state
+            "SELECT id, key, name, kind, stack, logs_available, unavailable_reason, state,
+                    image_ref, image_id, image_version
              FROM sources WHERE host_id = ?1 ORDER BY id",
         )?;
         let raw: Vec<RawSource> = st
@@ -696,6 +747,7 @@ impl Store for SqliteStore {
                     logs_available: r.get(5)?,
                     unavailable_reason: r.get(6)?,
                     state: r.get(7)?,
+                    image: image_row(r.get(8)?, r.get(9)?, r.get(10)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -711,7 +763,7 @@ impl Store for SqliteStore {
                         logs_available: r.logs_available,
                         unavailable_reason: r.unavailable_reason,
                         state: enum_from::<SourceState>(r.state)?,
-                        image: None,
+                        image: r.image,
                     },
                 })
             })

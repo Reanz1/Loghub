@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use loghub_proto::{ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, Stream};
+use loghub_proto::{ContainerMetrics, HostMetrics, ImageInfo, Level, LogLine, SourceInfo, Stream};
 use loghub_tls::Fingerprint;
 
 use crate::auth::scope::Scope;
@@ -97,6 +97,23 @@ pub struct CollectorRow {
 pub struct SourceRow {
     pub id: SourceId,
     pub info: SourceInfo,
+}
+
+/// A container source that now runs another image than the one stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageUpdate {
+    pub source: SourceId,
+    pub name: String,
+    pub old: ImageInfo,
+    pub new: ImageInfo,
+}
+
+/// Result of [`Store::upsert_sources_detect`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Upserted {
+    /// `(key, id)` per input source.
+    pub ids: Vec<(String, SourceId)>,
+    pub updates: Vec<ImageUpdate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -284,7 +301,14 @@ pub trait Store: Send + Sync {
         &self,
         host: &HostId,
         sources: &[SourceInfo],
-    ) -> Result<Vec<(String, SourceId)>>;
+    ) -> Result<Vec<(String, SourceId)>> {
+        Ok(self.upsert_sources_detect(host, sources)?.ids)
+    }
+    /// Like [`upsert_sources`](Self::upsert_sources), also naming the sources
+    /// whose stored image id differs from the new one. A source without a
+    /// stored image is never an update, and one reported without an image
+    /// keeps the stored one.
+    fn upsert_sources_detect(&self, host: &HostId, sources: &[SourceInfo]) -> Result<Upserted>;
     fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>>;
     fn source_exists(&self, id: SourceId) -> Result<bool>;
 

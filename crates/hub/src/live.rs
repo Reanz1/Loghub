@@ -355,6 +355,7 @@ impl Conn {
                 .sub
                 .on_metrics(&host, origin, &host_metrics, &sources, now_ms()),
             LiveEvent::InventoryChanged => self.sub.inventory = true,
+            LiveEvent::ContainerUpdated { .. } => {}
         }
     }
 

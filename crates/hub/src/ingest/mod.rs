@@ -28,8 +28,8 @@ use axum::routing::get;
 use axum::{Extension, Router, middleware};
 use loghub_mask::{BlockState, Masker, clamp_len};
 use loghub_proto::{
-    CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, LogLine, MaskRuleSpec,
-    PROTOCOL_VERSION, SourceInfo,
+    CollectorConfig, CollectorMsg, ContainerMetrics, HostMetrics, HubMsg, ImageInfo, LogLine,
+    MaskRuleSpec, PROTOCOL_VERSION, SourceInfo,
 };
 use loghub_tls::Fingerprint;
 use tokio::sync::watch;
@@ -39,7 +39,8 @@ use crate::crypto::tokens;
 use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{
-    self, CollectorId, CollectorRow, HostId, Origin, SourceId, Store, StoreError, StoredLine,
+    self, CollectorId, CollectorRow, HostId, ImageUpdate, Origin, SourceId, Store, StoreError,
+    StoredLine,
 };
 
 pub mod registry;
@@ -58,6 +59,9 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Bounds the `Hello` strings kept in the store.
 const MAX_HELLO_FIELD: usize = 128;
+/// Bounds the image strings kept in the store.
+const MAX_IMAGE_REF: usize = 512;
+const MAX_IMAGE_FIELD: usize = 128;
 /// Sources kept per host; a `Sources` message beyond this is truncated.
 pub const MAX_SOURCES_PER_HOST: usize = 1000;
 /// Minimum gap between source-map refreshes caused by unknown keys.
@@ -84,6 +88,11 @@ pub enum LiveEvent {
     },
     /// Hosts or sources were added, removed or changed.
     InventoryChanged,
+    /// A container now runs another image. For the notifier.
+    ContainerUpdated {
+        host: HostId,
+        update: Arc<ImageUpdate>,
+    },
 }
 
 /// `/ingest/v1`, authenticated by the collector's bearer token (not by a
@@ -447,6 +456,26 @@ async fn read_hello(ws: &mut WebSocket) -> Result<Hello, End> {
     }
 }
 
+/// The image strings come from the collector and end up in notifications:
+/// bounded and free of control characters, or dropped without an id.
+fn clamp_image(source: &mut SourceInfo) {
+    let clean = |s: &str, max| {
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        truncate(&s, max)
+    };
+    source.image = source.image.take().and_then(|i| {
+        let id = clean(&i.id, MAX_IMAGE_FIELD);
+        (!id.is_empty()).then(|| ImageInfo {
+            reference: clean(&i.reference, MAX_IMAGE_REF),
+            id,
+            version: i
+                .version
+                .map(|v| clean(&v, MAX_IMAGE_FIELD))
+                .filter(|v| !v.is_empty()),
+        })
+    });
+}
+
 /// Group per source, keeping order.
 fn group_by_source(
     ids: Vec<i64>,
@@ -731,21 +760,28 @@ impl Connection {
     }
 
     async fn on_sources(&mut self, sources: Vec<SourceInfo>) -> Result<(), End> {
-        let sources = self.cap_sources(sources);
+        let mut sources = self.cap_sources(sources);
+        sources.iter_mut().for_each(clamp_image);
         let host = self.collector.host_id.clone();
         let input = sources.clone();
-        let ids = store::blocking(self.st.store.clone(), move |s| {
-            s.upsert_sources(&host, &input)
+        let upserted = store::blocking(self.st.store.clone(), move |s| {
+            s.upsert_sources_detect(&host, &input)
         })
         .await
         .map_err(|e| store_end(e, &self.collector))?;
-        self.sources.extend(ids);
+        self.sources.extend(upserted.ids);
         // Any difference from the previous list (added, removed, renamed or
         // changed state); the first list on a connection always counts.
         if self.last_sources.as_ref() != Some(&sources) {
             self.st.publish(LiveEvent::InventoryChanged);
         }
         self.last_sources = Some(sources);
+        for update in upserted.updates {
+            self.st.publish(LiveEvent::ContainerUpdated {
+                host: self.collector.host_id.clone(),
+                update: Arc::new(update),
+            });
+        }
         Ok(())
     }
 
