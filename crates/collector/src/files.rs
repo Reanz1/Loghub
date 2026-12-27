@@ -96,11 +96,20 @@ pub fn scan(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// apt prints `E: ...` and `W: ...`; the generic detector misses those.
+/// Package managers mark problems in ways the generic detector misses on
+/// purpose (it ignores a bare lowercase "error" in prose): apt's `E: ` and
+/// `W: `, dpkg's `dpkg: error processing ...`, and the `error:` / `Error:` /
+/// `warning:` prefixes of dnf, pacman and apk.
 fn line_level(text: &str) -> Level {
-    if text.starts_with("E: ") {
+    let t = text.trim_start();
+    let starts = |p: &str| t.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    if t.starts_with("E: ")
+        || starts("error:")
+        || starts("dpkg: error")
+        || starts("errors were encountered while processing")
+    {
         Level::Error
-    } else if text.starts_with("W: ") {
+    } else if t.starts_with("W: ") || starts("warning:") {
         Level::Warn
     } else {
         level::detect(text)
@@ -379,6 +388,31 @@ mod tests {
 
     fn texts(lines: &[LogLine]) -> Vec<&str> {
         lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn package_manager_problems_are_levelled() {
+        for e in [
+            "E: Unable to locate package foo",
+            "dpkg: error processing package libfoo (--configure):",
+            "Errors were encountered while processing:",
+            "Error: Failed to download metadata for repo 'fedora'",
+            "error: failed to commit transaction (conflicting files)",
+            "ERROR: unable to select packages:",
+        ] {
+            assert_eq!(line_level(e), Level::Error, "{e}");
+        }
+        for w in [
+            "W: Some index files failed to download",
+            "warning: config file changed",
+        ] {
+            assert_eq!(line_level(w), Level::Warn, "{w}");
+        }
+        assert_ne!(line_level("Setting up libfoo (1.2-3) ..."), Level::Error);
+        assert_ne!(
+            line_level("no error handling changes in this release"),
+            Level::Error
+        );
     }
 
     #[test]
