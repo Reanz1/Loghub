@@ -21,6 +21,8 @@ describe('Notification settings', () => {
       token_set: true,
       fingerprint: null,
       quiet_secs: 60,
+      os_updates: true,
+      container_updates: true,
     };
     testReply = [200, { ok: true }];
     calls = installFakeFetch((url, init) => {
@@ -81,6 +83,26 @@ describe('Notification settings', () => {
     expect(field('nt-token')!.value).toBe('');
     expect(target.innerHTML).not.toContain('tk_typed');
     expect(target.textContent).toContain('A token is saved.');
+  });
+
+  it('saves and loads what to send messages for', async () => {
+    const box = (label: string) =>
+      [...target.querySelectorAll('label')].find((l) => l.textContent?.includes(label))!.querySelector('input')!;
+    stored.os_updates = false;
+    await open();
+    expect(target.querySelector('h2')?.textContent).toBe('Send a message for');
+    expect(box('OS update runs').checked).toBe(false);
+    expect(box('Container image updates').checked).toBe(true);
+
+    box('OS update runs').click();
+    box('Container image updates').click();
+    flushSync();
+    expect(button('Send test').disabled).toBe(true);
+    button('Save').click();
+    await settle();
+    expect(saved()).toMatchObject({ os_updates: true, container_updates: false });
+    expect(box('OS update runs').checked).toBe(true);
+    expect(box('Container image updates').checked).toBe(false);
   });
 
   it('can forget the saved token', async () => {

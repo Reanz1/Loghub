@@ -17,6 +17,8 @@
   let clearToken = $state(false);
   let fingerprint = $state('');
   let quietSecs = $state<number | null>(60);
+  let osUpdates = $state(true);
+  let containerUpdates = $state(true);
 
   // Saving before the stored values arrived would overwrite them with blanks.
   let loaded = $state(false);
@@ -36,6 +38,8 @@
         topic !== saved.topic ||
         fingerprint !== (saved.fingerprint ?? '') ||
         quietSecs !== saved.quiet_secs ||
+        osUpdates !== saved.os_updates ||
+        containerUpdates !== saved.container_updates ||
         token !== '' ||
         clearToken),
   );
@@ -51,6 +55,8 @@
     tokenSet = s.token_set;
     fingerprint = s.fingerprint ?? '';
     quietSecs = s.quiet_secs;
+    osUpdates = s.os_updates;
+    containerUpdates = s.container_updates;
     token = '';
     clearToken = false;
   }
@@ -83,6 +89,8 @@
             clear_token: clearToken,
             fingerprint: fingerprint.trim() || null,
             quiet_secs: quietSecs ?? 60,
+            os_updates: osUpdates,
+            container_updates: containerUpdates,
           },
           'PUT',
         ),
@@ -114,13 +122,28 @@
 
 <div class="page">
 <h1>Notifications</h1>
-<p class="page-lede">One message to your ntfy or Gotify server for each OS update run on any host.</p>
+<p class="page-lede">Messages to your ntfy or Gotify server about OS update runs and container image updates on any host.</p>
 <form class="paper" onsubmit={save}>
   <label class="check">
     <input type="checkbox" bind:checked={enabled} />
     <span class="style-text">
       <strong>Enabled</strong>
-      <span class="opt-help">Sends the line count, the error count and the last lines of each run.</span>
+      <span class="opt-help">Sends at most ten messages per ten minutes.</span>
+    </span>
+  </label>
+  <h2>Send a message for</h2>
+  <label class="check">
+    <input type="checkbox" bind:checked={osUpdates} />
+    <span class="style-text">
+      <strong>OS update runs</strong>
+      <span class="opt-help">The line count, the error count and the last lines of each run.</span>
+    </span>
+  </label>
+  <label class="check">
+    <input type="checkbox" bind:checked={containerUpdates} />
+    <span class="style-text">
+      <strong>Container image updates (Watchtower, compose, Dockge…)</strong>
+      <span class="opt-help">Each updated container with its old and new version, one message per host.</span>
     </span>
   </label>
   <label for="nt-service">Service</label>
@@ -154,7 +177,7 @@
   <p id="nt-fp-help" class="muted">For self-signed https: the certificate's SHA-256 fingerprint. Leave blank otherwise.</p>
   <label for="nt-quiet">Quiet time (seconds)</label>
   <input id="nt-quiet" type="number" min="10" max="3600" step="1" bind:value={quietSecs} aria-describedby="nt-quiet-help" />
-  <p id="nt-quiet-help" class="muted">A run is over when its log stays silent this long, or after 15 minutes.</p>
+  <p id="nt-quiet-help" class="muted">A run is over when its log stays silent this long; container updates on a host are sent after this long without another one. Neither waits more than 15 minutes.</p>
   <p>
     <button type="submit" class="btn btn-primary" disabled={busy || !loaded}>Save</button>
     <button type="button" class="btn" disabled={busy || !loaded || dirty} onclick={sendTest}>Send test</button>
