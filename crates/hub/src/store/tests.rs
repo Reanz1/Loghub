@@ -58,11 +58,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 4);
+        assert_eq!(s.user_version().unwrap(), 5);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 4);
+        assert_eq!(s.user_version().unwrap(), 5);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -318,6 +318,7 @@ fn settings_and_sessions() {
         created_ms: 1,
         expires_ms: 100,
         last_seen_ms: 1,
+        must_change: false,
     };
     s.create_session(&row).unwrap();
     assert_eq!(s.session(&[1; 32]).unwrap().unwrap(), row);
@@ -699,7 +700,7 @@ fn fp(b: u8) -> loghub_tls::Fingerprint {
 #[test]
 fn migration_4_adds_link_columns() {
     let s = SqliteStore::memory().unwrap();
-    assert_eq!(s.user_version().unwrap(), 4);
+    assert_eq!(s.user_version().unwrap(), 5);
     let h = s.create_standalone_host("h").unwrap();
     s.create_collector(&h, &[1u8; 32]).unwrap();
     let row = &s.list_collectors().unwrap()[0];

@@ -310,6 +310,7 @@ mod tests {
     fn sessions_have_every_scope() {
         let s = Principal::Session(Session {
             csrf: String::new(),
+            must_change: false,
             id_hash: [0; 32],
         });
         let t = Principal::Token {

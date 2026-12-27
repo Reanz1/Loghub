@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_log_retention.sql"),
     include_str!("migrations/003_api_tokens.sql"),
     include_str!("migrations/004_collector_link.sql"),
+    include_str!("migrations/005_session_must_change.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -995,17 +996,38 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    fn change_admin_password(&self, password_hash: &str, keep: &[u8; 32]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE admin SET password_hash = ?1 WHERE id = 1",
+            params![password_hash],
+        )?;
+        tx.execute(
+            "DELETE FROM sessions WHERE id_hash <> ?1",
+            params![keep.as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET must_change = 0 WHERE id_hash = ?1",
+            params![keep.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn create_session(&self, s: &SessionRow) -> Result<()> {
         self.conn()
             .execute(
-                "INSERT INTO sessions (id_hash, csrf, created_ms, expires_ms, last_seen_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO sessions
+                     (id_hash, csrf, created_ms, expires_ms, last_seen_ms, must_change)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     s.id_hash.as_slice(),
                     s.csrf,
                     s.created_ms,
                     s.expires_ms,
-                    s.last_seen_ms
+                    s.last_seen_ms,
+                    s.must_change
                 ],
             )
             .map_err(map_unique)?;
@@ -1013,26 +1035,38 @@ impl Store for SqliteStore {
     }
 
     fn session(&self, id_hash: &[u8; 32]) -> Result<Option<SessionRow>> {
-        let raw: Option<(Vec<u8>, String, i64, i64, i64)> = self
+        let raw: Option<(Vec<u8>, String, i64, i64, i64, bool)> = self
             .conn()
             .query_row(
-                "SELECT id_hash, csrf, created_ms, expires_ms, last_seen_ms
+                "SELECT id_hash, csrf, created_ms, expires_ms, last_seen_ms, must_change
                  FROM sessions WHERE id_hash = ?1",
                 params![id_hash.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        raw.map(|(h, csrf, created_ms, expires_ms, last_seen_ms)| {
-            Ok(SessionRow {
-                id_hash: h
-                    .try_into()
-                    .map_err(|_| StoreError::Corrupt("session id_hash not 32 bytes".into()))?,
-                csrf,
-                created_ms,
-                expires_ms,
-                last_seen_ms,
-            })
-        })
+        raw.map(
+            |(h, csrf, created_ms, expires_ms, last_seen_ms, must_change)| {
+                Ok(SessionRow {
+                    id_hash: h
+                        .try_into()
+                        .map_err(|_| StoreError::Corrupt("session id_hash not 32 bytes".into()))?,
+                    csrf,
+                    created_ms,
+                    expires_ms,
+                    last_seen_ms,
+                    must_change,
+                })
+            },
+        )
         .transpose()
     }
 

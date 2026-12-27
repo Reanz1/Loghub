@@ -63,6 +63,7 @@ pub fn seed_session(state: &AppState) -> (String, String) {
             created_ms: now,
             expires_ms: now + 3_600_000,
             last_seen_ms: now,
+            must_change: false,
         })
         .unwrap();
     (format!("lh_session={sid}"), csrf)

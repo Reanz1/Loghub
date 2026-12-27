@@ -167,6 +167,8 @@ pub struct SessionRow {
     pub created_ms: i64,
     pub expires_ms: i64,
     pub last_seen_ms: i64,
+    /// Signed in with a temporary password: only changing it is allowed.
+    pub must_change: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -319,6 +321,9 @@ pub trait Store: Send + Sync {
     fn admin(&self) -> Result<Option<AdminRow>>;
     /// `StoreError::AlreadyExists` if an admin exists.
     fn create_admin(&self, username: &str, password_hash: &str) -> Result<()>;
+    /// Sets the admin's password hash, deletes every session but `keep` and
+    /// clears `keep`'s `must_change`, all or nothing.
+    fn change_admin_password(&self, password_hash: &str, keep: &[u8; 32]) -> Result<()>;
     fn create_session(&self, session: &SessionRow) -> Result<()>;
     fn session(&self, id_hash: &[u8; 32]) -> Result<Option<SessionRow>>;
     /// Sets `last_seen_ms` and the (sliding) `expires_ms`.

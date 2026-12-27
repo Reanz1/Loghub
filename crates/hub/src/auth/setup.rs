@@ -52,6 +52,18 @@ pub(crate) fn clean_username(raw: &str) -> Option<&str> {
     ((1..=MAX_USERNAME_CHARS).contains(&n) && !u.chars().any(char::is_control)).then_some(u)
 }
 
+/// The length rules for a password being set.
+pub(crate) fn check_new_password(password: &str) -> Result<(), Response> {
+    let code = if password.len() > MAX_PASSWORD_BYTES {
+        "password_too_long"
+    } else if password.chars().count() < MIN_PASSWORD_CHARS {
+        "password_too_short"
+    } else {
+        return Ok(());
+    };
+    Err(error(StatusCode::UNPROCESSABLE_ENTITY, code))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SetupBody {
     code: String,
@@ -77,15 +89,7 @@ pub(crate) async fn setup(
     let Some(username) = clean_username(&body.username) else {
         return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_username"));
     };
-    if body.password.len() > MAX_PASSWORD_BYTES {
-        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "password_too_long"));
-    }
-    if body.password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "password_too_short",
-        ));
-    }
+    check_new_password(&body.password)?;
     let username = username.to_string();
     let hash = hash_password(body.password).await?;
     match store::blocking(st.store.clone(), move |s| s.create_admin(&username, &hash)).await {
@@ -100,7 +104,7 @@ pub(crate) async fn setup(
     st.clear_setup_code();
     tracing::info!("admin account created");
 
-    let (cookie, csrf) = session::start(&st).await?;
+    let (cookie, csrf) = session::start(&st, false).await?;
     Ok((
         StatusCode::CREATED,
         [(header::SET_COOKIE, cookie)],
