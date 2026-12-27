@@ -826,7 +826,7 @@ fn with_image(id: &str, version: Option<&str>) -> SourceInfo {
 fn a_changed_image_id_is_one_update() {
     let s = SqliteStore::memory().unwrap();
     let h = s.create_standalone_host("h").unwrap();
-    let put = |i: SourceInfo| s.upsert_sources_detect(&h, &[i]).unwrap().updates;
+    let put = |i: SourceInfo| detect(&s, &h, i, 0).updates;
 
     // First sight, also of a source that had no image before.
     assert_eq!(put(src("docker:web", "web")), []);
@@ -865,12 +865,80 @@ fn an_update_is_seen_after_a_restart_and_a_recreate() {
     let s = SqliteStore::open(&db).unwrap();
     // The container is gone for a moment, then back under the same name.
     s.upsert_sources(&h, &[]).unwrap();
-    let updates = s
-        .upsert_sources_detect(&h, &[with_image("sha256:b", None)])
-        .unwrap()
-        .updates;
+    let updates = detect(&s, &h, with_image("sha256:b", None), 0).updates;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].old.id, "sha256:a");
+    let pending = s.pending_updates(None).unwrap();
+    assert_eq!(
+        (pending[0].from.id.as_str(), pending[0].to.id.as_str()),
+        ("sha256:a", "sha256:b")
+    );
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn detect(s: &SqliteStore, h: &HostId, info: SourceInfo, now_ms: i64) -> Upserted {
+    let detect = Detect {
+        now_ms,
+        ..Detect::default()
+    };
+    s.upsert_sources_detect(h, &[info], &detect).unwrap()
+}
+
+#[test]
+fn a_quick_change_is_not_a_new_update() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    let put = |id: &str, at| detect(&s, &h, with_image(id, None), at);
+    let pending = || {
+        s.pending_updates(Some(&h))
+            .unwrap()
+            .into_iter()
+            .map(|p| format!("{} {}", p.from.id, p.to.id))
+            .collect::<Vec<_>>()
+    };
+    put("a", 0);
+    assert_eq!(put("b", 1_000).spent, 1);
+    // Still pending: a quick change keeps the first `from`.
+    let got = put("c", 2_000);
+    assert_eq!((got.spent, got.updates.len()), (0, 1));
+    assert_eq!(pending(), ["a c"]);
+    let sent = s.pending_updates(None).unwrap().remove(0);
+    s.mark_notified(&[(sent.source, sent.to)]).unwrap();
+    assert!(pending().is_empty());
+    // Just reported and changing again at once: ignored.
+    let got = put("d", 3_000);
+    assert_eq!((got.updates.len(), got.overflow), (0, 0));
+    assert!(pending().is_empty());
+    assert_eq!(put("e", 3_000 + IMAGE_SETTLE_MS).updates.len(), 1);
+    assert_eq!(pending(), ["d e"]);
+}
+
+#[test]
+fn changes_over_the_budget_and_outdated_lists_are_not_pending() {
+    let s = SqliteStore::memory().unwrap();
+    let h = s.create_standalone_host("h").unwrap();
+    detect(&s, &h, with_image("a", None), 0);
+    let outdated = Detect {
+        current: &|| false,
+        ..Detect::default()
+    };
+    let got = s
+        .upsert_sources_detect(&h, &[with_image("b", None)], &outdated)
+        .unwrap();
+    assert_eq!(got, Upserted::default());
+    assert_eq!(
+        s.list_sources(&h).unwrap()[0].info.image,
+        with_image("a", None).image
+    );
+
+    let spent = Detect {
+        budget: 0,
+        ..Detect::default()
+    };
+    let got = s
+        .upsert_sources_detect(&h, &[with_image("b", None)], &spent)
+        .unwrap();
+    assert_eq!((got.updates.len(), got.overflow), (0, 1));
+    assert!(s.pending_updates(None).unwrap().is_empty());
 }

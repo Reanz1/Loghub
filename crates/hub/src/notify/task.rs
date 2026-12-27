@@ -1,30 +1,37 @@
 //! The notifier task: follows [`AppState::live`] and sends a message when an
 //! update run ends, or when a host's container updates have gone quiet.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use loghub_proto::ImageInfo;
 use loghub_tls::Fingerprint;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::run::{Counts, Limiter, Runs, SourceName, Updates, combined, combined_updates};
+use super::run::{
+    Counts, HostUpdates, Limiter, Runs, SourceName, Updates, combined, combined_updates,
+};
 use super::send::{Message, Sender, client};
 use super::{NotifyConfig, QUIET_SECS, is_updates_log, stored};
 use crate::crypto::secretbox::SecretBox;
 use crate::ingest::LiveEvent;
 use crate::now_ms;
 use crate::state::AppState;
-use crate::store::{self, HostId, SourceId, Store};
+use crate::store::{self, HostId, PendingUpdate, SourceId, Store};
 
 /// More runs, or hosts with container updates, than this ending together are
 /// reported in one message.
 const MAX_SEPARATE: usize = 3;
 /// How long shutdown waits for sends in flight.
 const DRAIN: Duration = Duration::from_secs(3);
+/// A pending container update older than this is no longer news.
+const STALE_MS: i64 = 60 * 60 * 1000;
+/// Wait before firing again after the store failed.
+const RETRY: Duration = Duration::from_secs(10);
 
 /// Names as last read from the store.
 #[derive(Default)]
@@ -50,11 +57,62 @@ fn read_names(store: &dyn Store) -> store::Result<Names> {
     Ok(out)
 }
 
+type Images = Vec<(SourceId, ImageInfo)>;
+/// `(source, image id)` of the updates whose message is being sent.
+type InFlight = Arc<Mutex<HashSet<(SourceId, String)>>>;
+
+fn lock(set: &InFlight) -> MutexGuard<'_, HashSet<(SourceId, String)>> {
+    set.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records that `images` need not be reported again.
+async fn advance(store: Arc<dyn Store>, images: Images) {
+    if images.is_empty() {
+        return;
+    }
+    if let Err(e) = store::blocking(store, move |s| s.mark_notified(&images)).await {
+        tracing::warn!(error = %e, "notify: cannot record what was reported");
+    }
+}
+
+/// What to record once a message is delivered. Dropped unfinished, the
+/// updates stay pending.
+struct Done {
+    store: Arc<dyn Store>,
+    in_flight: InFlight,
+    images: Images,
+}
+
+impl Done {
+    async fn finish(self, sent: bool) {
+        if sent {
+            advance(self.store.clone(), self.images.clone()).await;
+        }
+    }
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        let mut set = lock(&self.in_flight);
+        for (source, image) in &self.images {
+            set.remove(&(*source, image.id.clone()));
+        }
+    }
+}
+
 /// The messages of one firing and where they go. Holds the token: no `Debug`.
 struct Batch {
     config: NotifyConfig,
     token: Option<String>,
-    messages: Vec<Message>,
+    messages: Vec<(Message, Done)>,
+}
+
+fn images(hosts: &[HostUpdates]) -> Images {
+    hosts
+        .iter()
+        .flat_map(|h| &h.items)
+        .map(|u| (u.source, u.to.clone()))
+        .collect()
 }
 
 struct Notifier {
@@ -65,6 +123,9 @@ struct Notifier {
     stale: bool,
     runs: Runs,
     updates: Updates,
+    in_flight: InFlight,
+    /// Nothing fires before this, after a store error.
+    retry_at: Option<Instant>,
     limiter: Limiter,
     /// Quiet time as of the last firing. The shortest one until then, so the
     /// first firing comes early enough to read the real value. A lowered
@@ -81,6 +142,8 @@ impl Notifier {
             stale: true,
             runs: Runs::default(),
             updates: Updates::default(),
+            in_flight: InFlight::default(),
+            retry_at: None,
             limiter: Limiter::default(),
             quiet: Duration::from_secs((*QUIET_SECS.start()).into()),
         }
@@ -110,58 +173,132 @@ impl Notifier {
                 }
             }
             Ok(LiveEvent::InventoryChanged) => self.stale = true,
-            Ok(LiveEvent::ContainerUpdated { host, update }) => {
-                self.updates.push(&host, &update, Instant::now());
+            Ok(LiveEvent::ContainerUpdated { host, overflow, .. }) => {
+                self.updates.push(&host, overflow, Instant::now());
             }
             Ok(LiveEvent::Metrics { .. }) | Err(RecvError::Closed) => {}
             Err(RecvError::Lagged(missed)) => {
                 tracing::warn!(missed, "notify: lagged");
                 self.stale = true;
                 self.runs.mark_lagged();
+                self.rebuild().await;
             }
         }
     }
 
+    async fn pending(&self) -> Option<Vec<PendingUpdate>> {
+        match store::blocking(self.store.clone(), |s| s.pending_updates(None)).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %e, "notify: cannot read pending updates");
+                None
+            }
+        }
+    }
+
+    /// Picks up the updates still pending in the store: from before a
+    /// restart, or in events that were lost.
+    async fn rebuild(&mut self) {
+        let now = Instant::now();
+        for u in self.pending().await.unwrap_or_default() {
+            self.updates.open(&u.host, now);
+        }
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
-        [
+        let next = [
             self.runs.next_deadline(self.quiet),
             self.updates.next_deadline(self.quiet),
         ]
         .into_iter()
         .flatten()
-        .min()
+        .min()?;
+        Some(self.retry_at.map_or(next, |at| next.max(at)))
+    }
+
+    /// Takes the pending updates of the hosts in `due`, leaving out those
+    /// being sent. Stale ones are recorded as dealt with.
+    async fn take_updates(
+        &mut self,
+        due: Vec<HostId>,
+        mut pending: Vec<PendingUpdate>,
+    ) -> Vec<HostUpdates> {
+        let in_flight = lock(&self.in_flight).clone();
+        pending.retain(|u| !in_flight.contains(&(u.source, u.to.id.clone())));
+        let oldest = now_ms().saturating_sub(STALE_MS);
+        let (pending, stale): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|u| u.changed_ms >= oldest);
+        let stale = stale
+            .into_iter()
+            .filter(|u| due.contains(&u.host))
+            .map(|u| (u.source, u.to))
+            .collect();
+        advance(self.store.clone(), stale).await;
+
+        let mut hosts = Vec::new();
+        for id in due {
+            let more = self.updates.close(&id);
+            let items: Vec<_> = pending.iter().filter(|u| u.host == id).cloned().collect();
+            let name = match items.first() {
+                Some(u) => Some(u.host_name.clone()),
+                None if more > 0 => {
+                    if self.stale {
+                        self.reload_names().await;
+                    }
+                    self.names.hosts.get(&id).cloned()
+                }
+                None => None,
+            };
+            if let Some(host) = name {
+                hosts.push(HostUpdates { host, items, more });
+            }
+        }
+        hosts.sort_by(|a, b| a.host.cmp(&b.host));
+        hosts
     }
 
     /// Takes the runs and container updates that are due and turns them into
     /// messages. The settings are read here, so a change applies without a
     /// restart. What ends while notifications (or its kind) are off is
-    /// dropped.
+    /// dropped. After a store error nothing is taken, to be tried again.
     async fn fire(&mut self) -> Option<Batch> {
+        self.retry_at = None;
         let config = match store::blocking(self.store.clone(), |s| stored(s)).await {
-            Ok(c) => {
-                let secs = c.quiet_secs.clamp(*QUIET_SECS.start(), *QUIET_SECS.end());
-                self.quiet = Duration::from_secs(secs.into());
-                Some(c)
-            }
+            Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "notify: cannot read settings");
-                None
+                self.retry_at = Some(Instant::now() + RETRY);
+                return None;
             }
         };
+        let secs = config
+            .quiet_secs
+            .clamp(*QUIET_SECS.start(), *QUIET_SECS.end());
+        self.quiet = Duration::from_secs(secs.into());
         let now = Instant::now();
+        let due_hosts = self.updates.due(now, self.quiet);
+        let pending = if due_hosts.is_empty() {
+            Vec::new()
+        } else if let Some(pending) = self.pending().await {
+            pending
+        } else {
+            self.retry_at = Some(now + RETRY);
+            return None;
+        };
         let mut due = self.runs.take_due(now, self.quiet);
-        let mut updated = self.updates.take_due(now, self.quiet);
-        let config = config.filter(|c| c.enabled && c.complete())?;
-        if !config.os_updates {
+        let mut hosts = self.take_updates(due_hosts, pending).await;
+        let enabled = config.enabled && config.complete();
+        if !enabled || !config.os_updates {
             due.clear();
         }
-        if !config.container_updates {
-            updated.clear();
+        if !enabled || !config.container_updates {
+            advance(self.store.clone(), images(&hosts)).await;
+            hosts.clear();
         }
-        if due.is_empty() && updated.is_empty() {
+        if due.is_empty() && hosts.is_empty() {
             return None;
         }
-        if self.stale {
+        if !due.is_empty() && self.stale {
             self.reload_names().await;
         }
         // Current names; a source that is gone is not reported.
@@ -172,19 +309,8 @@ impl Notifier {
                 Some(run)
             })
             .collect();
-        // A host that is gone is not reported.
-        let mut hosts: Vec<_> = updated
-            .into_iter()
-            .filter_map(|(id, mut batch)| {
-                batch.host = self.names.hosts.get(&id)?.clone();
-                Some(batch)
-            })
-            .collect();
-        if runs.is_empty() && hosts.is_empty() {
-            return None;
-        }
-        hosts.sort_by(|a, b| a.host.cmp(&b.host));
         runs.sort_by(|a, b| (&a.name.host, &a.name.source).cmp(&(&b.name.host, &b.name.source)));
+        // The updates stay pending.
         let Ok(token) = config.open_token(&self.secrets) else {
             tracing::warn!("notify: stored token cannot be opened; enter it again");
             return None;
@@ -198,27 +324,41 @@ impl Notifier {
             containers,
         };
         let mut pending = if runs.len() > MAX_SEPARATE {
-            vec![(run_count(runs.len()), combined(&runs))]
+            vec![(run_count(runs.len()), combined(&runs), Images::new())]
         } else {
-            runs.iter().map(|r| (run_count(1), r.message())).collect()
+            runs.iter()
+                .map(|r| (run_count(1), r.message(), Images::new()))
+                .collect()
         };
         if hosts.len() > MAX_SEPARATE {
-            let total = hosts.iter().map(|h| h.items.len()).sum();
-            pending.push((container_count(total), combined_updates(&hosts)));
+            let total = hosts.iter().map(HostUpdates::count).sum();
+            let message = combined_updates(&hosts);
+            pending.push((container_count(total), message, images(&hosts)));
         } else {
-            pending.extend(
-                hosts
-                    .iter()
-                    .map(|h| (container_count(h.items.len()), h.message())),
-            );
+            pending.extend(hosts.iter().map(|h| {
+                let one = std::slice::from_ref(h);
+                (container_count(h.count()), h.message(), images(one))
+            }));
         }
         let now = Instant::now();
         let mut messages = Vec::new();
-        for (count, mut message) in pending {
+        for (count, mut message, images) in pending {
             match self.limiter.admit(now, count, &mut message) {
-                Ok(()) => messages.push(message),
-                Err(true) => tracing::warn!("notify: rate limit reached; dropping updates"),
-                Err(false) => {}
+                Ok(()) => {
+                    lock(&self.in_flight).extend(images.iter().map(|(s, i)| (*s, i.id.clone())));
+                    let done = Done {
+                        store: self.store.clone(),
+                        in_flight: self.in_flight.clone(),
+                        images,
+                    };
+                    messages.push((message, done));
+                }
+                Err(first) => {
+                    if first {
+                        tracing::warn!("notify: rate limit reached; dropping updates");
+                    }
+                    advance(self.store.clone(), images).await;
+                }
             }
         }
         Some(Batch {
@@ -230,7 +370,8 @@ impl Notifier {
 }
 
 /// Runs until `stop` fires or the channel closes, then gives the sends in
-/// flight [`DRAIN`] to finish. What is not due yet is lost.
+/// flight [`DRAIN`] to finish. Runs not due yet are lost; container updates
+/// stay pending in the store.
 async fn run(
     mut n: Notifier,
     mut rx: broadcast::Receiver<LiveEvent>,
@@ -238,6 +379,7 @@ async fn run(
     mut deliver: impl FnMut(Batch, &mut JoinSet<()>),
 ) {
     let mut sends = JoinSet::new();
+    n.rebuild().await;
     loop {
         let deadline = n.next_deadline();
         tokio::select! {
@@ -273,12 +415,14 @@ fn http_delivery() -> impl FnMut(Batch, &mut JoinSet<()>) {
         }
         let http = cached.as_ref().map(|(_, c)| c.clone());
         let service = batch.config.service.name();
-        for message in batch.messages {
+        for (message, done) in batch.messages {
             let sender = Sender::with_client(&batch.config, batch.token.clone(), http.clone());
             sends.spawn(async move {
-                if let Err(e) = sender.send(&message).await {
+                let result = sender.send(&message).await;
+                if let Err(e) = &result {
                     tracing::warn!(service, error = %e, "notify: send failed");
                 }
+                done.finish(result.is_ok()).await;
             });
         }
     }
@@ -318,11 +462,13 @@ mod tests {
     //! sent: waits below take no real time.
 
     use loghub_proto::{ImageInfo, Level, SourceInfo, SourceKind, SourceState, Stream};
+    use std::cell::Cell;
+
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::notify::SETTING;
-    use crate::store::{ImageUpdate, SqliteStore, StoredLine};
+    use crate::store::{Detect, SqliteStore, StoredLine};
 
     struct Rig {
         state: AppState,
@@ -330,6 +476,33 @@ mod tests {
         sent: mpsc::UnboundedReceiver<Message>,
         stop: oneshot::Sender<()>,
         task: JoinHandle<()>,
+        /// Frames of images reported so far; each comes later than the last.
+        frames: Cell<i64>,
+    }
+
+    fn start(state: AppState, host: HostId) -> Rig {
+        let (tx, sent) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let rx = state.live.subscribe();
+        let task = tokio::spawn(run(
+            Notifier::new(&state),
+            rx,
+            stopped,
+            move |batch, sends| {
+                for (m, done) in batch.messages {
+                    tx.send(m).unwrap();
+                    sends.spawn(done.finish(true));
+                }
+            },
+        ));
+        Rig {
+            state,
+            host,
+            sent,
+            stop,
+            task,
+            frames: Cell::new(0),
+        }
     }
 
     fn settings(state: &AppState, enabled: bool) {
@@ -344,21 +517,7 @@ mod tests {
         let state = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
         settings(&state, true);
         let host = state.store.create_standalone_host("nas").unwrap();
-        let (tx, sent) = mpsc::unbounded_channel();
-        let (stop, stopped) = oneshot::channel();
-        let rx = state.live.subscribe();
-        let task = tokio::spawn(run(Notifier::new(&state), rx, stopped, move |batch, _| {
-            for m in batch.messages {
-                tx.send(m).unwrap();
-            }
-        }));
-        Rig {
-            state,
-            host,
-            sent,
-            stop,
-            task,
-        }
+        start(state, host)
     }
 
     impl Rig {
@@ -401,22 +560,47 @@ mod tests {
             self.lines(source, text, Duration::ZERO);
         }
 
-        /// Reports `name` as updated on `host`; images are `(digit, version)`.
-        fn updated(&self, host: &HostId, name: &str, old: Image, new: Image) {
-            let image = |(digit, version): Image| ImageInfo {
-                reference: format!("{name}/{name}:latest"),
-                id: format!("sha256:{}", digit.to_string().repeat(64)),
-                version: version.map(Into::into),
-            };
-            self.state.publish(LiveEvent::ContainerUpdated {
-                host: host.clone(),
-                update: Arc::new(ImageUpdate {
-                    source: SourceId(1),
+        /// Stores one frame of `(name, image digit, version)` and publishes
+        /// what changed, as ingest does.
+        fn report(&self, host: &HostId, images: &[Image]) {
+            self.frames.set(self.frames.get() + 1);
+            let sources: Vec<_> = images
+                .iter()
+                .map(|&(name, digit, version)| SourceInfo {
+                    key: format!("docker:{name}"),
                     name: name.into(),
-                    old: image(old),
-                    new: image(new),
-                }),
-            });
+                    kind: SourceKind::Container,
+                    stack: None,
+                    logs_available: true,
+                    unavailable_reason: None,
+                    state: SourceState::Running,
+                    image: Some(ImageInfo {
+                        reference: format!("{name}/{name}:latest"),
+                        id: format!("sha256:{}", digit.to_string().repeat(64)),
+                        version: version.map(Into::into),
+                    }),
+                })
+                .collect();
+            let detect = Detect {
+                now_ms: now_ms() + self.frames.get() * 61_000,
+                ..Detect::default()
+            };
+            let got = self
+                .state
+                .store
+                .upsert_sources_detect(host, &sources, &detect)
+                .unwrap();
+            if !got.updates.is_empty() {
+                self.state.publish(LiveEvent::ContainerUpdated {
+                    host: host.clone(),
+                    updates: Arc::new(got.updates),
+                    overflow: got.overflow,
+                });
+            }
+        }
+
+        fn pending(&self) -> usize {
+            self.state.store.pending_updates(None).unwrap().len()
         }
 
         fn kinds(&self, os_updates: bool, container_updates: bool) {
@@ -440,9 +624,9 @@ mod tests {
         }
     }
 
-    type Image = (char, Option<&'static str>);
-    const OLD: Image = ('a', None);
-    const NEW: Image = ('b', None);
+    type Image = (&'static str, char, Option<&'static str>);
+    const WEB_A: Image = ("web", 'a', None);
+    const WEB_B: Image = ("web", 'b', None);
 
     fn titles(sent: &[Message]) -> Vec<&str> {
         sent.iter().map(|m| m.title.as_str()).collect()
@@ -585,6 +769,7 @@ mod tests {
                 sent: mpsc::unbounded_channel().1,
                 stop,
                 task,
+                frames: Cell::new(0),
             };
             let id = rig.source("alpine", "alpine updates");
             rig.line(id, "a");
@@ -598,9 +783,17 @@ mod tests {
     async fn a_hosts_container_updates_make_one_message() {
         let mut rig = rig();
         let host = rig.host.clone();
-        rig.updated(&host, "web", ('a', Some("1.0")), ('b', Some("1.1")));
+        rig.report(
+            &host,
+            &[
+                ("web", 'a', Some("1.0")),
+                ("db", 'a', None),
+                ("app", 'a', Some("1")),
+            ],
+        );
+        rig.report(&host, &[("web", 'b', Some("1.1"))]);
         assert_eq!(rig.after(9).await, []);
-        rig.updated(&host, "db", OLD, ('b', Some("16")));
+        rig.report(&host, &[("db", 'b', Some("16"))]);
         assert_eq!(rig.after(9).await, []);
         let sent = rig.after(2).await;
         assert_eq!(
@@ -614,17 +807,30 @@ mod tests {
                 containers: true,
             }]
         );
+        assert_eq!(rig.pending(), 0);
 
         // Updated twice before sending: from the first image to the last.
         // An unchanged version label says nothing, so the ids do.
-        rig.updated(&host, "web", ('a', Some("1")), ('b', Some("1")));
-        rig.updated(&host, "web", ('b', Some("1")), ('c', Some("1")));
+        rig.report(&host, &[("app", 'b', Some("1"))]);
+        rig.report(&host, &[("app", 'c', Some("1"))]);
         let sent = rig.after(11).await;
-        assert_eq!(titles(&sent), ["nas: web updated"]);
+        assert_eq!(titles(&sent), ["nas: app updated"]);
         assert_eq!(
             sent[0].body,
-            "web: web/web:latest aaaaaaaaaaaa → cccccccccccc"
+            "app: app/app:latest aaaaaaaaaaaa → cccccccccccc"
         );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rollback_within_the_window_sends_nothing() {
+        let mut rig = rig();
+        let host = rig.host.clone();
+        rig.report(&host, &[WEB_A]);
+        rig.report(&host, &[WEB_B]);
+        rig.report(&host, &[WEB_A]);
+        assert_eq!(rig.pending(), 0);
+        assert_eq!(rig.after(3600).await, []);
         rig.stop().await;
     }
 
@@ -637,13 +843,14 @@ mod tests {
                 .store
                 .create_standalone_host(&format!("h{i}"))
                 .unwrap();
-            rig.state.publish(LiveEvent::InventoryChanged);
-            rig.updated(&host, "web", OLD, NEW);
+            rig.report(&host, &[WEB_A]);
+            rig.report(&host, &[WEB_B]);
         }
         let sent = rig.after(11).await;
         assert_eq!(titles(&sent), ["4 containers updated"]);
         assert!(sent[0].body.starts_with("h0: web: web/web:latest "));
         assert_eq!(sent[0].body.lines().count(), 4);
+        assert_eq!(rig.pending(), 0);
         rig.stop().await;
     }
 
@@ -652,16 +859,23 @@ mod tests {
         let mut rig = rig();
         let id = rig.source("alpine", "alpine updates");
         let host = rig.host.clone();
-        for (os, containers, want) in [
-            (true, false, vec!["nas: alpine updates ran"]),
-            (false, true, vec!["nas: web updated"]),
-            (false, false, vec![]),
+        rig.report(&host, &[WEB_A]);
+        for (os, containers, image, want) in [
+            (true, false, WEB_B, vec!["nas: alpine updates ran"]),
+            (false, true, WEB_A, vec!["nas: web updated"]),
+            (false, false, WEB_B, vec![]),
         ] {
             rig.kinds(os, containers);
             rig.line(id, "x");
-            rig.updated(&host, "web", OLD, NEW);
+            rig.report(&host, &[image]);
             assert_eq!(titles(&rig.after(11).await), want, "{os} {containers}");
+            // Sent or deliberately not: never again.
+            assert_eq!(rig.pending(), 0, "{os} {containers}");
         }
+        settings(&rig.state, false);
+        rig.report(&host, &[WEB_A]);
+        assert_eq!(rig.after(11).await, []);
+        assert_eq!(rig.pending(), 0);
         rig.stop().await;
     }
 
@@ -670,22 +884,162 @@ mod tests {
         let mut rig = rig();
         let id = rig.source("alpine", "alpine updates");
         let host = rig.host.clone();
+        rig.report(&host, &[WEB_A, ("db", 'a', None)]);
         let mut sent = Vec::new();
         for _ in 0..10 {
             rig.line(id, "x");
             sent.extend(rig.after(11).await);
         }
-        rig.updated(&host, "web", OLD, NEW);
-        rig.updated(&host, "db", OLD, NEW);
+        rig.report(&host, &[WEB_B, ("db", 'b', None)]);
         sent.extend(rig.after(11).await);
         assert_eq!(sent.len(), 10);
+        assert_eq!(rig.pending(), 0);
         rig.after(600).await;
-        rig.updated(&host, "web", OLD, NEW);
+        rig.report(&host, &[WEB_A]);
         assert_eq!(
             rig.after(11).await[0].body,
             "2 container updates not reported (rate limit)\n\
-             web: web/web:latest aaaaaaaaaaaa → bbbbbbbbbbbb"
+             web: web/web:latest bbbbbbbbbbbb → aaaaaaaaaaaa"
         );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn updates_over_the_host_limit_are_counted() {
+        let mut rig = rig();
+        let host = rig.host.clone();
+        rig.state.publish(LiveEvent::ContainerUpdated {
+            host: host.clone(),
+            updates: Arc::default(),
+            overflow: 3,
+        });
+        assert_eq!(
+            rig.after(11).await,
+            [Message {
+                title: "nas: 3 containers updated".into(),
+                body: "3 more updates not shown".into(),
+                errors: false,
+                containers: true,
+            }]
+        );
+        rig.report(&host, &[WEB_A]);
+        rig.report(&host, &[WEB_B]);
+        rig.state.publish(LiveEvent::ContainerUpdated {
+            host,
+            updates: Arc::default(),
+            overflow: 1,
+        });
+        let sent = rig.after(11).await;
+        assert_eq!(titles(&sent), ["nas: 2 containers updated"]);
+        assert!(
+            sent[0].body.ends_with("\n1 more update not shown"),
+            "{sent:?}"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_cannot_disguise_a_title() {
+        let mut rig = rig();
+        let host = rig
+            .state
+            .store
+            .create_standalone_host("n\u{202e}a\u{200b}s\u{2066}2")
+            .unwrap();
+        let name = "w\u{feff}e\u{202a}b";
+        rig.report(&host, &[(name, 'a', None)]);
+        rig.report(&host, &[(name, 'b', None)]);
+        assert_eq!(titles(&rig.after(11).await), ["nas2: web updated"]);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn updates_lost_to_a_lag_are_read_from_the_store() {
+        let mut rig = rig();
+        let host = rig.host.clone();
+        rig.report(&host, &[WEB_A]);
+        rig.after(1).await;
+        rig.report(&host, &[WEB_B]);
+        // Pushes the update event out of the channel before it is read.
+        for _ in 0..=crate::state::LIVE_CAPACITY {
+            rig.state.publish(LiveEvent::InventoryChanged);
+        }
+        assert_eq!(titles(&rig.after(11).await), ["nas: web updated"]);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_update_survives_a_restart_and_is_sent_once() {
+        let dir = std::env::temp_dir().join(format!("loghub-pending-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let store = SqliteStore::open(dir.join("loghub.db")).unwrap();
+            AppState::for_tests(Arc::new(store))
+        };
+
+        let state = open();
+        settings(&state, true);
+        let host = state.store.create_standalone_host("nas").unwrap();
+        let mut rig = start(state, host.clone());
+        rig.report(&host, &[WEB_A]);
+        rig.report(&host, &[WEB_B]);
+        assert_eq!(rig.after(1).await, []);
+        rig.stop().await;
+
+        let mut rig = start(open(), host.clone());
+        assert_eq!(titles(&rig.after(11).await), ["nas: web updated"]);
+        rig.stop().await;
+
+        let mut rig = start(open(), host);
+        assert_eq!(rig.after(3600).await, []);
+        rig.stop().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_pending_update_is_dropped() {
+        let state = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+        settings(&state, true);
+        let host = state.store.create_standalone_host("nas").unwrap();
+        let mut rig = start(state, host.clone());
+        // Reported two hours in the past, before this notifier saw anything.
+        rig.frames.set(-120);
+        rig.report(&host, &[WEB_A]);
+        rig.report(&host, &[WEB_B]);
+        assert_eq!(rig.pending(), 1);
+        assert_eq!(rig.after(11).await, []);
+        assert_eq!(rig.pending(), 0);
+        rig.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_that_failed_to_send_stays_pending() {
+        let state = AppState::for_tests(Arc::new(SqliteStore::memory().unwrap()));
+        settings(&state, true);
+        let host = state.store.create_standalone_host("nas").unwrap();
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let rx = state.live.subscribe();
+        let notifier = Notifier::new(&state);
+        let task = tokio::spawn(run(notifier, rx, stopped, move |batch, sends| {
+            for (m, done) in batch.messages {
+                tx.send(m).unwrap();
+                sends.spawn(done.finish(false));
+            }
+        }));
+        let rig = Rig {
+            state,
+            host: host.clone(),
+            sent: mpsc::unbounded_channel().1,
+            stop,
+            task,
+            frames: Cell::new(0),
+        };
+        rig.report(&host, &[WEB_A]);
+        rig.report(&host, &[WEB_B]);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(sent.try_recv().is_ok());
+        assert_eq!(rig.pending(), 1);
         rig.stop().await;
     }
 }

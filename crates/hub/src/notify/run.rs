@@ -2,14 +2,15 @@
 //! into one batch per host. Pure: the caller passes the time in, so nothing
 //! here sleeps.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use loghub_proto::Level;
 use tokio::time::Instant;
 
 use super::send::Message;
-use crate::store::{HostId, ImageUpdate, SourceId, StoredLine};
+use crate::store::{HostId, PendingUpdate, SourceId, StoredLine};
+use crate::text::clean;
 
 /// A run is reported after this long even if lines keep coming.
 pub const MAX_RUN: Duration = Duration::from_secs(15 * 60);
@@ -26,8 +27,10 @@ const TAIL_LINES: usize = 5;
 const TAIL_CHARS: usize = 200;
 /// ntfy turns a longer message into an attachment.
 const MAX_BODY_BYTES: usize = 4000;
-/// Longest host or source name shown in a combined message.
+/// Longest name, version or image reference shown in a message.
 const NAME_CHARS: usize = 80;
+/// Most containers listed for one host.
+const MAX_ITEMS: usize = 50;
 /// At most this many messages per [`RATE_WINDOW`]: a collector that invents
 /// update logs must not flood the owner's server.
 pub const RATE_LIMIT: usize = 10;
@@ -93,7 +96,11 @@ impl Run {
             body += line;
         }
         Message {
-            title: format!("{}: {} ran", self.name.host, self.name.source),
+            title: format!(
+                "{}: {} ran",
+                short(&self.name.host),
+                short(&self.name.source)
+            ),
             body: clamp_body(body),
             errors: self.errors > 0,
             containers: false,
@@ -126,7 +133,7 @@ pub fn combined(runs: &[Run]) -> Message {
 }
 
 fn short(t: &str) -> String {
-    t.chars().take(NAME_CHARS).collect()
+    clean(t, NAME_CHARS)
 }
 
 /// Appends `lines` (`total` of them) while they fit, then says how many did
@@ -152,106 +159,142 @@ fn short_id(id: &str) -> String {
 
 /// `name: reference old → new`. Version labels when both are known and tell
 /// the two apart, else short image ids.
-fn update_line(u: &ImageUpdate) -> String {
-    let (old, new) = match (&u.old.version, &u.new.version) {
+fn update_line(u: &PendingUpdate) -> String {
+    let (old, new) = match (&u.from.version, &u.to.version) {
         (Some(old), Some(new)) if old != new => (short(old), short(new)),
-        _ => (short_id(&u.old.id), short_id(&u.new.id)),
+        _ => (short_id(&u.from.id), short_id(&u.to.id)),
     };
     format!(
         "{}: {} {old} → {new}",
         short(&u.name),
-        short(&u.new.reference)
+        short(&u.to.reference)
     )
 }
 
-/// The container updates of one host, by container name.
+/// The pending container updates of one host.
 #[derive(Debug)]
 pub struct HostUpdates {
     pub host: String,
-    pub items: BTreeMap<String, ImageUpdate>,
-    started: Instant,
-    last: Instant,
+    /// One per source.
+    pub items: Vec<PendingUpdate>,
+    /// Updates over the host's limit, which are not listed.
+    pub more: usize,
 }
 
 impl HostUpdates {
-    fn deadline(&self, quiet: Duration) -> Instant {
-        (self.last + quiet).min(self.started + MAX_RUN)
+    pub fn count(&self) -> usize {
+        self.items.len() + self.more
+    }
+
+    /// Updates counted but not listed.
+    fn hidden(&self) -> usize {
+        self.items.len().saturating_sub(MAX_ITEMS) + self.more
+    }
+
+    fn lines(&self) -> impl Iterator<Item = String> {
+        self.items.iter().take(MAX_ITEMS).map(update_line)
     }
 
     pub fn message(&self) -> Message {
-        let n = self.items.len();
-        let title = match self.items.keys().next() {
-            Some(name) if n == 1 => format!("{}: {name} updated", self.host),
-            _ => format!("{}: {n} containers updated", self.host),
+        let host = short(&self.host);
+        let title = match (self.items.first(), self.count()) {
+            (Some(u), 1) => format!("{host}: {} updated", short(&u.name)),
+            (_, n) => format!("{host}: {n} container{} updated", plural(n)),
         };
         let mut body = String::new();
-        let lines = self.items.values().map(|u| update_line(u) + "\n");
-        push_lines(&mut body, lines, n);
-        Message {
-            title,
-            body: body.trim_end().to_string(),
-            errors: false,
-            containers: true,
-        }
+        let shown = self.items.len().min(MAX_ITEMS);
+        push_lines(&mut body, self.lines().map(|l| l + "\n"), shown);
+        updates_message(title, body, self.hidden())
     }
 }
 
-/// One message listing the updates of several hosts.
-pub fn combined_updates(hosts: &[HostUpdates]) -> Message {
-    let total = hosts.iter().map(|h| h.items.len()).sum();
-    let lines = hosts.iter().flat_map(|h| {
-        h.items
-            .values()
-            .map(|u| format!("{}: {}\n", short(&h.host), update_line(u)))
-    });
-    let mut body = String::new();
-    push_lines(&mut body, lines, total);
+fn updates_message(title: String, mut body: String, hidden: usize) -> Message {
+    if hidden > 0 {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body += "\n";
+        }
+        body += &format!("{hidden} more update{} not shown", plural(hidden));
+    }
     Message {
-        title: format!("{total} containers updated"),
+        title,
         body: body.trim_end().to_string(),
         errors: false,
         containers: true,
     }
 }
 
-/// The container updates waiting for their host to go quiet.
+/// One message listing the updates of several hosts.
+pub fn combined_updates(hosts: &[HostUpdates]) -> Message {
+    let total: usize = hosts.iter().map(HostUpdates::count).sum();
+    let shown = hosts.iter().map(|h| h.items.len().min(MAX_ITEMS)).sum();
+    let lines = hosts.iter().flat_map(|h| {
+        let host = short(&h.host);
+        h.lines().map(move |l| format!("{host}: {l}\n"))
+    });
+    let mut body = String::new();
+    push_lines(&mut body, lines, shown);
+    updates_message(
+        format!("{total} containers updated"),
+        body,
+        hosts.iter().map(HostUpdates::hidden).sum(),
+    )
+}
+
+#[derive(Debug)]
+struct Window {
+    more: usize,
+    started: Instant,
+    last: Instant,
+}
+
+impl Window {
+    fn deadline(&self, quiet: Duration) -> Instant {
+        (self.last + quiet).min(self.started + MAX_RUN)
+    }
+}
+
+/// The hosts with container updates waiting for them to go quiet. What was
+/// updated is read from the store when a window ends.
 #[derive(Debug, Default)]
-pub struct Updates(HashMap<HostId, HostUpdates>);
+pub struct Updates(HashMap<HostId, Window>);
 
 impl Updates {
-    /// Adds an update seen at `now`. A container updated again before its
-    /// batch is sent keeps its first old image.
-    pub fn push(&mut self, host: &HostId, update: &ImageUpdate, now: Instant) {
-        let batch = self.0.entry(host.clone()).or_insert_with(|| HostUpdates {
-            host: String::new(),
-            items: BTreeMap::new(),
+    fn window(&mut self, host: &HostId, now: Instant) -> &mut Window {
+        self.0.entry(host.clone()).or_insert_with(|| Window {
+            more: 0,
             started: now,
             last: now,
-        });
-        batch.last = now;
-        batch
-            .items
-            .entry(update.name.clone())
-            .and_modify(|u| u.new = update.new.clone())
-            .or_insert_with(|| update.clone());
+        })
+    }
+
+    /// Notes updates of `host` seen at `now`, `more` of them over its limit.
+    pub fn push(&mut self, host: &HostId, more: usize, now: Instant) {
+        let window = self.window(host, now);
+        window.last = now;
+        window.more += more;
+    }
+
+    /// Opens a window for `host` unless one is open.
+    pub fn open(&mut self, host: &HostId, now: Instant) {
+        self.window(host, now);
     }
 
     pub fn next_deadline(&self, quiet: Duration) -> Option<Instant> {
-        self.0.values().map(|b| b.deadline(quiet)).min()
+        self.0.values().map(|w| w.deadline(quiet)).min()
     }
 
-    /// Removes and returns the batches that have ended. Their `host` name is
-    /// for the caller to fill in.
-    pub fn take_due(&mut self, now: Instant, quiet: Duration) -> Vec<(HostId, HostUpdates)> {
-        let due: Vec<HostId> = self
-            .0
+    /// The hosts whose window has ended.
+    pub fn due(&self, now: Instant, quiet: Duration) -> Vec<HostId> {
+        self.0
             .iter()
-            .filter(|(_, b)| b.deadline(quiet) <= now)
+            .filter(|(_, w)| w.deadline(quiet) <= now)
             .map(|(id, _)| id.clone())
-            .collect();
-        due.into_iter()
-            .filter_map(|id| self.0.remove(&id).map(|b| (id, b)))
             .collect()
+    }
+
+    /// Closes the window of `host`, returning its count over the limit.
+    pub fn close(&mut self, host: &HostId) -> usize {
+        self.0.remove(host).map_or(0, |w| w.more)
     }
 }
 

@@ -108,12 +108,53 @@ pub struct ImageUpdate {
     pub new: ImageInfo,
 }
 
+/// How [`Store::upsert_sources_detect`] treats a changed image.
+pub struct Detect<'a> {
+    /// Time of the change.
+    pub now_ms: i64,
+    /// How many more sources of this host may become pending.
+    pub budget: usize,
+    /// Asked while the store is locked: false means the caller's data is
+    /// outdated, and nothing is written.
+    pub current: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Default for Detect<'_> {
+    fn default() -> Self {
+        Detect {
+            now_ms: 0,
+            budget: usize::MAX,
+            current: &|| true,
+        }
+    }
+}
+
+/// A source changing its image again sooner than this is not a new update.
+pub const IMAGE_SETTLE_MS: i64 = 60_000;
+
 /// Result of [`Store::upsert_sources_detect`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Upserted {
     /// `(key, id)` per input source.
     pub ids: Vec<(String, SourceId)>,
+    /// Changed images to report.
     pub updates: Vec<ImageUpdate>,
+    /// Sources that newly became pending.
+    pub spent: usize,
+    /// Changes over the budget, never to be reported.
+    pub overflow: usize,
+}
+
+/// A source whose image differs from the one last reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingUpdate {
+    pub host: HostId,
+    pub host_name: String,
+    pub source: SourceId,
+    pub name: String,
+    pub from: ImageInfo,
+    pub to: ImageInfo,
+    pub changed_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -302,13 +343,29 @@ pub trait Store: Send + Sync {
         host: &HostId,
         sources: &[SourceInfo],
     ) -> Result<Vec<(String, SourceId)>> {
-        Ok(self.upsert_sources_detect(host, sources)?.ids)
+        Ok(self
+            .upsert_sources_detect(host, sources, &Detect::default())?
+            .ids)
     }
     /// Like [`upsert_sources`](Self::upsert_sources), also naming the sources
     /// whose stored image id differs from the new one. A source without a
     /// stored image is never an update, and one reported without an image
     /// keeps the stored one.
-    fn upsert_sources_detect(&self, host: &HostId, sources: &[SourceInfo]) -> Result<Upserted>;
+    ///
+    /// A change leaves the source pending (see
+    /// [`pending_updates`](Self::pending_updates)) unless it comes within
+    /// [`IMAGE_SETTLE_MS`] of the previous one or is over the budget, and
+    /// the source was not pending already.
+    fn upsert_sources_detect(
+        &self,
+        host: &HostId,
+        sources: &[SourceInfo],
+        detect: &Detect<'_>,
+    ) -> Result<Upserted>;
+    /// The pending updates of `host`, or of every host.
+    fn pending_updates(&self, host: Option<&HostId>) -> Result<Vec<PendingUpdate>>;
+    /// Records the images the owner need not hear of again.
+    fn mark_notified(&self, images: &[(SourceId, ImageInfo)]) -> Result<()>;
     fn list_sources(&self, host: &HostId) -> Result<Vec<SourceRow>>;
     fn source_exists(&self, id: SourceId) -> Result<bool>;
 

@@ -15,10 +15,10 @@ use loghub_tls::Fingerprint;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use super::{
-    AdminRow, ApiTokenRow, CollectorId, CollectorRow, GuestKind, HostDetach, HostId, HostRow,
-    HostSample, ImageUpdate, LatestMetrics, LogQuery, Origin, PerOrigin, ProxmoxDisconnect,
-    ProxmoxGuest, Result, SessionRow, SourceId, SourceRow, SourceSample, Store, StoreError,
-    StoredLine, Upserted,
+    AdminRow, ApiTokenRow, CollectorId, CollectorRow, Detect, GuestKind, HostDetach, HostId,
+    HostRow, HostSample, IMAGE_SETTLE_MS, ImageUpdate, LatestMetrics, LogQuery, Origin,
+    PendingUpdate, PerOrigin, ProxmoxDisconnect, ProxmoxGuest, Result, SessionRow, SourceId,
+    SourceRow, SourceSample, Store, StoreError, StoredLine, Upserted,
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
@@ -178,16 +178,82 @@ fn image_row(
     })
 }
 
-fn stored_image(conn: &Connection, host: &HostId, key: &str) -> Result<Option<ImageInfo>> {
-    Ok(conn
+/// Stores the image a source was reported with. The `notified_*` columns
+/// keep the image the next message starts from.
+fn record_image(
+    conn: &Connection,
+    source: SourceId,
+    name: &str,
+    new: &ImageInfo,
+    detect: &Detect<'_>,
+    out: &mut Upserted,
+) -> Result<()> {
+    let (old, notified, changed): (Option<ImageInfo>, Option<String>, Option<i64>) = conn
         .query_row(
-            "SELECT image_ref, image_id, image_version FROM sources
-             WHERE host_id = ?1 AND key = ?2",
-            params![host.0, key],
-            |r| Ok(image_row(r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .flatten())
+            "SELECT image_ref, image_id, image_version, notified_image_id, image_changed_ms
+             FROM sources WHERE id = ?1",
+            params![source.0],
+            |r| {
+                Ok((
+                    image_row(r.get(0)?, r.get(1)?, r.get(2)?),
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )?;
+    let same = old.as_ref().is_some_and(|old| old.id == new.id);
+    let version = match &old {
+        // A failed label lookup must not erase a known version.
+        Some(old) if same => new.version.clone().or_else(|| old.version.clone()),
+        _ => new.version.clone(),
+    };
+    if same
+        && old
+            .as_ref()
+            .is_some_and(|o| o.reference == new.reference && o.version == version)
+    {
+        return Ok(());
+    }
+    let pending = old
+        .as_ref()
+        .is_some_and(|old| notified.as_deref() != Some(&old.id));
+    // Nothing to report on first sight or for the same image.
+    let changed_now = old.is_some() && !same;
+    let recent =
+        changed.is_some_and(|at| (0..IMAGE_SETTLE_MS).contains(&detect.now_ms.saturating_sub(at)));
+    let over = out.spent >= detect.budget;
+    let absorbed = changed_now && !pending && (recent || over);
+    // Whether the next message starts from this very image.
+    let settle = old.is_none() || absorbed || notified.as_deref() == Some(new.id.as_str());
+    conn.execute(
+        "UPDATE sources SET image_ref = ?2, image_id = ?3, image_version = ?4,
+           image_changed_ms = COALESCE(?5, image_changed_ms),
+           notified_image_ref = CASE WHEN ?6 THEN ?2 ELSE notified_image_ref END,
+           notified_image_id = CASE WHEN ?6 THEN ?3 ELSE notified_image_id END,
+           notified_image_version = CASE WHEN ?6 THEN ?4 ELSE notified_image_version END
+         WHERE id = ?1",
+        params![
+            source.0,
+            new.reference,
+            new.id,
+            version,
+            changed_now.then_some(detect.now_ms),
+            settle
+        ],
+    )?;
+    match old {
+        Some(old) if changed_now && !absorbed => {
+            out.spent += usize::from(!pending);
+            out.updates.push(ImageUpdate {
+                source,
+                name: name.to_owned(),
+                old,
+                new: new.clone(),
+            });
+        }
+        _ => out.overflow += usize::from(absorbed && !recent),
+    }
+    Ok(())
 }
 
 fn new_id() -> String {
@@ -665,18 +731,19 @@ impl Store for SqliteStore {
         require_row(n)
     }
 
-    fn upsert_sources_detect(&self, host: &HostId, sources: &[SourceInfo]) -> Result<Upserted> {
+    fn upsert_sources_detect(
+        &self,
+        host: &HostId,
+        sources: &[SourceInfo],
+        detect: &Detect<'_>,
+    ) -> Result<Upserted> {
         let mut conn = self.conn();
+        if !(detect.current)() {
+            return Ok(Upserted::default());
+        }
         let tx = conn.transaction()?;
-        let mut out = Upserted {
-            ids: Vec::with_capacity(sources.len()),
-            updates: Vec::new(),
-        };
+        let mut out = Upserted::default();
         for s in sources {
-            let old = match &s.image {
-                Some(_) => stored_image(&tx, host, &s.key)?,
-                None => None,
-            };
             let id: i64 = tx.query_row(
                 "INSERT INTO sources (host_id, key, name, kind, stack, logs_available, unavailable_reason, state)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -700,25 +767,58 @@ impl Store for SqliteStore {
             .map_err(map_fk)?;
             let id = SourceId(id);
             out.ids.push((s.key.clone(), id));
-            let Some(new) = &s.image else { continue };
-            // A failed label lookup must not erase a known version.
-            tx.execute(
-                "UPDATE sources SET image_ref = ?2, image_id = ?3,
-                   image_version = CASE WHEN image_id = ?3 THEN COALESCE(?4, image_version) ELSE ?4 END
-                 WHERE id = ?1",
-                params![id.0, new.reference, new.id, new.version],
-            )?;
-            if let Some(old) = old.filter(|old| old.id != new.id) {
-                out.updates.push(ImageUpdate {
-                    source: id,
-                    name: s.name.clone(),
-                    old,
-                    new: new.clone(),
-                });
+            if let Some(new) = &s.image {
+                record_image(&tx, id, &s.name, new, detect, &mut out)?;
             }
         }
         tx.commit()?;
         Ok(out)
+    }
+
+    fn pending_updates(&self, host: Option<&HostId>) -> Result<Vec<PendingUpdate>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT s.host_id, h.name, s.id, s.name,
+                    s.notified_image_ref, s.notified_image_id, s.notified_image_version,
+                    s.image_ref, s.image_id, s.image_version, s.image_changed_ms
+             FROM sources s JOIN hosts h ON h.id = s.host_id
+             WHERE s.image_id <> s.notified_image_id AND (?1 IS NULL OR s.host_id = ?1)
+             ORDER BY s.name, s.id",
+        )?;
+        let rows = st
+            .query_map(params![host.map(|h| h.0.as_str())], |r| {
+                let from = image_row(r.get(4)?, r.get(5)?, r.get(6)?);
+                let to = image_row(r.get(7)?, r.get(8)?, r.get(9)?);
+                let changed: Option<i64> = r.get(10)?;
+                Ok(match (from, to) {
+                    (Some(from), Some(to)) => Some(PendingUpdate {
+                        host: HostId(r.get(0)?),
+                        host_name: r.get(1)?,
+                        source: SourceId(r.get(2)?),
+                        name: r.get(3)?,
+                        from,
+                        to,
+                        changed_ms: changed.unwrap_or(0),
+                    }),
+                    _ => None,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    fn mark_notified(&self, images: &[(SourceId, ImageInfo)]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for (source, image) in images {
+            tx.execute(
+                "UPDATE sources SET notified_image_ref = ?2, notified_image_id = ?3,
+                   notified_image_version = ?4 WHERE id = ?1",
+                params![source.0, image.reference, image.id, image.version],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn source_exists(&self, id: SourceId) -> Result<bool> {

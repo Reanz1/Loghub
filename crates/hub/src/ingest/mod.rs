@@ -39,9 +39,10 @@ use crate::crypto::tokens;
 use crate::now_ms;
 use crate::state::AppState;
 use crate::store::{
-    self, CollectorId, CollectorRow, HostId, ImageUpdate, Origin, SourceId, Store, StoreError,
-    StoredLine,
+    self, CollectorId, CollectorRow, Detect, HostId, ImageUpdate, Origin, SourceId, Store,
+    StoreError, StoredLine,
 };
+use crate::text::clean;
 
 pub mod registry;
 
@@ -59,7 +60,8 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Bounds the `Hello` strings kept in the store.
 const MAX_HELLO_FIELD: usize = 128;
-/// Bounds the image strings kept in the store.
+/// Bounds the source and image strings kept in the store, in characters.
+const MAX_SOURCE_NAME: usize = 256;
 const MAX_IMAGE_REF: usize = 512;
 const MAX_IMAGE_FIELD: usize = 128;
 /// Sources kept per host; a `Sources` message beyond this is truncated.
@@ -88,10 +90,13 @@ pub enum LiveEvent {
     },
     /// Hosts or sources were added, removed or changed.
     InventoryChanged,
-    /// A container now runs another image. For the notifier.
+    /// Containers of one host now run other images. For the notifier, which
+    /// reads what is pending from the store.
     ContainerUpdated {
         host: HostId,
-        update: Arc<ImageUpdate>,
+        updates: Arc<Vec<ImageUpdate>>,
+        /// Changes over the host's limit, not in `updates`.
+        overflow: usize,
     },
 }
 
@@ -456,17 +461,35 @@ async fn read_hello(ws: &mut WebSocket) -> Result<Hello, End> {
     }
 }
 
-/// The image strings come from the collector and end up in notifications:
-/// bounded and free of control characters, or dropped without an id.
-fn clamp_image(source: &mut SourceInfo) {
-    let clean = |s: &str, max| {
-        let s: String = s.chars().filter(|c| !c.is_control()).collect();
-        truncate(&s, max)
-    };
+/// The last entry of each key, in the order of those entries.
+fn last_per_key(sources: Vec<SourceInfo>) -> Vec<SourceInfo> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<SourceInfo> = sources
+        .into_iter()
+        .rev()
+        .filter(|s| seen.insert(s.key.clone()))
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Names and image strings come from the collector and end up in
+/// notifications: bounded and free of control and format characters. An image
+/// without an id is dropped.
+fn clean_source(source: &mut SourceInfo) {
+    source.name = clean(&source.name, MAX_SOURCE_NAME);
+    if source.name.is_empty() {
+        source.name = clean(&source.key, MAX_SOURCE_NAME);
+    }
     source.image = source.image.take().and_then(|i| {
         let id = clean(&i.id, MAX_IMAGE_FIELD);
+        let reference = clean(&i.reference, MAX_IMAGE_REF);
         (!id.is_empty()).then(|| ImageInfo {
-            reference: clean(&i.reference, MAX_IMAGE_REF),
+            reference: if reference.is_empty() {
+                id.clone()
+            } else {
+                reference
+            },
             id,
             version: i
                 .version
@@ -474,6 +497,26 @@ fn clamp_image(source: &mut SourceInfo) {
                 .filter(|v| !v.is_empty()),
         })
     });
+}
+
+/// `sources` without the images already stored from the `last` list, so the
+/// store only compares those that changed.
+fn changed_images(sources: &[SourceInfo], last: Option<&[SourceInfo]>) -> Vec<SourceInfo> {
+    let last: HashMap<&str, &ImageInfo> = last
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| Some((s.key.as_str(), s.image.as_ref()?)))
+        .collect();
+    sources
+        .iter()
+        .map(|s| SourceInfo {
+            image: s
+                .image
+                .clone()
+                .filter(|i| last.get(s.key.as_str()) != Some(&i)),
+            ..s.clone()
+        })
+        .collect()
 }
 
 /// Group per source, keeping order.
@@ -727,12 +770,13 @@ impl Connection {
         Ok(())
     }
 
-    /// Keeps known sources and new ones up to [`MAX_SOURCES_PER_HOST`].
+    /// Keeps the last of each key, and known sources and new ones up to
+    /// [`MAX_SOURCES_PER_HOST`].
     fn cap_sources(&mut self, sources: Vec<SourceInfo>) -> Vec<SourceInfo> {
         let mut room = MAX_SOURCES_PER_HOST.saturating_sub(self.sources.len());
         let mut new_keys = HashSet::new();
         let mut ignored = 0usize;
-        let kept: Vec<SourceInfo> = sources
+        let kept: Vec<SourceInfo> = last_per_key(sources)
             .into_iter()
             .filter(|s| {
                 if self.sources.contains_key(&s.key) || new_keys.contains(&s.key) {
@@ -760,15 +804,39 @@ impl Connection {
     }
 
     async fn on_sources(&mut self, sources: Vec<SourceInfo>) -> Result<(), End> {
+        // A replaced connection may still deliver an old list, which would
+        // undo the newer images.
+        let registry = Arc::clone(&self.st.registry);
+        let (id, conn_id) = (self.collector.id.clone(), self.conn_id);
+        if !registry.is_current(&id, conn_id) {
+            return Ok(());
+        }
         let mut sources = self.cap_sources(sources);
-        sources.iter_mut().for_each(clamp_image);
+        sources.iter_mut().for_each(clean_source);
         let host = self.collector.host_id.clone();
-        let input = sources.clone();
+        let input = changed_images(&sources, self.last_sources.as_deref());
+        let budget = registry.update_budget(&host, Instant::now());
         let upserted = store::blocking(self.st.store.clone(), move |s| {
-            s.upsert_sources_detect(&host, &input)
+            s.upsert_sources_detect(
+                &host,
+                &input,
+                &Detect {
+                    now_ms: now_ms(),
+                    budget,
+                    current: &|| registry.is_current(&id, conn_id),
+                },
+            )
         })
         .await
         .map_err(|e| store_end(e, &self.collector))?;
+        // Replaced while waiting for the store: nothing was written.
+        if upserted.ids.is_empty() && !sources.is_empty() {
+            return Ok(());
+        }
+        let host = &self.collector.host_id;
+        self.st
+            .registry
+            .spend_updates(host, upserted.spent, Instant::now());
         self.sources.extend(upserted.ids);
         // Any difference from the previous list (added, removed, renamed or
         // changed state); the first list on a connection always counts.
@@ -776,10 +844,11 @@ impl Connection {
             self.st.publish(LiveEvent::InventoryChanged);
         }
         self.last_sources = Some(sources);
-        for update in upserted.updates {
+        if !upserted.updates.is_empty() || upserted.overflow > 0 {
             self.st.publish(LiveEvent::ContainerUpdated {
                 host: self.collector.host_id.clone(),
-                update: Arc::new(update),
+                updates: Arc::new(upserted.updates),
+                overflow: upserted.overflow,
             });
         }
         Ok(())

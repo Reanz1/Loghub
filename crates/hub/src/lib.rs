@@ -15,6 +15,7 @@ pub mod proxmox;
 pub mod retention;
 pub mod state;
 pub mod store;
+mod text;
 pub mod web;
 
 use std::time::{SystemTime, UNIX_EPOCH};
