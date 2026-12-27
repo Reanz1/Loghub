@@ -20,11 +20,12 @@ use super::{
 };
 
 /// Index + 1 is the `user_version` after applying the entry.
-const MIGRATIONS: &[&str] = &[
+pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_log_retention.sql"),
     include_str!("migrations/003_api_tokens.sql"),
     include_str!("migrations/004_collector_link.sql"),
+    include_str!("migrations/005_session_must_change.sql"),
 ];
 /// Rows deleted per statement by `prune_logs_before`, so the connection
 /// lock is released between batches and ingest keeps flowing.
@@ -125,13 +126,31 @@ pub(crate) const HOST_LINES_BATCH_SQL: &str = "DELETE FROM log_lines WHERE id IN
         WHERE source_id IN (SELECT id FROM sources WHERE host_id = ?1)
         LIMIT ?2)";
 
+fn insert_session(conn: &Connection, s: &SessionRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions
+             (id_hash, csrf, created_ms, expires_ms, last_seen_ms, must_change)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            s.id_hash.as_slice(),
+            s.csrf,
+            s.created_ms,
+            s.expires_ms,
+            s.last_seen_ms,
+            s.must_change
+        ],
+    )
+    .map_err(map_unique)?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current = self_version(conn)? as usize;
     if current > MIGRATIONS.len() {
-        return Err(StoreError::Corrupt(format!(
-            "database schema version {current} is newer than supported {}",
-            MIGRATIONS.len()
-        )));
+        return Err(StoreError::Newer {
+            found: current,
+            supported: MIGRATIONS.len(),
+        });
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
@@ -995,44 +1014,68 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    fn change_admin_password(
+        &self,
+        password_hash: &str,
+        old: &[u8; 32],
+        new: &SessionRow,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let live = tx.execute(
+            "DELETE FROM sessions WHERE id_hash = ?1",
+            params![old.as_slice()],
+        )?;
+        if live == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM sessions", [])?;
+        tx.execute(
+            "UPDATE admin SET password_hash = ?1 WHERE id = 1",
+            params![password_hash],
+        )?;
+        insert_session(&tx, new)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn create_session(&self, s: &SessionRow) -> Result<()> {
-        self.conn()
-            .execute(
-                "INSERT INTO sessions (id_hash, csrf, created_ms, expires_ms, last_seen_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    s.id_hash.as_slice(),
-                    s.csrf,
-                    s.created_ms,
-                    s.expires_ms,
-                    s.last_seen_ms
-                ],
-            )
-            .map_err(map_unique)?;
-        Ok(())
+        insert_session(&self.conn(), s)
     }
 
     fn session(&self, id_hash: &[u8; 32]) -> Result<Option<SessionRow>> {
-        let raw: Option<(Vec<u8>, String, i64, i64, i64)> = self
+        let raw: Option<(Vec<u8>, String, i64, i64, i64, bool)> = self
             .conn()
             .query_row(
-                "SELECT id_hash, csrf, created_ms, expires_ms, last_seen_ms
+                "SELECT id_hash, csrf, created_ms, expires_ms, last_seen_ms, must_change
                  FROM sessions WHERE id_hash = ?1",
                 params![id_hash.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        raw.map(|(h, csrf, created_ms, expires_ms, last_seen_ms)| {
-            Ok(SessionRow {
-                id_hash: h
-                    .try_into()
-                    .map_err(|_| StoreError::Corrupt("session id_hash not 32 bytes".into()))?,
-                csrf,
-                created_ms,
-                expires_ms,
-                last_seen_ms,
-            })
-        })
+        raw.map(
+            |(h, csrf, created_ms, expires_ms, last_seen_ms, must_change)| {
+                Ok(SessionRow {
+                    id_hash: h
+                        .try_into()
+                        .map_err(|_| StoreError::Corrupt("session id_hash not 32 bytes".into()))?,
+                    csrf,
+                    created_ms,
+                    expires_ms,
+                    last_seen_ms,
+                    must_change,
+                })
+            },
+        )
         .transpose()
     }
 

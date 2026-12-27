@@ -4,6 +4,7 @@ use loghub_proto::{
     ContainerMetrics, HostMetrics, Level, LogLine, SourceInfo, SourceKind, SourceState, Stream,
 };
 
+use super::sqlite;
 use super::*;
 use crate::auth::scope::Scope;
 use crate::crypto::tokens;
@@ -58,11 +59,11 @@ fn migrations_idempotent() {
     {
         let s = SqliteStore::open(&path).unwrap();
         s.create_standalone_host("a").unwrap();
-        assert_eq!(s.user_version().unwrap(), 4);
+        assert_eq!(s.user_version().unwrap(), 5);
     }
     {
         let s = SqliteStore::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 4);
+        assert_eq!(s.user_version().unwrap(), 5);
         assert_eq!(s.list_hosts().unwrap().len(), 1);
     }
     for suffix in ["", "-wal", "-shm"] {
@@ -318,6 +319,7 @@ fn settings_and_sessions() {
         created_ms: 1,
         expires_ms: 100,
         last_seen_ms: 1,
+        must_change: false,
     };
     s.create_session(&row).unwrap();
     assert_eq!(s.session(&[1; 32]).unwrap().unwrap(), row);
@@ -699,7 +701,7 @@ fn fp(b: u8) -> loghub_tls::Fingerprint {
 #[test]
 fn migration_4_adds_link_columns() {
     let s = SqliteStore::memory().unwrap();
-    assert_eq!(s.user_version().unwrap(), 4);
+    assert_eq!(s.user_version().unwrap(), 5);
     let h = s.create_standalone_host("h").unwrap();
     s.create_collector(&h, &[1u8; 32]).unwrap();
     let row = &s.list_collectors().unwrap()[0];
@@ -764,4 +766,45 @@ fn pin_collector_peer_sets_only_once() {
         s.pin_collector_peer(&CollectorId("nope".into()), &fp(1)),
         Err(StoreError::NotFound)
     ));
+}
+
+#[test]
+fn sessions_from_schema_4_need_no_password_change() {
+    let dir = std::env::temp_dir().join(format!("loghub-v4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("loghub.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for sql in &sqlite::MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 4").unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id_hash, csrf, created_ms, expires_ms, last_seen_ms)
+             VALUES (?1, 'c', 1, 2, 1)",
+            [[7u8; 32].as_slice()],
+        )
+        .unwrap();
+    }
+    let s = SqliteStore::open(&db).unwrap();
+    assert!(!s.session(&[7; 32]).unwrap().unwrap().must_change);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_newer_database_is_refused_with_advice() {
+    let dir = std::env::temp_dir().join(format!("loghub-newer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("loghub.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 99")
+        .unwrap();
+    let e = SqliteStore::open(&db).err().expect("refused").to_string();
+    assert!(e.contains("upgraded by a newer Loghub (schema 99"), "{e}");
+    assert!(e.contains("restore a backup"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

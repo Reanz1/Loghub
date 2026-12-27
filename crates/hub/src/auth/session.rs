@@ -29,6 +29,8 @@ const TOUCH_EVERY_MS: i64 = 60_000;
 #[derive(Clone)]
 pub struct Session {
     pub csrf: String,
+    /// Signed in with a temporary password; see [`authenticate`].
+    pub must_change: bool,
     pub(crate) id_hash: [u8; 32],
 }
 
@@ -105,26 +107,44 @@ pub(crate) fn csrf_ok(headers: &HeaderMap, session: &Session) -> bool {
         .is_some_and(|v| ct_eq(v, &session.csrf))
 }
 
-/// Creates a session; returns its Set-Cookie value and CSRF token.
-pub(crate) async fn start(st: &AppState) -> Result<(HeaderValue, String), Response> {
+/// A new session row, its Set-Cookie value and its CSRF token; the caller
+/// stores the row. A `must_change` session lives only as long as a temporary
+/// password and never slides.
+pub(crate) fn fresh(st: &AppState, must_change: bool) -> (SessionRow, HeaderValue, String) {
     let (id, id_hash) = tokens::new_session_id();
     let csrf = tokens::new_session_id().0;
     let now = now_ms();
+    let life = if must_change {
+        i64::try_from(st.reset.ttl().as_millis()).unwrap_or(SLIDING_MS)
+    } else {
+        SLIDING_MS
+    };
     let row = SessionRow {
         id_hash,
         csrf: csrf.clone(),
         created_ms: now,
-        expires_ms: now + SLIDING_MS,
+        expires_ms: now.saturating_add(life),
         last_seen_ms: now,
+        must_change,
     };
+    (row, cookie_value(&id), csrf)
+}
+
+/// Creates a session; returns its Set-Cookie value and CSRF token.
+pub(crate) async fn start(
+    st: &AppState,
+    must_change: bool,
+) -> Result<(HeaderValue, String), Response> {
+    let (row, cookie, csrf) = fresh(st, must_change);
     store::blocking(st.store.clone(), move |s| s.create_session(&row))
         .await
         .map_err(internal)?;
-    Ok((cookie_value(&id), csrf))
+    Ok((cookie, csrf))
 }
 
 /// Finds the request's session. Expired sessions are deleted; live ones
-/// slide to `now + 7 days`, never past `created + 30 days`.
+/// slide to `now + 7 days`, never past `created + 30 days`; `must_change`
+/// ones keep their first expiry.
 pub(crate) async fn lookup(st: &AppState, headers: &HeaderMap) -> Result<Option<Found>, Response> {
     let Some(id) = cookie_id(headers) else {
         return Ok(None);
@@ -140,16 +160,20 @@ pub(crate) async fn lookup(st: &AppState, headers: &HeaderMap) -> Result<Option<
             s.delete_session(&id_hash)?;
             return Ok(None);
         }
-        let touch = now - row.last_seen_ms >= TOUCH_EVERY_MS;
+        let touch = !row.must_change && now - row.last_seen_ms >= TOUCH_EVERY_MS;
         if touch {
             s.touch_session(&id_hash, now, (now + SLIDING_MS).min(cap))?;
         }
-        Ok::<_, store::StoreError>(Some((row.csrf, touch)))
+        Ok::<_, store::StoreError>(Some((row.csrf, row.must_change, touch)))
     })
     .await
     .map_err(internal)?;
-    Ok(res.map(|(csrf, touched)| Found {
-        session: Session { csrf, id_hash },
+    Ok(res.map(|(csrf, must_change, touched)| Found {
+        session: Session {
+            csrf,
+            must_change,
+            id_hash,
+        },
         refresh_cookie: touched.then(|| cookie_value(id)),
     }))
 }
@@ -157,7 +181,9 @@ pub(crate) async fn lookup(st: &AppState, headers: &HeaderMap) -> Result<Option<
 /// Session check shared by [`require_session`] and
 /// [`require_api`](super::require_api): `401 {"error":"unauthorized"}`
 /// without a valid session; for methods other than GET/HEAD/OPTIONS, `403
-/// {"error":"csrf"}` unless `X-CSRF-Token` matches. Puts [`Session`] in the
+/// {"error":"csrf"}` unless `X-CSRF-Token` matches; `403
+/// {"error":"password_change_required"}` for a session that must change its
+/// password first (the auth routes use [`lookup`] and so stay open). Puts [`Session`] in the
 /// request extensions and returns the renewed cookie, if any, for
 /// [`with_refresh`].
 pub(crate) async fn authenticate(
@@ -168,6 +194,9 @@ pub(crate) async fn authenticate(
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe && !csrf_ok(req.headers(), &found.session) {
         return Err(error(StatusCode::FORBIDDEN, "csrf"));
+    }
+    if found.session.must_change {
+        return Err(error(StatusCode::FORBIDDEN, "password_change_required"));
     }
     req.extensions_mut().insert(found.session);
     Ok(found.refresh_cookie)

@@ -62,7 +62,7 @@ describe('Notification settings', () => {
 
   it('never fills the token field, and omits a blank token', async () => {
     await open();
-    expect(field('nt-token')!.type).toBe('password');
+    expect(field('nt-token')!.type).toBe('text');
     expect(field('nt-token')!.value).toBe('');
     expect(target.textContent).toContain('A token is saved. Leave blank to keep it.');
     button('Save').click();
@@ -137,9 +137,19 @@ describe('Notification settings', () => {
   it('keeps password managers off the token', async () => {
     await open();
     const input = field('nt-token')!;
-    expect(input.getAttribute('autocomplete')).toBe('new-password');
+    // A password field would be saved as the Loghub login.
+    expect(target.querySelector('input[type="password"]')).toBeNull();
+    expect(input.getAttribute('autocomplete')).toBe('off');
+    expect(input.getAttribute('spellcheck')).toBe('false');
     expect(input.hasAttribute('data-1p-ignore')).toBe(true);
     expect(input.getAttribute('data-lpignore')).toBe('true');
+    expect(input.classList.contains('masked')).toBe(true);
+    expect(button('Show').getAttribute('aria-controls')).toBe('nt-token');
+    expect(button('Show').getAttribute('aria-label')).toBe('Show token');
+    button('Show').click();
+    flushSync();
+    expect(input.classList.contains('masked')).toBe(false);
+    expect(button('Show').getAttribute('aria-pressed')).toBe('true');
   });
 
   it('holds Send test until the changes are saved', async () => {

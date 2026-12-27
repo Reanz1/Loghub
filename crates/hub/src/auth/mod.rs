@@ -9,7 +9,7 @@
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use axum::extract::rejection::JsonRejection;
@@ -31,6 +31,7 @@ use crate::store;
 pub mod api_auth;
 pub mod origin;
 pub mod ratelimit;
+pub mod reset;
 pub mod scope;
 pub mod session;
 pub mod setup;
@@ -57,6 +58,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/setup", post(setup::setup))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/forgot", post(reset::forgot))
+        .route("/api/v1/auth/password", post(change_password))
         .layer(middleware::map_response(crate::api::no_store))
 }
 
@@ -192,6 +195,9 @@ async fn auth_state(State(st): State<AppState>, headers: HeaderMap) -> Result<Re
         "setup_required": admin.is_none(),
         "logged_in": found.is_some(),
         "csrf": found.as_ref().map(|f| f.session.csrf.clone()),
+        "must_change": found.as_ref().is_some_and(|f| f.session.must_change),
+        // The name the password belongs to, for password managers.
+        "username": found.as_ref().and(admin.as_ref()).map(|a| a.username.clone()),
     }))
     .into_response();
     if let Some(c) = found.and_then(|f| f.refresh_cookie) {
@@ -217,29 +223,121 @@ async fn login(
             return Err(internal(e));
         }
     };
-    // Exactly one Argon2 verify whatever the username, against the dummy hash
-    // when it does not match.
+    // Always two Argon2 verifies, whatever the username and whether or not a
+    // temporary password is pending; the dummy hash stands in for a missing
+    // one.
+    let temporary = st.reset.pending(Instant::now());
     let username = body.username.trim();
     let (user_ok, phc) = match admin {
         Some(a) if ct_eq(&a.username, username) => (true, a.password_hash),
         _ => (false, DUMMY_HASH.to_string()),
     };
-    let pw_ok = match verify_password(body.password, phc).await {
+    let temporary_phc = match &temporary {
+        Some(hash) if user_ok => hash.clone(),
+        _ => DUMMY_HASH.to_string(),
+    };
+    let given = reset::normalize(&body.password);
+    let verified = async {
+        let real = verify_password(body.password, phc).await?;
+        let temp = verify_password(given, temporary_phc).await?;
+        Ok::<_, Response>((real, temp))
+    };
+    let (pw_ok, temp_ok) = match verified.await {
         Ok(ok) => ok,
         Err(r) => {
             st.limiter.forgive(attempt);
             return Err(r);
         }
     };
-    if !(user_ok && pw_ok) {
+    let by_password = user_ok && pw_ok;
+    // Consuming is atomic, so two logins cannot share a temporary password.
+    let must_change = !by_password
+        && user_ok
+        && temp_ok
+        && temporary.is_some_and(|hash| st.reset.consume(&hash, Instant::now()));
+    if !(by_password || must_change) {
         return Err(error(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
+    // The owner knows the password after all.
+    if by_password {
+        st.reset.clear();
+    }
     st.limiter.forgive(attempt);
-    let (cookie, csrf) = session::start(&st).await?;
+    let (cookie, csrf) = session::start(&st, must_change).await?;
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
-        Json(json!({ "csrf": csrf })),
+        Json(json!({ "csrf": csrf, "must_change": must_change })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordBody {
+    current: Option<String>,
+    new: String,
+}
+
+/// Needs a session and its CSRF header. Signs out every session and answers
+/// with a new one, as login does, plus how many API tokens stay usable. A
+/// session opened with a temporary password needs no `current`. A wrong
+/// `current` is `403`, not `401`: the session itself is fine.
+async fn change_password(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<ChangePasswordBody>,
+) -> Result<Response, Response> {
+    let found = session::lookup(&st, &headers)
+        .await?
+        .ok_or_else(unauthorized)?;
+    if !session::csrf_ok(&headers, &found.session) {
+        return Err(error(StatusCode::FORBIDDEN, "csrf"));
+    }
+    setup::check_new_password(&body.new)?;
+    if !found.session.must_change {
+        let current = body.current.unwrap_or_default();
+        if current.len() > MAX_PASSWORD_BYTES {
+            return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "password_too_long"));
+        }
+        let attempt = st.limiter.attempt(ip).map_err(rate_limited)?;
+        let checked = async {
+            let admin = store::blocking(st.store.clone(), |s| s.admin())
+                .await
+                .map_err(internal)?
+                .ok_or_else(unauthorized)?;
+            verify_password(current, admin.password_hash).await
+        };
+        match checked.await {
+            Ok(true) => st.limiter.forgive(attempt),
+            Ok(false) => return Err(error(StatusCode::FORBIDDEN, "wrong_password")),
+            Err(r) => {
+                st.limiter.forgive(attempt);
+                return Err(r);
+            }
+        }
+    }
+    let hash = hash_password(body.new).await?;
+    let old = found.session.id_hash;
+    let (row, cookie, csrf) = session::fresh(&st, false);
+    let now = row.created_ms;
+    let tokens = store::blocking(st.store.clone(), move |s| {
+        // API tokens are left alone (integrations use them); the UI says so.
+        let tokens = s.list_api_tokens()?;
+        let usable = tokens.iter().filter(|t| t.usable_at(now)).count();
+        let changed = s.change_admin_password(&hash, &old, &row)?;
+        Ok::<_, store::StoreError>(changed.then_some(usable))
+    })
+    .await
+    .map_err(internal)?
+    // Another change or a logout ended this session in the meantime.
+    .ok_or_else(unauthorized)?;
+    st.reset.clear();
+    tracing::info!("admin password changed; other sessions signed out");
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "csrf": csrf, "api_tokens": tokens })),
     )
         .into_response())
 }

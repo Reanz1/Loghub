@@ -8,6 +8,7 @@ use url::Url;
 
 use crate::auth::api_auth::TokenTouches;
 use crate::auth::ratelimit::LoginLimiter;
+use crate::auth::reset::PasswordReset;
 use crate::auth::setup;
 use crate::crypto::secretbox::SecretBox;
 use crate::crypto::tls::ServerTls;
@@ -23,6 +24,11 @@ pub struct AppState {
     /// One-time setup code; `Some` only while no admin exists.
     pub setup_code: Arc<Mutex<Option<String>>>,
     pub limiter: Arc<LoginLimiter>,
+    /// Temporary passwords issued, per client IP; separate from `limiter` so
+    /// asking never blocks signing in.
+    pub forgot_limiter: Arc<LoginLimiter>,
+    /// The pending "forgot password" temporary password; memory only.
+    pub reset: Arc<PasswordReset>,
     /// Failed API bearer tokens, per client IP; separate from `limiter`.
     pub api_limiter: Arc<LoginLimiter>,
     /// Last `last_used_ms` write per API token.
@@ -73,6 +79,8 @@ impl AppState {
             secrets: Arc::new(secrets),
             setup_code: Arc::new(Mutex::new(code)),
             limiter: Arc::new(LoginLimiter::new()),
+            forgot_limiter: Arc::new(LoginLimiter::new()),
+            reset: Arc::default(),
             api_limiter: Arc::new(LoginLimiter::new()),
             api_touches: Arc::new(TokenTouches::default()),
             summary_cache: Arc::new(crate::api::stream::SummaryCache::default()),

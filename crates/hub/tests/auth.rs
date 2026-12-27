@@ -124,7 +124,13 @@ async fn setup_with_code_then_login() {
     assert_eq!(st.status, StatusCode::OK);
     assert_eq!(
         st.json,
-        json!({"setup_required": true, "logged_in": false, "csrf": null})
+        json!({
+            "setup_required": true,
+            "logged_in": false,
+            "csrf": null,
+            "must_change": false,
+            "username": null
+        })
     );
 
     setup(&app, &state).await;
@@ -140,7 +146,13 @@ async fn setup_with_code_then_login() {
         .await;
     assert_eq!(
         st.json,
-        json!({"setup_required": false, "logged_in": true, "csrf": csrf})
+        json!({
+            "setup_required": false,
+            "logged_in": true,
+            "csrf": csrf,
+            "must_change": false,
+            "username": "admin"
+        })
     );
 
     let p = call(Method::POST, "/api/v1/ping")
@@ -178,7 +190,13 @@ async fn setup_logs_in_and_clears_code() {
         .await;
     assert_eq!(
         st.json,
-        json!({"setup_required": false, "logged_in": true, "csrf": csrf})
+        json!({
+            "setup_required": false,
+            "logged_in": true,
+            "csrf": csrf,
+            "must_change": false,
+            "username": "admin"
+        })
     );
 }
 
@@ -478,6 +496,7 @@ fn insert_session(state: &AppState, created_ms: i64, expires_ms: i64) -> (String
             created_ms,
             expires_ms,
             last_seen_ms: created_ms,
+            must_change: false,
         })
         .unwrap();
     (format!("lh_session={id}"), csrf)
